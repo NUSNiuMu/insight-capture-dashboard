@@ -188,7 +188,7 @@ class Model:
         items = request.get("items")
         if not isinstance(items, list) or not items:
             raise ValueError("items 须为非空列表")
-        items = [{"task": str(i.get("task") or ""), "subtask": str(i.get("subtask") or "")} for i in items]
+        items = [{k: str(i.get(k) or "") for k in ("task", "subtask", "task_id")} for i in items]
         table = request.get("action_table") or None
         answer = self.generate_text(build_translate_prompt(items, table), 160 * len(items) + 200)
         return {**parse_translate_answer(answer, items, table), "raw": answer}

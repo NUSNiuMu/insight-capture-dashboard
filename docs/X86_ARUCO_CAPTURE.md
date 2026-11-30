@@ -382,6 +382,52 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 按单次录制导出，只导出人工保存的 `segments.json`（预标注草稿须经前端确认保存才会进入导出），不包含训练任务、多用户权限、云服务和发布升级。参与手臂、子任务和动作表 id 仅作为语义元数据写入 episode 的 `participating_hands`、`subtask`、`task_id`、`subtask_id`（`meta/tasks.parquet` 只收 task 文本，同一动作的不同表达各占一条；追加到旧数据集时，旧 episode 缺少的这些列补为空串），仍要求全部配置视频和双臂状态有效。质量报告、3D 轨迹和回放使用同一套对齐数据。
 
+## 遥操作采集
+
+“实时采集”页右上的“采集方式”在 **手持 UMI** 和 **遥操作** 之间切换（录制中不能切换，设置写入 `outputs/aruco-capture/_devices.json`，重启后保持）。两种方式的相机完全一样；遥操作时位姿、夹爪开口和关节角不再来自 cube 和编码器，而是来自 `TJ_teleoperation_pico` 发出的机械臂状态流（Marvin 控制器只允许一个客户端连接，所以由遥操作程序转发，采集系统不直连机械臂）。
+
+**状态流协议（v1）**：遥操作程序以约 100 Hz 往采集机 `UDP 63950`（`capture.json` 的 `teleop.port`）发 JSON：
+
+```json
+{"v": 1, "seq": 123, "t_ns": 1764470000000000000, "frame_serial": 456,
+ "stage": "PAUSED|ARMED|RUNNING|HOMING",
+ "arms": {"left": {"joints_deg": [7 个], "cmd_joints_deg": [7 个] 或 null,
+                   "tip_W": [[4×4 齐次矩阵，米]],
+                   "gripper": {"cmd_pct": 0-100, "q_rad": 电机角, "torque_nm": 力矩, "feedback_age_s": 反馈时延}},
+          "right": {同上}},
+ "record_request": {"id": 7, "action": "toggle"} 或 null}
+```
+
+- `tip_W`：指尖（法兰前 168 mm，与 229 上 openpi 部署的 `tool_kine_params` 一致）在遥操作公共坐标系 W 下的位姿：X 右、Y 前、Z 上，原点在两臂基座中点。
+- 采集系统再右乘每条臂的 `rotate_to_model`（内旋 x-y-z 角度，左 `[90, 90, 0]`、右 `[-90, -90, 0]`，取自 229 `openpi_dm/configs/deploy/inference.local.json`），使夹爪轴向与手持 UMI / openpi 部署一致。
+- 夹爪开口按 openpi 换算：开度 = (q − 1.286) / (0 − 1.286)，开口 = 开度 × 0.083 m；没有电机反馈时用 `cmd_pct`（质量报告里 `gripper_measured_ratio` 给出实测占比）。
+- 以上参数都在 `capture.json` 的 `teleop` 段，录制时整段写进 `session.json`。
+
+**录制**：每个状态包原样存成 `robot` 记录（不丢不降采样）。导出 / 质量检查时再插值到每个头部画面的时刻：位置线性、旋转 slerp、夹爪按电机反馈时刻线性插值、下发关节取最近一次指令；两次状态之间间隔超过 `max_sample_gap_s`（0.1 s）的帧标为无效（原因“没有机械臂状态”）。发送端时间戳按最小接收延迟对齐到采集机时钟，遥操作程序跑在别的机器上也成立。
+
+**手柄按键**：左手柄 Y 键开始 / 结束录制。请求放在状态包的 `record_request` 里重复约 1 秒，采集系统按 `id` 去重，执行和页面“开始录制 / 停止录制”相同的流程（录制名称用页面上的“录制名称”），然后回包给发送端：
+
+```json
+{"v": 1, "ack": 7, "recording": true, "session": "Fold_20261130_120000", "elapsed_s": 0, "error": null}
+```
+
+录制期间每秒还会回一次状态包（`ack` 为 null）。被拒绝时 `error` 写明原因：未切到遥操作模式、头部画面或状态流没就绪、正在导出等。页面会提示“手柄已开始录制 …”。录制中状态流中断超过 2 秒（`auto_stop_after_s`），自动结束并保存，原因写进 `session.json` 的 `stop_reason`。
+
+**接口**：`POST /api/teleop/record {"action": "start"|"stop"|"toggle"}`（与手柄同一套逻辑，没有手柄时也能用命令行触发），`GET /api/teleop/status`（状态流频率、阶段、最近的请求与结果）。`python3 tools/teleop_sim.py --host <采集机> --port 63950` 按同一协议模拟状态流，回车相当于按一次 Y 键，用于不上真机联调。
+
+**导出**：遥操作录制导出时 `observation.state` / `action` 仍是 20 维（指尖位置 3 + 旋转 6D 6 + 夹爪开口 1，坐标系 W），并多两列：
+
+- `observation.joints`：14 维实测关节角（deg，左 7 + 右 7）；
+- `action.joints`：下一帧下发的关节指令（遥操作没有下发时取实测值）。
+
+其他导出规则：
+- `robot_type` 为 `tj_marvin_teleop`；
+- 不提供头部位姿（`valid.head_pose` 为 false），也不能选按头部相机投影的“手部高清裁剪”；
+- 遥操作和手持 UMI 的录制不能累加进同一个数据集文件夹；
+- 遥操作录制不需要、也不能离线重算。
+
+需要 `TJ_teleoperation_pico` 配合的改动：独立线程按 100 Hz 发上述状态包（只读状态，不影响 30 Hz 控制循环），左手 Y 键发 `record_request` 并按回包振动手柄（开始短振 1 次、结束短振 2 次、拒绝或 1 秒无回包长振 1 次），退出前若在录制先发结束请求。
+
 ## 累加导出到统一数据集
 
 “处理与导出”页面（原“质量与导出”，采集质量已移到“回放与标注”页）是统一的“录制记录 · 导出到 LeRobot v3”区块：用可滚动列表展示全部已停止的录制，按录制时间倒序（页面上所有列表——录制下拉框、导出列表、数据集文件夹、文件夹内的录制——都按添加时间倒序，最新的在最上面），每行注明是否已离线重算、是否有预标注草稿、已导出到哪些文件夹；点整行或行首复选框勾选，“勾选全部尚未导出”一键勾选尚未导出且已标注的录制（未标注的会提示跳过多少条），另有“全选”“清空勾选”和勾选计数。
@@ -440,7 +486,7 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 ## 代码位置
 
-`insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
+`insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
 
 ## 界面设计参考
 

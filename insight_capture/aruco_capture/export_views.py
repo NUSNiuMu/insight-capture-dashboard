@@ -21,10 +21,12 @@ HAND_CROP_M = 0.25
 
 
 def catalog(rgb_streams):
-    """All selectable views for recordings with these RGB stream names."""
+    """All selectable views for recordings with these RGB stream names.
+    Checked by default: the head pictures at original resolution (live and
+    subtask end frame) and each wrist camera's 224 centre crop; the rest is opt-in."""
     views = [
         {"id": "head_pad448", "key": "head_view", "label": "头部 · 补黑边 448×448", "group": "头部相机",
-         "size": [448, 448], "default": True,
+         "size": [448, 448], "default": False,
          "description": "Insight9 画面上下补黑边成正方形，等比缩放到 448"},
         {"id": "head_pad224", "key": "head_view_224", "label": "头部 · 补黑边 224×224", "group": "头部相机",
          "size": [224, 224], "default": False, "description": "同上，缩放到 224"},
@@ -35,7 +37,7 @@ def catalog(rgb_streams):
          "group": "头部相机", "size": [224, 224], "default": False,
          "description": "当前片段（子任务）结束时刻的头部画面，整段片段内保持不变，作为目标图像"},
         {"id": "head_raw", "key": "head", "label": "头部 · 原始分辨率", "group": "头部相机",
-         "size": None, "default": False, "description": "1920×1088 原图（旧版导出的格式）"},
+         "size": None, "default": True, "description": "1920×1088 原图"},
         {"id": "hand_crop_left", "key": "head_left_hand_crop", "label": "左手高清裁剪 224×224",
          "group": "手部裁剪（候选）", "size": [224, 224], "default": False,
          "description": "按位姿与标定把左手夹爪（cube 与夹指之间）投影到头部画面，裁出约 25 cm 见方的区域后缩放；位姿无效时沿用上一位置"},
@@ -49,7 +51,7 @@ def catalog(rgb_streams):
                       "description": "1280×720 中心裁出 720×720 正方形后缩放，不填充"})
         views.append({"id": f"rgb_raw:{name}", "key": f"{name}_raw", "label": f"{name} · 原始分辨率",
                       "group": "手腕 RGB", "size": None, "default": False,
-                      "description": "原图（旧版导出的格式）"})
+                      "description": "1280×720 原图"})
     return views
 
 
@@ -211,8 +213,23 @@ class Renderer:
         return cv2.resize(image[y0:y0 + n, x0:x0 + n], (224, 224), interpolation=cv2.INTER_AREA)
 
 
-def describe_fields():
+def describe_fields(teleop=False):
     """Non-image columns every export writes, for the export page's list."""
+    if teleop:
+        return [
+            {"key": "observation.state", "label": "双臂状态 20 维：每只手指尖（法兰前 168 mm）在机械臂公共坐标系 W 下的位置 3 + 旋转 6D 6（夹爪轴向按 openpi rotate_to_model 对齐 UMI）+ 夹爪开口 1（电机角度换算，全开 0.083 m）"},
+            {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},
+            {"key": "observation.joints", "label": "实测关节角 14 维（左 7 + 右 7，deg）"},
+            {"key": "action.joints", "label": "下一帧下发的关节指令 14 维（deg；遥操作未下发时取实测值）"},
+            {"key": "timestamp", "label": "片段内时间（s）"},
+            {"key": "source_time_s", "label": "在原录制中的时间（s）"},
+            {"key": "frame_index / episode_index / index", "label": "帧序号、episode 序号、全局序号"},
+            {"key": "task_index", "label": "任务文本索引（meta/tasks.parquet）"},
+            {"key": "valid.frame", "label": "有效帧标记"},
+            {"key": "observation.head_pose / gravity", "label": "遥操作录制不提供头部位姿（valid.head_pose 为 false）"},
+            {"key": "episode: tasks / subtask / task_id / subtask_id / participating_hands", "label": "片段标注元数据"},
+            {"key": "meta/stats.json · modality.json · manifest.json", "label": "统计量、模态说明、来源清单"},
+        ]
     return [
         {"key": "observation.state", "label": "双臂状态 20 维：每只手 TCP 位置 3 + 旋转 6D 6 + 夹爪开合 1"},
         {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},

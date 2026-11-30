@@ -275,6 +275,7 @@ def build_translate_prompt(items, table=None):
     """Chinese labels typed by a person -> English training text."""
     lines = "\n".join(
         f"{i + 1}. task：{item.get('task') or '（空）'}；subtask：{item.get('subtask') or '（空）'}"
+        + (f"（这一条已选定动作表 task `{item['task_id']}`，subtask_id 从它下面选）" if item.get("task_id") else "")
         for i, item in enumerate(items)
     )
     listing = ""
@@ -311,7 +312,8 @@ def parse_translate_answer(answer, items, table=None):
             if (item.get(key) or "").strip() and not text:
                 flags.append(f"{key} 未能转成英文，保留原文")
                 result[key] = item.get(key)
-        task = tasks.get(str(row.get("task_id") or "").strip())
+        # A task already chosen on the segment counts when the model gives none.
+        task = tasks.get(str(row.get("task_id") or "").strip()) or tasks.get(item.get("task_id") or "")
         sub_id = str(row.get("subtask_id") or "").strip()
         result["task_id"] = task["id"] if task else ""
         result["subtask_id"] = sub_id if task and any(s["id"] == sub_id for s in task.get("subtasks", [])) else ""

@@ -26,7 +26,14 @@ const reasonText = {
   head_vio_reset: "VIO 重置，请重新录制",
   missing_head_pose_or_calibration: "缺少同步 VIO 或标定",
   image_decode_failed: "画面解码失败",
+  teleop_stream_missing: "没有机械臂状态",
+  teleop_arm_missing: "状态流中缺少这条手臂",
+  teleop_pose_invalid: "机械臂位姿无效",
+  missing_head_frame: "此时刻缺少头部画面",
 };
+// Functions, not inline reads: armCards has a local named status.
+const teleopMode = () => status?.capture_mode === "teleop";
+const liveTeleop = () => status?.teleop || {};
 let mode = "capture",
   status = null,
   records = [],
@@ -41,6 +48,9 @@ let mode = "capture",
   // A 模型逐段标注 request is being queued / a 中文转英文 request is running.
   labelBusy = false,
   translateBusy = false,
+  // The segment object open in the editor: labels typed there go straight into
+  // it (applyLabels), so leaving it is when its Chinese gets translated.
+  openPart = null,
   // Model jobs of every recording (GET /api/jobs), for the queue panel.
   jobList = [],
   editing = -1,
@@ -146,6 +156,14 @@ function installGenerated(next) {
   generated = !replacing;
   return replacing;
 }
+// The 有未保存修改 tag in the recordings list, without reloading the list.
+function markWip(name, on) {
+  const r = records.find((x) => x.name === name);
+  if (r && r.wip !== on) {
+    r.wip = on;
+    renderDrawer();
+  }
+}
 // Unsaved edits are stashed on the server (segments_wip.json) two seconds after
 // the last change, so a reload or a crashed browser does not lose them;
 // 保存全部标注 still writes segments.json and clears the stash.
@@ -155,6 +173,7 @@ async function saveWip() {
   const name = selectedName;
   try {
     await api(base() + "/wip", "POST", { segments: parts });
+    markWip(name, true);
   } catch (e) {
     if (name === selectedName) notice("未保存的修改暂存失败：" + e.message, true);
   }
@@ -181,9 +200,11 @@ async function offerWip(name) {
     setDirty(true);
     notice("已恢复暂存的修改，确认后点「保存全部标注」");
     offerUndo("撤销恢复", previous);
+    applyPendingTranslations();
   };
   drop.onclick = async () => {
     await api(base() + "/wip", "DELETE").catch(() => {});
+    markWip(name, false);
     notice("已丢弃暂存的修改");
   };
   $("message").append(restore, drop);
@@ -313,7 +334,7 @@ function armCards(arms = {}, grippers = {}, rates = {}) {
   for (const side of sides) {
     const p = arms[side],
       g = grippers[side],
-      rate = rates["gripper/" + side],
+      rate = mode === "capture" && teleopMode() ? liveTeleop().rate_hz : rates["gripper/" + side],
       card = el("section", undefined, "arm-card " + side),
       heading = el("div", undefined, "arm-title"),
       status = el("div", undefined, "arm-status-group");
@@ -350,9 +371,11 @@ function armCards(arms = {}, grippers = {}, rates = {}) {
     const detail =
       p?.valid && p.marker_ids
         ? `标记 ${p.marker_ids.join(", ")} · ${p.single_face ? "单面定位" : "多面定位"} · 重投影 ${p.reprojection_px.toFixed(2)} px`
-        : mode === "capture"
-          ? "等待 cube 观测及串口开合度"
-          : "与当前回放时刻同步";
+        : mode === "capture" && teleopMode()
+          ? `机械臂指尖 · 阶段 ${liveTeleop().stage || "—"} · 开口${g?.valid ? (g.measured ? "来自夹爪电机反馈" : "暂无反馈，按下发指令") : "无数据"}`
+          : mode === "capture"
+            ? "等待 cube 观测及串口开合度"
+            : "与当前回放时刻同步";
     card.append(heading, values, el("p", detail, "arm-detail"));
     $("armCards").append(card);
   }
@@ -374,7 +397,66 @@ function liveArms(s) {
     }),
   );
 }
+function teleopReadiness(s) {
+  const age = (k) => s.sources_age_s[k] ?? Infinity,
+    t = s.teleop || {},
+    arm = (side) => s.arms[s.arm_bindings[side]];
+  return [
+    [
+      "Insight9 图像",
+      age("image/head") < 2,
+      age("image/head") < 2 ? `${s.source_rates_hz["image/head"] || 0} Hz` : "等待接入",
+    ],
+    [
+      "机械臂状态流",
+      !!t.connected,
+      t.error
+        ? t.error
+        : t.connected
+          ? `${t.rate_hz} Hz · ${t.stage || "—"}`
+          : `等待 UDP ${t.port ?? ""}（启动 TJ_teleoperation_pico）`,
+    ],
+    ...sides.map((side) => [
+      title(side) + "臂",
+      !!arm(side)?.valid,
+      arm(side)?.valid ? "就绪" : reasonText[arm(side)?.reason] || "未就绪",
+    ]),
+    ...sides.map((side) => {
+      const g = s.grippers[side];
+      return [title(side) + "夹爪", !!g?.valid, g?.valid ? (g.measured ? "电机反馈" : "仅指令") : "未就绪"];
+    }),
+  ];
+}
+let lastRecordEvent; // undefined until the first status poll
+function followRecordEvent(event) {
+  // Recordings started or stopped from the controller (or the HTTP API):
+  // the page did not ask, so say what happened. The first poll only notes
+  // where the sequence is; a restarted server starts it again.
+  const seq = event?.seq ?? 0;
+  if (lastRecordEvent === undefined || seq === lastRecordEvent) {
+    lastRecordEvent = seq;
+    return;
+  }
+  lastRecordEvent = seq;
+  if (!event) return;
+  const who = { controller: "手柄", http: "接口", watchdog: "系统" }[event.source] || event.source;
+  if (event.error) notice(`${who}${event.action === "start" ? "开始" : "结束"}录制被拒绝：${event.error}`, true);
+  else if (event.source === "watchdog") notice(`${event.reason || "已自动结束录制"}：${event.session}`, true);
+  else if (event.action === "start") notice(`${who}已开始录制 ${event.session}`);
+  else notice(`${who}已结束录制，${event.session} 已保存，可在回放与标注中查看`);
+  refresh().catch(() => {});
+}
 function readiness(s) {
+  if (s.capture_mode === "teleop") {
+    $("readiness").replaceChildren(
+      ...teleopReadiness(s).map(([label, ok, value]) => {
+        const d = el("div", undefined, "ready-item" + (ok ? " ok" : ""));
+        d.append(el("i"), el("strong", label), el("span", value));
+        return d;
+      }),
+    );
+    return;
+  }
   const age = (k) => s.sources_age_s[k] ?? Infinity;
   const items = [
     [
@@ -444,11 +526,24 @@ async function pollStatus() {
     $("recordName").disabled = !!s.recording;
     if (document.activeElement !== $("vioEnabled")) $("vioEnabled").checked = s.vio_enabled;
     $("vioEnabled").disabled = !!s.recording;
+    $("vioEnabled").parentElement.hidden = s.capture_mode === "teleop";
+    for (const b of document.querySelectorAll("[data-capture-mode]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.captureMode === s.capture_mode));
+      b.disabled = !!s.recording;
+    }
+    syncRecordName(s);
+    followRecordEvent(s.record_event);
+    $("poseSource").innerHTML =
+      s.capture_mode === "teleop"
+        ? "遥操作 · 机械臂状态流<br />公共坐标系 W（指尖 168 mm）"
+        : "ArUco cube 定位<br />Insight9 VIO 参考系";
     readiness(s);
     devicePanel.update(s);
     $("footerState").textContent = s.recording
       ? `正在保存 ${s.recording}`
-      : s.calibrated
+      : s.capture_mode === "teleop"
+        ? "采集服务运行中 · 遥操作（左手柄 Y 键开始/结束录制）"
+        : s.calibrated
         ? "采集服务运行中"
         : "采集服务运行中，等待设备数据";
     if (mode === "capture") {
@@ -466,6 +561,7 @@ async function pollStatus() {
     if (s.error) notice(s.error, true);
     updateControls();
   } catch (e) {
+    console.warn("status poll failed:", e);
     status = null;
     devicePanel.update(null);
     $("connection").textContent = "服务连接中断";
@@ -641,7 +737,6 @@ function changeMode() {
   $("reviewPanel").hidden = mode !== "review";
   $("qualityPanel").hidden = mode === "capture";
   $("exportPanel").hidden = mode !== "quality";
-  $("batchBar").hidden = mode !== "review";
   $("cameraTitle").textContent = mode === "capture" ? "相机画面" : "同步视频";
   scene.setVisible(mode !== "quality");
   lerobot.setVisible(mode === "quality");
@@ -782,6 +877,7 @@ async function pollJobs() {
     if (!was || j.running || j.session !== selectedName || !review) continue;
     if (j.kind === "label") api(base() + "/label").then((job) => applyLabelJob(job, false)).catch(() => {});
     else if (j.kind === "draft") loadDraft(selectedName, true);
+    else if (j.kind === "translate") applyPendingTranslations();
   }
   renderJobs();
   updateModelButtons();
@@ -872,8 +968,10 @@ function renderDrawer() {
       const tags = el("span", undefined, "tags");
       const tag = (text, cls) => tags.append(el("i", text, cls));
       if (r.status !== "stopped") tag("录制中", "todo");
-      else if (r.annotated) tag("已标注");
+      else if (r.annotated) tag(`已完成 · ${r.segment_count} 段`, "done");
       else tag(r.drafted ? "有草稿" : "未标注", "todo");
+      if (r.status === "stopped" && r.wip) tag("有未保存修改", "todo");
+      if (r.capture_mode === "teleop") tag("遥操作");
       if (r.pose_offline) tag("已重算");
       if (r.exported_to?.length) tag("已导出");
       b.append(el("strong", r.name), el("small", `${sessionTimestamp(r)} · ${seconds(r.duration_s, 1)}`), tags);
@@ -1021,6 +1119,7 @@ async function selectSession(name) {
     // Discarded on purpose: do not offer the stash back next time.
     clearTimeout(wipTimer);
     api(base() + "/wip", "DELETE").catch(() => {});
+    markWip(selectedName, false);
   }
   playing = false;
   updatePlay();
@@ -1064,11 +1163,16 @@ async function selectSession(name) {
     loadService();
     // A finished labelling job is offered once the draft is in: its labels
     // go onto segments by their bounds, and its notice must not be replaced.
+    // In order, each after the one before: the draft first (its 已自动载入
+    // notice used to land last and wipe the 恢复 button of the stash offer),
+    // then a finished labelling job, the stash, and translations that came
+    // back meanwhile (they land on restored text too, see the 恢复 button).
     loadDraft(name, true)
       .then(() => (name === selectedName ? api(base() + "/label") : null))
       .then((job) => applyLabelJob(job, true))
+      .then(() => (name === selectedName ? offerWip(name) : null))
+      .then(() => (name === selectedName ? applyPendingTranslations() : null))
       .catch(() => {});
-    offerWip(name);
     renderJobs();
     $("sessionMeta").textContent =
       `${seconds(data.duration_s, 1)} · ${data.streams.length} 路视频 · ${data.fps} Hz`;
@@ -1330,7 +1434,15 @@ function tick(now) {
 function updatePlay() {
   $("play").textContent = playing ? "Ⅱ 暂停" : "▶ 播放";
 }
+// Leaving a segment (another one opened, or the editor closed) translates any
+// Chinese typed into it.
+function leavePart(next) {
+  const left = openPart;
+  openPart = next;
+  if (left && left !== next && parts.includes(left)) autoTranslate(left);
+}
 function resetEditor() {
+  leavePart(null);
   editing = -1;
   editorDirty = false;
   $("editorTitle").textContent = "添加动作片段";
@@ -1345,6 +1457,7 @@ function resetEditor() {
 // jumping to the segment's start.
 function editPart(i, keepTime = false) {
   const p = parts[i];
+  leavePart(p);
   editing = i;
   editorDirty = false;
   $("from").value = p.start_s;
@@ -1537,8 +1650,10 @@ function updateModelButtons() {
       ? "所有片段都已填写：先 Ctrl / Shift 点击选中要重标的片段"
       : "分段不动，让模型逐段填写 task / subtask：有选中的片段（Ctrl / Shift 点击）就标选中的并覆盖，否则只标还没填写的。加入右侧队列，不用等待";
   $("translateParts").hidden = !configured || !review || !chinese;
-  $("translateParts").disabled = !up || reviewBusy || translateBusy;
-  $("translateParts").textContent = translateBusy ? "转换中…" : `中文转英文（${chinese} 段）`;
+  const waiting = parts.filter((p) => hasChinese(p) && !translating.has(p)).length;
+  $("translateParts").disabled = !up || reviewBusy || !waiting;
+  $("translateParts").textContent =
+    `中文转英文（${waiting} 段）` + (translating.size ? ` · ${translating.size} 段翻译中` : "");
   $("translateForm").hidden =
     !configured || !(CJK.test($("task").value) || CJK.test($("subtask").value));
 }
@@ -1620,72 +1735,160 @@ async function applyLabelJob(job, offer) {
   };
   $("message").append(yes, no);
 }
-// Shown in the 模型任务 panel while it runs; the result belongs to the
-// recording it was asked for, so it is dropped if the page moved on.
-async function translateItems(items) {
-  const name = selectedName;
-  const request = api("/api/annotation/translate", "POST", { items, session: name });
+// Translations run side by side (each is one short model request). The
+// server keeps each result with the segments it is for (bounds + the text
+// sent); applyPendingTranslations() fills in whatever has come back — on
+// return, after a save, when a recording is opened, after a reload — so a
+// late result is never lost because the page moved on meanwhile.
+const translating = new Set(); // segments with a translation in flight (for the button)
+async function translateItems(items, targets = []) {
+  const request = api("/api/annotation/translate", "POST", { items, targets, session: selectedName });
+  translateBusy = true;
+  updateModelButtons();
   setTimeout(pollJobs, 300);
   try {
-    const reply = await request;
-    if (name !== selectedName) throw Error("转换期间切换了录制，结果没有填入（可回到原录制重新转换）");
-    return reply.items;
+    return (await request).items;
   } finally {
     pollJobs();
   }
 }
-bind("translateParts", async () => {
-  if (editorDirty) throw Error("请先添加或更新正在编辑的片段，再转换");
-  const targets = parts.filter(hasChinese);
-  if (!targets.length) return;
-  // Each distinct (task, subtask) pair once: drafts repeat the same text a lot.
-  const keys = [...new Set(targets.map((p) => JSON.stringify([p.task || "", p.subtask || ""])))];
-  translateBusy = true;
+function translationDone() {
+  translateBusy = translating.size > 0;
   updateModelButtons();
-  notice(`正在把 ${targets.length} 段（${keys.length} 种）中文标注转成英文…`);
+}
+// Write a translation onto segment `p` (when its text is still `sent`).
+function applyTranslation(p, sent, r) {
+  if (!parts.includes(p) || (p.task || "") !== sent.task || (p.subtask || "") !== sent.subtask) return false;
+  p.task = r.task;
+  p.subtask = r.subtask;
+  if (r.task_id) p.task_id = r.task_id;
+  if (r.subtask_id) p.subtask_id = r.subtask_id;
+  if (r.flags?.length) p.flags = [...new Set([...(p.flags || []), ...r.flags])];
+  return true;
+}
+let pendingRun = Promise.resolve();
+function applyPendingTranslations() {
+  // One at a time, so two callers never fill the same result in twice.
+  pendingRun = pendingRun.then(fillPendingTranslations, fillPendingTranslations);
+  return pendingRun;
+}
+async function fillPendingTranslations() {
+  if (!review || !selectedName) return;
+  const name = selectedName;
+  let pending;
   try {
-    const results = await translateItems(keys.map((k) => ({ task: JSON.parse(k)[0], subtask: JSON.parse(k)[1] })));
-    const byKey = Object.fromEntries(keys.map((k, i) => [k, results[i]]));
-    const previous = parts.map((p) => ({ ...p }));
-    for (const p of targets) {
-      const r = byKey[JSON.stringify([p.task || "", p.subtask || ""])];
-      if (!r) continue;
-      p.task = r.task;
-      p.subtask = r.subtask;
-      if (r.task_id) p.task_id = r.task_id;
-      if (r.subtask_id) p.subtask_id = r.subtask_id;
-      if (r.flags?.length) p.flags = [...new Set([...(p.flags || []), ...r.flags])];
-    }
-    setDirty(true);
-    resetEditor();
-    renderParts();
-    const left = parts.filter(hasChinese).length;
-    notice(`已转换 ${targets.length - left} 段` + (left ? `，${left} 段仍含中文（悬停“存疑”查看原因）` : "") + "，保存后生效。");
-    offerUndo("撤销中文转英文", previous);
-  } finally {
-    translateBusy = false;
-    updateModelButtons();
+    pending = await api(base() + "/translations");
+  } catch {
+    return;
   }
+  if (name !== selectedName || !pending.length) return;
+  const previous = parts.map((p) => ({ ...p })),
+    near = (a, b) => Math.abs(a - b) < 2e-3;
+  let applied = 0;
+  const done = [];
+  for (const job of pending) {
+    let all = true;
+    for (const t of job.targets) {
+      const r = job.results[t.item];
+      if (!r) continue;
+      const sent = { task: t.task || "", subtask: t.subtask || "" };
+      // The segment by its bounds; or, if they moved, the only one still
+      // holding exactly the text that was sent.
+      const same = parts.filter((p) => (p.task || "") === sent.task && (p.subtask || "") === sent.subtask);
+      const p = same.find((x) => near(x.start_s, t.start_s) && near(x.end_s, t.end_s)) || (same.length === 1 ? same[0] : null);
+      if (p && applyTranslation(p, sent, r)) applied++;
+      else all = false;
+    }
+    // Kept until every segment got its English: text that is not there now
+    // (edits discarded, then the stash restored) can still match later. A
+    // segment already filled in never matches again (its text is English now).
+    if (all) done.push(job.id);
+  }
+  if (done.length) api(base() + "/translations", "POST", { ids: done }).catch(() => {});
+  if (!applied) return;
+  const changed = 0;
+  setDirty(true);
+  const keep = editing;
+  renderParts();
+  editing = keep;
+  // The open segment got its English: show it unless something is being typed.
+  if (editing >= 0 && !editorDirty) editPart(editing, true);
+  else highlightParts();
+  notice(
+    `已把 ${applied} 段中文自动翻译成英文` + (changed ? `（${changed} 段期间改过，未覆盖）` : "") + "，保存后生效",
+  );
+  offerUndo("撤销翻译", previous);
+}
+// Not bind(): that disables the button until the request returns, and these
+// buttons are shared by every segment, so one translation blocked the rest.
+function fire(id, fn) {
+  $(id).addEventListener("click", () => fn().catch((e) => notice(e.message, true)));
+}
+const targetOf = (p, item) => ({ start_s: p.start_s, end_s: p.end_s, task: p.task || "", subtask: p.subtask || "", item });
+fire("translateParts", async () => {
+  if (editorDirty) throw Error("请先添加或更新正在编辑的片段，再翻译");
+  const targets = parts.filter((p) => hasChinese(p) && !translating.has(p));
+  if (!targets.length) throw Error("含中文的片段都已在翻译中");
+  // Each distinct (task, subtask, task_id) once: drafts repeat the same text a lot.
+  const keyOf = (p) => JSON.stringify([p.task || "", p.subtask || "", p.task_id || ""]);
+  const keys = [...new Set(targets.map(keyOf))];
+  const items = keys.map((k) => {
+    const [task, subtask, task_id] = JSON.parse(k);
+    return { task, subtask, task_id };
+  });
+  targets.forEach((p) => translating.add(p));
+  notice(`正在翻译 ${targets.length} 段（${keys.length} 种）中文标注，可继续翻译或编辑其他片段…`);
+  try {
+    await translateItems(items, targets.map((p) => targetOf(p, keys.indexOf(keyOf(p)))));
+  } finally {
+    targets.forEach((p) => translating.delete(p));
+    translationDone();
+  }
+  await applyPendingTranslations();
 });
-bind("translateForm", async () => {
-  translateBusy = true;
+// Translate one saved segment in the background; the English is filled in
+// when it returns (applyPendingTranslations), wherever the page is by then.
+async function translatePart(target) {
+  if (!target || translating.has(target) || !hasChinese(target)) return;
+  translating.add(target);
   updateModelButtons();
   try {
-    const [r] = await translateItems([{ task: $("task").value, subtask: $("subtask").value }]);
-    if (r.task_id) fillTaskOptions(r.task_id);
-    if (r.subtask_id) fillSubtaskOptions(r.subtask_id);
-    $("task").value = r.task;
-    $("subtask").value = r.subtask;
-    editorDirty = true;
-    notice(
-      r.flags?.length
-        ? "部分没能转成英文：" + r.flags.join("；")
-        : "已转成英文" + (r.subtask_id || r.task_id ? "，并对上了动作表条目" : "") + "：确认后点「更新片段」",
+    await translateItems(
+      [{ task: target.task || "", subtask: target.subtask || "", task_id: target.task_id || "" }],
+      [targetOf(target, 0)],
     );
   } finally {
-    translateBusy = false;
-    updateModelButtons();
+    translating.delete(target);
+    translationDone();
   }
+  await applyPendingTranslations();
+}
+// Every segment saved with Chinese in it is translated right away (when the
+// service is up): no button to press.
+function autoTranslate(p) {
+  if (p && service?.health && hasChinese(p)) translatePart(p).catch((e) => notice("自动翻译失败：" + e.message, true));
+}
+fire("translateForm", async () => {
+  // An existing segment: keep what was typed (as 更新片段 would; that also
+  // starts the translation) so the editor is free for the next one at once.
+  if (editing >= 0) {
+    const target = editorDirty ? commitEditor() : parts[editing];
+    if (target && !editorDirty) translatePart(target);
+    return;
+  }
+  // A segment being added: translate the form fields in place.
+  const sent = { task: $("task").value, subtask: $("subtask").value };
+  const [r] = await translateItems([{ ...sent, task_id: $("taskId").value }]).finally(translationDone);
+  if (editing >= 0 || $("task").value !== sent.task || $("subtask").value !== sent.subtask) {
+    notice("翻译回来时编辑区已经换了内容，没有填入", true);
+    return;
+  }
+  if (r.task_id) fillTaskOptions(r.task_id);
+  if (r.subtask_id) fillSubtaskOptions(r.subtask_id);
+  $("task").value = r.task;
+  $("subtask").value = r.subtask;
+  editorDirty = true;
+  notice("已翻译成英文" + (r.subtask_id || r.task_id ? "，并对上了动作表条目" : "") + "：确认后点「添加片段」");
 });
 for (const id of ["task", "subtask"]) $(id).addEventListener("input", () => updateModelButtons());
 // B: the first segment boundary after the playhead moves back onto it;
@@ -1799,9 +2002,12 @@ function pickPart(i, e) {
     const a = parts.indexOf(anchor);
     selection = new Set(parts.slice(Math.min(a, i), Math.max(a, i) + 1));
   } else {
+    // Moving to another segment keeps what was typed in the open one (and so
+    // translates it if it is Chinese) instead of dropping it.
+    if (editorDirty && editing >= 0 && parts[editing] !== p && !commitEditor()) return;
     selection = new Set([p]);
     anchor = p;
-    editPart(i);
+    editPart(parts.indexOf(p));
   }
   highlightParts();
 }
@@ -2240,6 +2446,7 @@ function renderQualitySessions() {
         "small",
         `${sessionTimestamp(r)} · ${seconds(r.duration_s, 1)}` +
           sessionStatusSuffix(r) +
+          (r.capture_mode === "teleop" ? " · 遥操作" : "") +
           (r.pose_offline ? " · 已离线重算" : "") +
           (r.drafted && !r.annotated ? " · 有预标注草稿" : "") +
           (r.exported_to.length
@@ -2475,6 +2682,45 @@ $("vioEnabled").addEventListener("change", async () => {
     if (status) input.checked = status.vio_enabled;
   }
 });
+let recordNameSynced = false;
+function syncRecordName(s) {
+  // The server keeps the name for recordings started from the controller.
+  const input = $("recordName");
+  if (!recordNameSynced) {
+    recordNameSynced = true;
+    if (!s.record_name && input.value.trim()) return pushRecordName();
+  }
+  if (document.activeElement !== input && s.record_name && input.value !== s.record_name)
+    input.value = s.record_name;
+}
+async function pushRecordName() {
+  const name = $("recordName").value.trim();
+  if (name && !/^[A-Za-z0-9_-]+$/.test(name)) return;
+  try {
+    await api("/api/settings", "POST", { record_name: name });
+    if (status) status.record_name = name;
+  } catch (e) {
+    notice(e.message, true);
+  }
+}
+$("recordName").addEventListener("change", pushRecordName);
+for (const b of document.querySelectorAll("[data-capture-mode]"))
+  b.addEventListener("click", async () => {
+    const target = b.dataset.captureMode;
+    if (status?.capture_mode === target) return;
+    try {
+      await api("/api/settings", "POST", { capture_mode: target });
+      if (status) status.capture_mode = target;
+      notice(
+        target === "teleop"
+          ? "已切换到遥操作：位姿、开合度和关节来自机械臂状态流，左手柄 Y 键可开始/结束录制"
+          : "已切换到手持 UMI：位姿来自 cube，开合度来自编码器",
+      );
+      pollStatus();
+    } catch (e) {
+      notice(e.message, true);
+    }
+  });
 bind("start", async () => {
   const name = $("recordName").value.trim();
   if (name && !/^[A-Za-z0-9_-]+$/.test(name))
@@ -2595,6 +2841,7 @@ function commitEditor() {
   setDirty(true);
   resetEditor();
   renderParts();
+  autoTranslate(p);
   return p;
 }
 $("segmentForm").onsubmit = (e) => {
@@ -3082,6 +3329,10 @@ bind("save", async () => {
     installReview(data);
     seek(t);
     notice("标注已保存");
+    // The list shows 已完成 · N 段 right away, not after the next reload.
+    refresh().catch(() => {});
+    // Translations of text that was saved in Chinese land on the saved segments.
+    applyPendingTranslations();
   } finally {
     reviewBusy = false;
     updateControls();

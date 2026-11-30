@@ -45,7 +45,7 @@ class Capture:
                 {
                     key: value
                     for key, value in json.loads(override.read_text()).items()
-                    if key in ("rgb", "serial", "fps", "vio_enabled")
+                    if key in ("rgb", "serial", "fps", "vio_enabled", "capture_mode", "record_name")
                 }
             )
         names = ["head"] + [x["name"] for x in self.config.get("rgb", [])]
@@ -63,7 +63,11 @@ class Capture:
             or not 0 < self.config.get("sync_tolerance_ms", 40) <= 100
         ):
             raise ValueError("fps 或同步容差超出范围")
+        if self.config.get("capture_mode", "umi") not in ("umi", "teleop"):
+            self.config["capture_mode"] = "umi"
         self.pose = DirectPose(self.config)
+        # teleop.Link, attached by the app: robot state in 遥操作 mode.
+        self.teleop = None
         self.lock = threading.RLock()
         # ~370 samples/s with four 60 fps USB cameras: 512 rides out the
         # writer briefly waiting on a head frame without dropping samples.
@@ -155,6 +159,8 @@ class Capture:
             ok, jpeg = cv2.imencode(".jpg", cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE))
             if ok:
                 display = jpeg.tobytes()
+        if bgr is not None and not self.teleop_mode():
+            # Teleop poses come from the robot: no cubes to look for.
             detections = self._head_detector().detectMarkers(
                 cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             )
@@ -217,24 +223,36 @@ class Capture:
                 raise ValueError("串口未连接，无法发送命令")
             port.write((line + "\n").encode())
 
+    def teleop_mode(self):
+        return self.config.get("capture_mode") == "teleop"
+
     def start(self, label=None):
         with self.lock:
             if self.active or self.draining or self.reconfiguring:
                 raise ValueError("已经在录制或正在停止")
-            if (
-                time.monotonic() - self.latest.get("image/head", 0) > 2
-                or self.intrinsic is None
-                or self.imu_from_rgb is None
-            ):
-                raise ValueError("等待 Insight9 RGB、CameraInfo 和 IMU→RGB 外参")
-            if self.config.get("vio_enabled", True) and (
-                self.pose.last_vio is None
-                or time.monotonic() - self.latest.get("vio/head", 0) > 2
-            ):
-                raise ValueError("等待 Insight9 VIO")
-            if not self.config.get("vio_enabled", True) and self.pose.gravity_up is None:
-                raise ValueError("等待 Insight9 IMU 重力方向")
-            label = (label or "").strip() or "My_Capture"
+            teleop = self.teleop_mode()
+            if teleop:
+                # Poses come from the robot: no intrinsics, extrinsic or VIO needed.
+                if time.monotonic() - self.latest.get("image/head", 0) > 2:
+                    raise ValueError("等待 Insight9 RGB")
+                if self.teleop is None or not self.teleop.fresh():
+                    port = self.teleop.config["port"] if self.teleop else "?"
+                    raise ValueError(f"没有收到遥操作状态流（UDP {port}），请先启动 TJ_teleoperation_pico")
+            else:
+                if (
+                    time.monotonic() - self.latest.get("image/head", 0) > 2
+                    or self.intrinsic is None
+                    or self.imu_from_rgb is None
+                ):
+                    raise ValueError("等待 Insight9 RGB、CameraInfo 和 IMU→RGB 外参")
+                if self.config.get("vio_enabled", True) and (
+                    self.pose.last_vio is None
+                    or time.monotonic() - self.latest.get("vio/head", 0) > 2
+                ):
+                    raise ValueError("等待 Insight9 VIO")
+                if not self.config.get("vio_enabled", True) and self.pose.gravity_up is None:
+                    raise ValueError("等待 Insight9 IMU 重力方向")
+            label = (label or "").strip() or ("Teleop" if teleop else "My_Capture")
             if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
                 raise ValueError("录制名称只能包含字母、数字、下划线和短横线")
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -247,7 +265,8 @@ class Capture:
             directory.mkdir()
             self.started = time.monotonic()
             self.session_generation = self.pose.generation
-            self.reference_pending = True
+            # The teleop frame W is fixed: no reference pose to wait for.
+            self.reference_pending = not teleop
             self.history.clear()
             self.history_epoch += 1
             self.error = None
@@ -269,6 +288,9 @@ class Capture:
                         "clock": "host_monotonic; USB RGB at V4L2 capture, other sources at receive",
                         "status": "recording",
                         "calibration": self.calibration,
+                        "capture_mode": "teleop" if teleop else "umi",
+                        **({"teleop": self.teleop.config, "reference_frame": self.teleop.config["frame"]}
+                           if teleop else {}),
                     },
                 )
                 write_json(directory / "segments.json", [])
@@ -280,7 +302,7 @@ class Capture:
             self.active = name
             return self.active
 
-    def stop(self):
+    def stop(self, reason=None):
         with self.stop_lock:
             with self.lock:
                 if not self.active:
@@ -301,6 +323,8 @@ class Capture:
                         error=self.error,
                         queue_drops=self.drops,
                     )
+                    if reason:
+                        meta["stop_reason"] = reason
                     write_json(path, meta)
                 finally:
                     self.db.close()
@@ -352,7 +376,7 @@ class Capture:
                         else json.dumps(value, allow_nan=False).encode()
                     )
                     self._save(session, kind, name, seconds, stamp, payload)
-                    if kind == "gripper":
+                    if kind == "gripper" and not self.teleop_mode():
                         self.grippers[name] = {**value, "received": seconds}
                     if kind == "image" and (name == "head" or converted):
                         self.preview[name] = display_value
@@ -365,7 +389,14 @@ class Capture:
                                 self.pose.reset_reference()
                         if self.reference_pending and session == self.active:
                             self.pose.reset_reference()
-                        if (
+                        if self.teleop_mode():
+                            # Live view only: the robot rows themselves are
+                            # recorded and interpolated onto the head frames
+                            # at export time.
+                            self.observation = (
+                                self.teleop.observation() if self.teleop is not None else {}
+                            )
+                        elif (
                             (vio_enabled and head is None)
                             or self.intrinsic is None
                             or self.imu_from_rgb is None
@@ -486,8 +517,15 @@ class Capture:
                         **value,
                         "valid": value["valid"] and now - value["received"] < 1,
                     }
-                    for side, value in self.grippers.items()
+                    for side, value in (
+                        self.teleop.grippers()
+                        if self.teleop_mode() and self.teleop is not None
+                        else self.grippers
+                    ).items()
                 },
+                "capture_mode": self.config.get("capture_mode", "umi"),
+                "record_name": self.config.get("record_name", ""),
+                "teleop": self.teleop.status() if self.teleop is not None else None,
                 "history_epoch": self.history_epoch,
                 "fps": self.config.get("fps", 20),
                 "vio_enabled": self.config.get("vio_enabled", True),

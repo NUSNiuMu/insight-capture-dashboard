@@ -33,7 +33,7 @@
         <div class="connection">
           <i id="connectionDot"></i><span id="connection">连接中…</span>
         </div>
-        <p>ArUco cube 定位<br />Insight9 VIO 参考系</p>
+        <p id="poseSource">ArUco cube 定位<br />Insight9 VIO 参考系</p>
         <span class="version">x86 工作台</span>
       </div>
     </aside>
@@ -49,6 +49,34 @@
         ><span id="drawerSelected" class="muted">勾选录制可批量处理</span>
       </div>
       <div id="drawerList" class="drawer-list" role="listbox"></div>
+      <details id="batchBar" class="drawer-batch" open>
+        <summary>批量处理 <span class="muted">作用于勾选的录制，未勾选时处理全部</span></summary>
+        <div class="batch-group">
+          <button
+            id="recomputeAll"
+            class="quiet"
+            title="对录制依次离线重算（录制进行中也可运行，会自动降速让出 CPU）"
+          >
+            全部离线重算</button
+          ><label title="勾选后跳过已有离线结果的录制"
+            ><input id="recomputeOnlyMissing" type="checkbox" checked />只算尚未重算的</label
+          ><label
+            title="只在粗检出的标记附近做 AprilTag 精化，约快 2–4 倍；实测会漏掉约 14% 的标记，精度略低"
+            ><input id="recomputeFast" type="checkbox" />快速模式</label
+          ><span id="recomputeAllStatus" class="muted"></span>
+        </div>
+        <div class="batch-group">
+          <button
+            id="draftAll"
+            class="quiet"
+            title="用推理服务为录制生成预标注草稿，进入右侧「模型任务」队列；完成后打开录制即可载入核对"
+          >
+            全部预标注</button
+          ><label title="勾选后跳过已有标注或草稿的录制"
+            ><input id="draftOnlyMissing" type="checkbox" checked />只标尚未标注的</label
+          ><span id="draftAllStatus" class="muted"></span>
+        </div>
+      </details>
       <div id="drawerResize" class="drawer-resize" title="拖动调整宽度，双击恢复默认" aria-hidden="true"></div>
     </aside>
     <button id="drawerToggle" class="drawer-toggle" type="button" hidden title="展开 / 收起录制列表" aria-label="展开或收起录制列表">‹</button>
@@ -91,7 +119,14 @@
         <div class="context-bar">
           <p id="contextHint">检查视频、定位和开合度，准备一次完整采集。</p>
           <div class="legend">
-            <span><i class="left-color"></i>左手</span
+            <span
+              class="mode-toggle"
+              role="group"
+              aria-label="采集方式"
+              title="手持 UMI：位姿来自 cube、开合度来自编码器；遥操作：位姿、开合度和关节来自 TJ_teleoperation_pico 的机械臂状态流，左手柄 Y 键开始/结束录制"
+              >采集方式<button type="button" data-capture-mode="umi">手持 UMI</button
+              ><button type="button" data-capture-mode="teleop">遥操作</button></span
+            ><span><i class="left-color"></i>左手</span
             ><span><i class="right-color"></i>右手</span
             ><span class="sample-rate"
               ><label for="sampleRate">采样</label
@@ -135,31 +170,6 @@
           ><button id="deleteSession" class="quiet delete-action">
             删除录制</button
           ><span id="sessionMeta" class="muted"></span>
-        </div>
-        <div id="batchBar" class="batch-bar" hidden>
-          <strong>批量处理</strong
-          ><button
-            id="recomputeAll"
-            class="quiet"
-            title="对所有已停止的录制依次离线重算（录制进行中也可运行，会自动降速让出 CPU）"
-          >
-            全部离线重算</button
-          ><label title="勾选后跳过已有离线结果的录制"
-            ><input id="recomputeOnlyMissing" type="checkbox" checked />只算尚未重算的</label
-          ><label
-            title="只在粗检出的标记附近做 AprilTag 精化，约快 2–4 倍；实测会漏掉约 14% 的标记，精度略低"
-            ><input id="recomputeFast" type="checkbox" />快速模式</label
-          ><span id="recomputeAllStatus" class="muted"></span
-          ><span class="batch-sep"></span
-          ><button
-            id="draftAll"
-            class="quiet"
-            title="用推理服务为录制生成预标注草稿，完成后打开录制即可载入核对"
-          >
-            全部预标注</button
-          ><label title="勾选后跳过已有标注或草稿的录制"
-            ><input id="draftOnlyMissing" type="checkbox" checked />只标尚未标注的</label
-          ><span id="draftAllStatus" class="muted"></span>
         </div>
         <div id="stage" class="stage">
           <section class="panel cameras-panel">

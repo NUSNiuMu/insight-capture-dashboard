@@ -285,3 +285,13 @@ def test_translate_skips_items_without_chinese():
 
     out = translate("http://unused", [{"task": "Pick the cup", "subtask": ""}])
     assert out == [{"task": "Pick the cup", "subtask": "", "task_id": "", "subtask_id": "", "flags": []}]
+
+
+def test_translate_uses_the_segments_chosen_task_for_subtask_ids():
+    from insight_capture.vlm_service.prompt import build_translate_prompt, parse_translate_answer
+
+    items = [{"task": "", "subtask": "向左移动", "task_id": "a01_move_gripper_left"}]
+    assert "已选定动作表 task `a01_move_gripper_left`" in build_translate_prompt(items, TABLE)
+    answer = '{"items": [{"task": "", "subtask": "Move the left gripper to the left", "task_id": "", "subtask_id": "move_left"}]}'
+    row = parse_translate_answer(answer, items, TABLE)["items"][0]
+    assert (row["task_id"], row["subtask_id"], row["task"]) == ("a01_move_gripper_left", "move_left", "")

@@ -24,7 +24,7 @@ from insight_capture.postprocess.datasets.lerobot import (
 )
 from insight_capture.runtime.mapping.geometry import rotation_distance_deg
 from .capture import write_json
-from . import export_views
+from . import export_views, teleop
 from .pose_track import OFFLINE_DB, pose_settings, smooth_arm
 
 # Ported from the auto_pause episode splitter in
@@ -97,7 +97,22 @@ def _offsets(times, indices, valid, reference):
     }
 
 
-def align(path):
+JOINT_NAMES = [f"{s}.joint{i}_deg" for s in ("left", "right") for i in range(1, teleop.JOINTS + 1)]
+JOINT_FEATURES = {
+    key: {"dtype": "float32", "shape": [2 * teleop.JOINTS], "names": JOINT_NAMES}
+    for key in ("observation.joints", "action.joints")
+}
+
+
+def is_teleop(meta):
+    return meta.get("capture_mode") == "teleop"
+
+
+def align(path, extras=None):
+    """Session rows on the uniform grid. ``extras`` (a dict), when given,
+    receives the teleop joint columns: "joints" (measured, n x 14 deg),
+    "joint_commands" (commanded, falling back to measured while the teleop
+    program sends none) and their validity."""
     meta = json.loads((path / "session.json").read_text())
     if meta["status"] != "stopped":
         raise ValueError("请先停止录制；中断录制保留原始 SQLite，暂不导出")
@@ -112,8 +127,13 @@ def align(path):
         np.zeros((len(grid), 20), bool),
     )
     video, ratios, masks, offsets = {}, {}, {}, {}
+    teleop_mode = is_teleop(meta)
     track = pose_settings(path, meta)
-    if track["source"] == "offline":
+    if teleop_mode:
+        # Robot poses: exact, nothing to recompute or smooth.
+        track = {"source": "teleop", "filter_hz": 0.0, "offline": None}
+        pose_db, correction = None, np.eye(4)
+    elif track["source"] == "offline":
         if not (path / OFFLINE_DB).is_file():
             raise ValueError("离线重算结果不存在，请重新离线重算或切回实时轨迹")
         pose_db = sqlite3.connect(f"file:{path / OFFLINE_DB}?mode=ro", uri=True)
@@ -166,9 +186,50 @@ def align(path):
             fresh &= hf
         poses = [json.loads(r[2]) for r in rows]
         reasons = {"left": [None] * len(grid), "right": [None] * len(grid)}
+        robot = None
+        if teleop_mode:
+            settings = meta.get("teleop") or teleop.settings(config)
+            robot = teleop.series(
+                db.execute(
+                    "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name='arms' ORDER BY t"
+                ).fetchall(),
+                settings,
+            )
+            joints = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)
+            joints_ok = np.zeros((len(grid), 2), bool)
+            commands = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)
+            commands_ok = np.zeros((len(grid), 2), bool)
+            measured = []
         for side, offset in [("left", 0), ("right", 10)]:
             target = config["arms"][side]
-            for i in np.flatnonzero(fresh):
+            if robot is not None:
+                arm, times = robot[side], robot["times"]
+                gap = settings["max_sample_gap_s"]
+                matrices, ok = teleop.interpolate_poses(times, arm["tip"], arm["tip_ok"], reference, gap, tolerance)
+                ok &= hf
+                for i in range(len(grid)):
+                    reasons[side][i] = None if ok[i] else ("teleop_stream_missing" if hf[i] else "missing_head_frame")
+                state[ok, offset : offset + 3] = matrices[ok, :3, 3]
+                state[ok, offset + 3 : offset + 9] = matrices[ok, :2, :3].reshape(-1, 6)
+                valid[ok, offset : offset + 9] = True
+                gripper_t, gripper_w = teleop.gripper_series(arm)
+                width, gok = teleop.interpolate_linear(
+                    gripper_t, gripper_w, np.ones(len(gripper_t), bool), reference,
+                    settings["max_gripper_gap_s"], tolerance,
+                )
+                gok &= hf
+                state[gok, offset + 9] = width[gok, 0]
+                valid[gok, offset + 9] = True
+                if arm["width_ok"].any():
+                    measured.append(float(arm["measured"][arm["width_ok"]].mean()))
+                k = 0 if side == "left" else 1
+                columns = slice(k * teleop.JOINTS, (k + 1) * teleop.JOINTS)
+                value, jok = teleop.interpolate_linear(times, arm["joints"], arm["joints_ok"], reference, gap, tolerance)
+                joints[:, columns], joints_ok[:, k] = value, jok & hf
+                value, cok = teleop.hold(times, arm["command"], arm["command_ok"], reference, gap)
+                commands[:, columns] = np.where(cok[:, None], value, joints[:, columns])
+                commands_ok[:, k] = (cok | jok) & hf
+            for i in np.flatnonzero(fresh) if robot is None else []:
                 pose = poses[indices[i]].get(target, {})
                 reasons[side][i] = pose.get("reason")
                 if pose.get("valid"):
@@ -179,19 +240,22 @@ def align(path):
                             matrix[:3, 3], matrix[:2, :3].reshape(-1)
                         ]
                         valid[i, offset : offset + 9] = True
-            smooth_arm(
-                state[:, offset : offset + 9],
-                valid[:, offset : offset + 9].all(1),
-                fps,
-                track["filter_hz"],
-            )
-            rows_g = db.execute(
+            if robot is None:
+                smooth_arm(
+                    state[:, offset : offset + 9],
+                    valid[:, offset : offset + 9].all(1),
+                    fps,
+                    track["filter_hz"],
+                )
+            # Teleop openings come from the robot above, not the hand encoders.
+            rows_g = [] if robot is not None else db.execute(
                 "SELECT t,payload FROM samples WHERE kind='gripper' AND name=? ORDER BY t",
                 (side,),
             ).fetchall()
             gripper_times = np.array([r[0] for r in rows_g])
             gi, gf = nearest(gripper_times, reference, tolerance)
-            offsets["gripper." + side] = _offsets(gripper_times, gi, gf, reference)
+            if robot is None:
+                offsets["gripper." + side] = _offsets(gripper_times, gi, gf, reference)
             for i in np.flatnonzero(gf):
                 value = json.loads(rows_g[gi[i]][1])
                 if value.get("valid") and np.isfinite(value["width_m"]):
@@ -225,7 +289,9 @@ def align(path):
     ratios["all_required"] = float(all_valid.mean()) if len(grid) else 0
     masks["all_required"] = all_valid
     refinement = (
-        (track["offline"] or {}).get("corner_refinement")
+        None
+        if teleop_mode
+        else (track["offline"] or {}).get("corner_refinement")
         if track["source"] == "offline"
         else config["cube_marker_relative_localization"].get("corner_refinement", "none")
     )
@@ -258,7 +324,32 @@ def align(path):
                 else "none"
             ),
         },
+        "capture_mode": "teleop" if teleop_mode else "umi",
     }
+    if robot is not None:
+        times = robot["times"]
+        steps = np.diff(times)
+        report["sync_policy"] = (
+            "rows anchored on Insight9 frames (source stamp); robot state (sender stamp shifted by the minimal "
+            "receive latency) interpolated at each frame: position linear, rotation slerp, gripper linear at "
+            "the motor feedback time; commanded joints held"
+        )
+        report["pose_trajectory"].update(
+            tool=settings["tool"], frame=settings["frame"], rotate_to_model_deg=settings["rotate_to_model_deg"],
+        )
+        report["teleop"] = {
+            "robot_samples": int(len(times)),
+            "robot_rate_hz": round(1 / float(np.median(steps)), 1) if len(steps) and np.median(steps) > 0 else 0,
+            "max_robot_gap_ms": round(float(steps.max()) * 1000, 1) if len(steps) else None,
+            "gripper_measured_ratio": round(float(np.mean(measured)), 3) if measured else 0,
+            "stages": {k: robot["stage"].count(k) for k in dict.fromkeys(robot["stage"]) if k},
+            "joints_valid_ratio": float(joints_ok.all(1).mean()) if len(grid) else 0,
+        }
+        if extras is not None:
+            extras.update(
+                joints=joints, joints_ok=joints_ok.all(1),
+                joint_commands=commands, joint_commands_ok=commands_ok.all(1),
+            )
     return meta, grid, state, video, all_valid, report, reasons
 
 
@@ -459,7 +550,7 @@ def _capture_role(name):
     return name
 
 
-def _modality(video_names, views=None):
+def _modality(video_names, views=None, joints=False):
     """meta/modality.json for a fixed left+right session (offsets 0/10 into
     the 20-dim state, matching ARM_STATE_NAMES). Adapted from the merged
     UMI pipeline's ``_modality()`` in postprocess/datasets/lerobot.py, which
@@ -481,6 +572,11 @@ def _modality(video_names, views=None):
                 "unit": unit,
             }
             action[name] = {**state[name], "original_key": "action"}
+    if joints:
+        for side, offset in (("left", 0), ("right", teleop.JOINTS)):
+            indices = list(range(offset, offset + teleop.JOINTS))
+            state[f"{side}_arm_joints"] = {"original_key": "observation.joints", "indices": indices, "unit": "deg"}
+            action[f"{side}_arm_joints"] = {"original_key": "action.joints", "indices": indices, "unit": "deg"}
     return {
         "state": state,
         "action": action,
@@ -521,7 +617,11 @@ class HeadPose:
         self.rowids, self.found = video.get("head", (None, None))
         self.reference = np.array(meta.get("reference_from_vio_world", np.eye(4)), float)
         self.imu_from_rgb = np.array(meta["imu_from_rgb"], float) if meta.get("imu_from_rgb") else None
-        usable = self.imu_from_rgb is not None and self.rowids is not None and meta["config"].get("vio_enabled", True)
+        # Teleop states are in the robot frame W, not the head VIO frame: no head pose to pair them with.
+        usable = (
+            self.imu_from_rgb is not None and self.rowids is not None
+            and meta["config"].get("vio_enabled", True) and not is_teleop(meta)
+        )
         self.vio = _vio_lookup(db) if usable else None
 
     def columns(self, indices):
@@ -568,6 +668,8 @@ def _arrow_type(key):
         return pa.list_(pa.float32(), 9)
     if key == "observation.gravity":
         return pa.list_(pa.float32(), 3)
+    if key in JOINT_FEATURES:
+        return pa.list_(pa.float32(), 2 * teleop.JOINTS)
     if key in ("timestamp", "source_time_s"):
         return pa.float32()
     if key in ("valid.frame", "valid.head_pose"):
@@ -577,6 +679,8 @@ def _arrow_type(key):
 
 def export(path):
     meta, grid, state, video, good, report, _reasons = align(path)
+    if is_teleop(meta):
+        raise ValueError("遥操作录制请在“处理与导出”页导出到数据集文件夹")
     segments = json.loads((path / "segments.json").read_text())
     validate_segments(segments, meta["duration_s"])
     fps = report["fps"]
@@ -1108,7 +1212,12 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
     one exceeds the dataset's declared size caps. Raises if an existing
     dataset at output_root has a different fps or state layout (can't be
     accumulated together)."""
-    meta, grid, state, video, good, report, _reasons = align(path)
+    extras = {}
+    meta, grid, state, video, good, report, _reasons = align(path, extras)
+    teleop_mode = is_teleop(meta)
+    if teleop_mode:
+        # Joints are required too: the exported rows carry them.
+        good = good & extras["joints_ok"] & extras["joint_commands_ok"]
     segments = json.loads((path / "segments.json").read_text())
     validate_segments(segments, meta["duration_s"])
     fps = report["fps"]
@@ -1123,6 +1232,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
         else export_views.default_selection(list(video))
     )
     for item in selection:
+        if teleop_mode and item["id"].startswith("hand_crop_"):
+            raise ValueError(f"{path.name} 是遥操作录制，位姿在机械臂坐标系，不能按头部相机裁剪手部（{item['key']}）")
         source = item["id"].split(":", 1)[1] if ":" in item["id"] else "head"
         if source not in video:
             raise ValueError(f"{path.name} 没有录制 {source}，不能导出 {item['key']}")
@@ -1136,6 +1247,10 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
         existing_info = (
             json.loads(info_path.read_text()) if info_path.is_file() else None
         )
+        if existing_info is not None and ("observation.joints" in existing_info["features"]) != teleop_mode:
+            raise ValueError(
+                "目标数据集与本次录制的采集方式不一致（遥操作 / 手持 UMI），不能累加到同一目录；请导出到新文件夹"
+            )
         if existing_info is not None:
             existing_keys = sorted(
                 k.removeprefix("observation.images.")
@@ -1154,14 +1269,17 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                     f"{state_dim} 维，本次 {fps}Hz/20 维），不能累加到同一目录"
                 )
         coordinate_frame = (
-            f"each session's own {_coordinate_frame(meta)} (not shared across sessions)"
+            f"teleop robot frame {meta['teleop']['frame']}; tool {meta['teleop']['tool']}; "
+            f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
+            if teleop_mode
+            else f"each session's own {_coordinate_frame(meta)} (not shared across sessions)"
         )
         if (
             existing_info is not None
             and existing_info.get("coordinate_frame") != coordinate_frame
         ):
             raise ValueError(
-                "目标数据集与本次录制的位姿坐标系不一致（重力对齐坐标系与旧的相机 IMU 坐标系），"
+                "目标数据集与本次录制的位姿坐标系不一致（遥操作参数、重力对齐坐标系或旧的相机 IMU 坐标系不同），"
                 "不能累加到同一目录"
             )
         chunks_size = existing_info["chunks_size"] if existing_info else 1000
@@ -1216,6 +1334,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
         with_head = existing_info is None or "observation.head_pose" in existing_info.get("features", {})
         if with_head:
             columns.update({key: [] for key in HEAD_FEATURES})
+        if teleop_mode:
+            columns.update({key: [] for key in JOINT_FEATURES})
         episodes, writers, video_shapes, offset = [], {}, {}, 0
         with (
             tempfile.TemporaryDirectory(prefix=".export-", dir=output_root) as temporary,
@@ -1251,6 +1371,11 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                             values["observation.gravity"],
                             values["valid.head_pose"],
                         ) = head_pose.columns(indices)
+                    if teleop_mode:
+                        # Measured joints at this frame; the joints commanded
+                        # at the next one, like action = next state.
+                        values["observation.joints"] = extras["joints"][indices]
+                        values["action.joints"] = extras["joint_commands"][following]
                     for key, value in values.items():
                         columns[key].extend(value.tolist())
                     row = {
@@ -1267,7 +1392,7 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                         "source_end_s": float(grid[run[-1]]),
                         "source_session": path.name,
                     }
-                    for key in ("observation.state", "action"):
+                    for key in ("observation.state", "action", *(JOINT_FEATURES if teleop_mode else ())):
                         for stat, value in _feature_stats(values[key]).items():
                             row["stats/" + key + "/" + stat] = value
                     for item in selection:
@@ -1370,6 +1495,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
         features["valid.frame"] = {"dtype": "bool", "shape": [1], "names": None}
         if with_head:
             features.update(HEAD_FEATURES)
+        if teleop_mode:
+            features.update(JOINT_FEATURES)
         for name, shape in video_shapes.items():
             features["observation.images." + name] = _video_feature(shape, fps)
 
@@ -1377,7 +1504,7 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
             info_path,
             {
                 "codebase_version": "v3.0",
-                "robot_type": "insight_aruco",
+                "robot_type": "tj_marvin_teleop" if teleop_mode else "insight_aruco",
                 "fps": fps,
                 "total_episodes": total_episodes,
                 "total_frames": total_frames,
@@ -1408,12 +1535,13 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                         for key in ("observation.state", "action", "timestamp")
                     },
                     **(_head_stats(columns) if with_head else {}),
+                    **({key: _feature_stats(np.array(columns[key])) for key in JOINT_FEATURES} if teleop_mode else {}),
                 },
             ),
         )
         write_json(
             output_root / "meta/modality.json",
-            _modality(keys, {item["key"]: item for item in selection}),
+            _modality(keys, {item["key"]: item for item in selection}, joints=teleop_mode),
         )
         source_datasets.append(
             {
@@ -1425,10 +1553,26 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
             }
         )
         marker_config = meta["config"]["cube_marker_relative_localization"]
+        quality_gate = (
+            {
+                "max_robot_sample_gap_s": meta["teleop"]["max_sample_gap_s"],
+                "max_gripper_sample_gap_s": meta["teleop"]["max_gripper_gap_s"],
+                "sync_tolerance_ms": report["sync_tolerance_ms"],
+            }
+            if teleop_mode
+            else {
+                "min_inlier_ratio": marker_config["min_inlier_ratio"],
+                "max_reprojection_error_px": marker_config["max_reprojection_error_px"],
+                "min_depth_m": marker_config["min_depth_m"],
+                "max_depth_m": marker_config["max_depth_m"],
+                "sync_tolerance_ms": report["sync_tolerance_ms"],
+            }
+        )
         write_json(
             manifest_path,
             {
-                "format": "lerobot_v3_aruco_absolute_ee_merged",
+                "format": "lerobot_v3_tj_teleop_absolute_ee_merged" if teleop_mode else "lerobot_v3_aruco_absolute_ee_merged",
+                "capture_mode": "teleop" if teleop_mode else "umi",
                 "dataset_id": f"aruco/{output_root.name}",
                 "output_path": str(output_root),
                 "episode_count": total_episodes,
@@ -1444,14 +1588,14 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                 "lerobot_action_compatibility_key": "action",
                 "missing_value_policy": "strict_contiguous_valid_only",
                 "final_action_policy": "final_frame_of_each_run_is_action_target_only_not_emitted_as_observation",
-                "gripper_semantics": "physical_jaw_width_m",
-                "pose_quality_gate": {
-                    "min_inlier_ratio": marker_config["min_inlier_ratio"],
-                    "max_reprojection_error_px": marker_config["max_reprojection_error_px"],
-                    "min_depth_m": marker_config["min_depth_m"],
-                    "max_depth_m": marker_config["max_depth_m"],
-                    "sync_tolerance_ms": report["sync_tolerance_ms"],
-                },
+                "gripper_semantics": (
+                    "jaw_width_m from the gripper motor angle (openpi: open ratio x 0.083 m)"
+                    if teleop_mode else "physical_jaw_width_m"
+                ),
+                **({"joints": {"keys": list(JOINT_FEATURES), "unit": "deg",
+                               "action_joints": "joints commanded at the next frame (measured while none is sent)"}}
+                   if teleop_mode else {}),
+                "pose_quality_gate": quality_gate,
                 "pose_trajectory": report["pose_trajectory"],
                 "tasks": all_tasks,
                 "source_datasets": source_datasets,

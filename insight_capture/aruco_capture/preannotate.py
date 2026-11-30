@@ -614,7 +614,7 @@ def translate(url, items, table=None):
     if not asks:
         return out
     answer = request_json(url, "/v1/translate", {
-        "items": [{"task": items[i].get("task", ""), "subtask": items[i].get("subtask", "")} for i in asks],
+        "items": [{k: items[i].get(k, "") for k in ("task", "subtask", "task_id")} for i in asks],
         "action_table": table if table and table.get("tasks") else None,
     }, timeout=300)
     if not answer.get("items"):

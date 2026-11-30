@@ -8,13 +8,14 @@ import re
 import shutil
 import sqlite3
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
 import numpy as np
 from aiohttp import web
 
-from . import action_table, export_views, lerobot_view, preannotate, segment_settings
+from . import action_table, export_views, lerobot_view, preannotate, segment_settings, teleop
 from .capture import Capture, write_json
 from .dataset import (
     align,
@@ -136,7 +137,9 @@ def create_app(capture, annotation_url=""):
             )
 
     async def status(request):
-        return web.json_response(capture.status())
+        return web.json_response(
+            {**capture.status(), "record_event": record_events[-1] if record_events else None}
+        )
 
     async def devices(request):
         from .devices import scan_devices
@@ -183,9 +186,19 @@ def create_app(capture, annotation_url=""):
         return web.json_response({"entries": entries, "angle": angle})
 
     async def settings(request):
-        if capture.active:
-            raise ValueError("录制中不能修改采样率或 VIO 开关")
         body = await request.json()
+        if "record_name" in body:
+            # The name controller-started recordings use (录制名称 on the page).
+            name = str(body["record_name"] or "").strip()
+            if name and not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError("录制名称只能包含字母、数字、下划线和短横线")
+            capture.config["record_name"] = name
+        if capture.active and body.keys() - {"record_name"}:
+            raise ValueError("录制中不能修改采样率、VIO 开关或采集方式")
+        if "capture_mode" in body:
+            if body["capture_mode"] not in ("umi", "teleop"):
+                raise ValueError("采集方式只能是 umi 或 teleop")
+            capture.config["capture_mode"] = body["capture_mode"]
         if "fps" in body:
             fps = int(body["fps"])
             if not 1 <= fps <= 120:
@@ -199,32 +212,97 @@ def create_app(capture, annotation_url=""):
                 **{key: capture.config.get(key, []) for key in ("rgb", "serial")},
                 "fps": capture.config.get("fps", 20),
                 "vio_enabled": capture.config.get("vio_enabled", True),
+                "capture_mode": capture.config.get("capture_mode", "umi"),
+                "record_name": capture.config.get("record_name", ""),
             },
         )
         return web.json_response(
             {
                 "fps": capture.config.get("fps", 20),
                 "vio_enabled": capture.config.get("vio_enabled", True),
+                "capture_mode": capture.config.get("capture_mode", "umi"),
+                "record_name": capture.config.get("record_name", ""),
             }
         )
 
-    async def start(request):
+    async def begin(label):
         if busy:
             raise ValueError("请等待当前导出或离线重算完成，再开始录制")
-        text = await request.text()
-        label = json.loads(text).get("name") if text else None
-        return web.json_response(
-            {"recording": await asyncio.to_thread(capture.start, label)}
-        )
+        return await asyncio.to_thread(capture.start, label)
 
-    async def stop(request):
-        name = await asyncio.to_thread(capture.stop)
+    async def end(reason=None):
+        name = await asyncio.to_thread(capture.stop, reason) if reason else await asyncio.to_thread(capture.stop)
         if name:
             # In the background so stopping never waits on alignment or the network.
             task = asyncio.get_running_loop().create_task(after_stop(session_path(name)))
             draft_tasks.add(task)
             task.add_done_callback(draft_tasks.discard)
-        return web.json_response({"stopped": name})
+        return name
+
+    async def start(request):
+        text = await request.text()
+        label = json.loads(text).get("name") if text else None
+        return web.json_response({"recording": await begin(label)})
+
+    async def stop(request):
+        return web.json_response({"stopped": await end()})
+
+    # 遥操作录制: the controller's Y button (through teleop.Link) and
+    # POST /api/teleop/record run the same start / stop as the page buttons.
+    # The page shows the newest event, so it follows recordings it did not start.
+    record_events = deque(maxlen=20)
+    loop_holder = {}
+
+    async def record(action, source, reason=None):
+        if action not in ("start", "stop", "toggle"):
+            raise ValueError("action 只能是 start、stop 或 toggle")
+        if action == "toggle":
+            action = "stop" if capture.active else "start"
+        error, name = None, capture.active
+        try:
+            if source != "watchdog" and not capture.teleop_mode():
+                raise ValueError("采集系统未切换到遥操作模式（录制页“采集方式”）")
+            if action == "start":
+                name = await begin(capture.config.get("record_name"))
+            else:
+                if not capture.active:
+                    raise ValueError("当前没有在录制")
+                name = await end(reason)
+        except ValueError as exc:
+            error = str(exc)
+        result = {"recording": bool(capture.active), "session": capture.active or name, "error": error}
+        record_events.append({
+            "seq": (record_events[-1]["seq"] + 1) if record_events else 1,
+            "action": action, "source": source, "session": name, "error": error,
+            "reason": reason, "at": time.time(),
+        })
+        return result
+
+    def on_record(action, source, reason=None):
+        """From the teleop link's thread: run on the server's loop and wait."""
+        future = asyncio.run_coroutine_threadsafe(record(action, source, reason), loop_holder["loop"])
+        return future.result(timeout=120)
+
+    async def teleop_record(request):
+        text = await request.text()
+        action = (json.loads(text).get("action") if text else None) or "toggle"
+        result = await record(str(action), "http")
+        return web.json_response(result, status=400 if result["error"] else 200)
+
+    async def teleop_status(request):
+        link = getattr(capture, "teleop", None)
+        return web.json_response({
+            "capture_mode": capture.config.get("capture_mode", "umi"),
+            "recording": capture.active,
+            "stream": link.status() if link else None,
+            "events": list(record_events),
+        })
+
+    async def startup(app):
+        loop_holder["loop"] = asyncio.get_running_loop()
+        # Only a real Capture (it has the attribute, unset): tests pass stand-ins.
+        if getattr(capture, "teleop", "absent") is None:
+            capture.teleop = teleop.Link(capture, on_record).start()
 
     async def after_stop(path):
         """Pause detection into a draft every time; then model pre-annotation
@@ -367,7 +445,7 @@ def create_app(capture, annotation_url=""):
     # per-segment labelling job, running and queued first, then recent ones.
     async def jobs(request):
         rows = [
-            {k: v for k, v in job.items() if k != "labels"}
+            {k: v for k, v in job.items() if k not in ("labels", "targets", "results")}
             for job in [*draft_jobs.values(), *label_jobs.values(), *translate_jobs.values()]
             if job.get("kind")
         ]
@@ -399,9 +477,16 @@ def create_app(capture, annotation_url=""):
         # translation is one short text request, it only waits for the model
         # request in flight.
         session_name = str(body.get("session") or "")
-        job = translate_jobs[session_name or f"_{time.time()}"] = {
+        # One entry per request: translations of one recording run side by side.
+        # The result is kept with the segments it is for (bounds + the text
+        # sent), so the page can fill it in whenever it returns — after a save,
+        # a switch to another recording or a reload — instead of only if the
+        # same page state is still there.
+        key = f"{session_name}:{time.time()}"
+        job = translate_jobs[key] = {
             "running": True, "queued": False, "done": 0, "total": 1, "error": None,
             "kind": "translate", "session": session_name, "created": time.time(), "count": len(items),
+            "id": key, "targets": body.get("targets") or [], "results": None, "applied": False,
         }
         try:
             result = await asyncio.to_thread(preannotate.translate, url, items, table)
@@ -412,8 +497,26 @@ def create_app(capture, annotation_url=""):
             finish(job, exc)
             raise
         job["done"] = 1
+        job["results"] = result
         finish(job)
-        return web.json_response({"items": result})
+        return web.json_response({"items": result, "id": key})
+
+    async def translations(request):
+        """Finished translations of one recording not filled in yet (GET), or
+        mark some filled in (POST {"ids": [...]})."""
+        name = session(request).name
+        if request.method == "POST":
+            ids = set((await request.json()).get("ids") or [])
+            for job in translate_jobs.values():
+                if job.get("id") in ids and job["session"] == name:
+                    job["applied"] = True
+        pending = [
+            {k: job[k] for k in ("id", "targets", "results", "created")}
+            for job in translate_jobs.values()
+            if job["session"] == name and not job["running"] and not job["error"]
+            and job.get("results") and job.get("targets") and not job.get("applied")
+        ]
+        return web.json_response(sorted(pending, key=lambda j: j["created"]))
 
     async def annotation_service(request):
         if request.method == "POST":
@@ -442,9 +545,12 @@ def create_app(capture, annotation_url=""):
                     "streams": ["head"]
                     + [x["name"] for x in value["config"].get("rgb", [])],
                     "annotated": bool(segments),
+                    "segment_count": len(segments),
+                    "wip": (path.parent / WIP).is_file(),
                     "drafted": (path.parent / preannotate.DRAFT).is_file(),
                     "exported_to": exported_index.get(path.parent.name, []),
                     "pose_offline": (path.parent / pose_track.OFFLINE_DB).is_file(),
+                    "capture_mode": value.get("capture_mode", "umi"),
                     "_order": value.get("started_unix_ns") or int(path.stat().st_mtime * 1e9),
                 }
             )
@@ -647,8 +753,13 @@ def create_app(capture, annotation_url=""):
         size = pose_track.max_workers()
         return max(1, size // 4) if capture.active else size
 
+    def is_teleop(path):
+        return json.loads((path / "session.json").read_text()).get("capture_mode") == "teleop"
+
     def queue_recompute(path, fast):
         """Start (or queue behind the one running) an offline recompute."""
+        if is_teleop(path):
+            raise ValueError("遥操作录制的位姿来自机械臂，不需要离线重算")
         if path.name == capture.active:
             raise ValueError("这条录制还在进行中，停止后才能离线重算")
         if path.name in busy or path.name in recomputing:
@@ -704,7 +815,10 @@ def create_app(capture, annotation_url=""):
             for path in await asyncio.to_thread(stopped_sessions):
                 if chosen and path.name not in chosen:
                     continue
-                if (only_missing and (path / pose_track.OFFLINE_DB).is_file()) or path.name in busy or path.name in recomputing:
+                if (
+                    (only_missing and (path / pose_track.OFFLINE_DB).is_file())
+                    or path.name in busy or path.name in recomputing or is_teleop(path)
+                ):
                     skipped += 1
                     continue
                 todo.append(path)
@@ -762,18 +876,24 @@ def create_app(capture, annotation_url=""):
 
     async def export_catalog(request):
         names = [n for n in request.query.get("sessions", "").split(",") if n]
-        rgb = []
+        rgb, teleop_chosen = [], False
         for name in names or [p.name for p in await asyncio.to_thread(stopped_sessions)]:
             try:
                 meta = json.loads((session_path(name) / "session.json").read_text())
             except web.HTTPNotFound:
                 continue
+            teleop_chosen |= bool(names) and meta.get("capture_mode") == "teleop"
             for x in meta["config"].get("rgb", []):
                 if x["name"] not in rgb:
                     rgb.append(x["name"])
+        views = export_views.catalog(rgb)
+        if teleop_chosen:
+            # Crops project the pose into the head camera: not possible in the robot frame.
+            views = [v for v in views if not v["id"].startswith("hand_crop_")]
         return web.json_response({
-            "views": export_views.catalog(rgb),
-            "fields": export_views.describe_fields(),
+            "views": views,
+            "teleop": teleop_chosen,
+            "fields": export_views.describe_fields(teleop_chosen),
             "hand_crop_m": export_views.HAND_CROP_M,
         })
 
@@ -909,9 +1029,13 @@ def create_app(capture, annotation_url=""):
         return web.json_response({"deleted": output_root.name})
 
     async def cleanup(app):
+        link = getattr(capture, "teleop", None)
+        if link is not None:
+            link.close()
         capture.close()
         await asyncio.to_thread(shutdown_pool)
 
+    app.on_startup.append(startup)
     app.on_cleanup.append(cleanup)
     app.add_routes(
         [
@@ -926,6 +1050,8 @@ def create_app(capture, annotation_url=""):
             web.get("/api/serial/{index}/log", serial_log),
             web.post("/api/start", start),
             web.post("/api/stop", stop),
+            web.post("/api/teleop/record", teleop_record),
+            web.get("/api/teleop/status", teleop_status),
             web.get("/api/sessions", sessions),
             web.get("/api/action-table", actions),
             web.post("/api/action-table", actions),
@@ -941,6 +1067,8 @@ def create_app(capture, annotation_url=""):
             web.get("/api/jobs", jobs),
             web.delete("/api/jobs/{kind}/{name}", cancel_job),
             web.post("/api/annotation/translate", translate),
+            web.get("/api/sessions/{name}/translations", translations),
+            web.post("/api/sessions/{name}/translations", translations),
             web.post("/api/sessions/{name}/draft", draft),
             web.get("/api/preview/{stream}", preview),
             web.get("/api/sessions/{name}/frame/{stream}", frame),

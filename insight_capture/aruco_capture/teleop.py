@@ -1,0 +1,514 @@
+"""Teleop capture: the robot state stream from TJ_teleoperation_pico.
+
+In teleop mode the cameras are recorded exactly as for the handheld UMI, but
+the arm poses and gripper openings come from the robot instead of the ArUco
+cubes and serial encoders. TJ_teleoperation_pico (the only client the Marvin
+controller accepts) publishes its state as UDP JSON at ~100 Hz:
+
+    {"v": 1, "seq": 123, "t_ns": <sender wall clock ns>, "frame_serial": ...,
+     "stage": "PAUSED|ARMED|RUNNING|HOMING",
+     "arms": {"left": {"joints_deg": [7], "cmd_joints_deg": [7] | null,
+                       "tip_W": 4x4 (m),
+                       "gripper": {"cmd_pct": .., "q_rad": .., "torque_nm": ..,
+                                   "feedback_age_s": ..}},
+              "right": {...}},
+     "record_request": {"id": 7, "action": "toggle"} | null}
+
+``tip_W`` is the fingertip (168 mm from the flange) in the teleop common frame
+W (X right, Y forward, Z up, origin midway between the arm bases). Every
+packet is stored raw (kind 'robot'); poses are interpolated onto the head
+frames at export time, with each arm's ``rotate_to_model`` applied so the
+gripper axes match the handheld UMI / openpi deployment convention.
+
+The controller's left Y button toggles recording: the request rides in the
+state packets (repeated for ~1 s so one lost datagram does not lose the press)
+and is answered to the sender with the recording state, which the teleop side
+turns into a controller vibration.
+"""
+
+import json
+import socket
+import threading
+import time
+from collections import deque
+
+import numpy as np
+from scipy.spatial.transform import Rotation, Slerp
+
+SIDES = ("left", "right")
+JOINTS = 7
+
+# Defaults from the openpi TJ deployment on 229
+# (/home/dm/Workspace/openpi_dm/configs/deploy/inference.local.json, marked
+# confirmed_for_execution) and TJ_teleoperation_pico's gripper config; any of
+# them can be overridden by the "teleop" section of capture.json.
+DEFAULTS = {
+    "listen_host": "0.0.0.0",
+    "port": 63950,
+    # Start refuses unless a packet arrived this recently.
+    "stream_timeout_s": 0.5,
+    # A recording whose stream stops this long is stopped and saved.
+    "auto_stop_after_s": 2.0,
+    # Interpolation never bridges a larger gap between two state samples.
+    "max_sample_gap_s": 0.1,
+    "max_gripper_gap_s": 0.2,
+    "frame": "W: X right, Y forward, Z up; origin midway between the two arm bases (TJ_teleoperation_pico)",
+    "tool": "fingertip, 168 mm from the flange (openpi tool_kine_params)",
+    # Intrinsic x-y-z degrees, applied on the right of the tip pose:
+    # model_pose = tip_W @ Rx(a) @ Ry(b) @ Rz(c)  (openpi transform_from_intrinsic_xyz_deg).
+    "rotate_to_model_deg": {"left": [90.0, 90.0, 0.0], "right": [-90.0, -90.0, 0.0]},
+    # openpi: pct = (q - q_closed) / (q_open - q_closed); width = closed + pct * (open - closed).
+    "gripper": {"q_open_rad": 0.0, "q_closed_rad": 1.286, "open_width_m": 0.083, "closed_width_m": 0.0},
+    "source": "openpi_dm configs/deploy/inference.local.json on 229 (tool 168 mm, rotate_to_model, "
+              "policy_gripper_open_m 0.083); TJ_teleoperation_pico gripper q_open 0 / q_closed 1.286 rad",
+}
+
+
+def settings(config):
+    """The teleop section of capture.json over the defaults."""
+    given = dict(config.get("teleop") or {})
+    merged = {**DEFAULTS, **given}
+    merged["rotate_to_model_deg"] = {**DEFAULTS["rotate_to_model_deg"], **(given.get("rotate_to_model_deg") or {})}
+    merged["gripper"] = {**DEFAULTS["gripper"], **(given.get("gripper") or {})}
+    return merged
+
+
+def intrinsic_xyz(angles_deg):
+    """Rx(a) @ Ry(b) @ Rz(c): openpi's transform_from_intrinsic_xyz_deg, rotation only."""
+    return Rotation.from_euler("XYZ", np.asarray(angles_deg, float), degrees=True).as_matrix()
+
+
+def gripper_width(q_rad, gripper):
+    """Jaw opening (m) from the gripper motor angle, as openpi computes it."""
+    span = gripper["q_open_rad"] - gripper["q_closed_rad"]
+    ratio = float(np.clip((float(q_rad) - gripper["q_closed_rad"]) / span, 0.0, 1.0))
+    return gripper["closed_width_m"] + ratio * (gripper["open_width_m"] - gripper["closed_width_m"])
+
+
+def pct_width(pct, gripper):
+    ratio = float(np.clip(float(pct) / 100.0, 0.0, 1.0))
+    return gripper["closed_width_m"] + ratio * (gripper["open_width_m"] - gripper["closed_width_m"])
+
+
+def parse(data):
+    """A state packet, or None when it is not one (wrong version, malformed)."""
+    try:
+        packet = json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(packet, dict) or packet.get("v") != 1 or not isinstance(packet.get("arms"), dict):
+        return None
+    try:
+        packet["t_ns"] = int(packet["t_ns"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return packet
+
+
+def _matrix(value):
+    try:
+        matrix = np.asarray(value, float)
+    except (TypeError, ValueError):
+        return None
+    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+        return None
+    return matrix
+
+
+def _vector(value, size):
+    try:
+        vector = np.asarray(value, float)
+    except (TypeError, ValueError):
+        return None
+    return vector if vector.shape == (size,) and np.isfinite(vector).all() else None
+
+
+def model_pose(tip, side, config):
+    """Tip pose in W restated with the UMI / openpi gripper axes."""
+    pose = np.array(tip, float)
+    pose[:3, :3] = pose[:3, :3] @ intrinsic_xyz(config["rotate_to_model_deg"][side])
+    return pose
+
+
+def arm_observation(packet, side, config):
+    """{"valid", "matrix", "reason"} of one arm in a state packet (live view)."""
+    arm = (packet.get("arms") or {}).get(side)
+    if not isinstance(arm, dict):
+        return {"valid": False, "reason": "teleop_arm_missing"}
+    tip = _matrix(arm.get("tip_W"))
+    if tip is None:
+        return {"valid": False, "reason": "teleop_pose_invalid"}
+    return {"valid": True, "matrix": model_pose(tip, side, config).tolist(), "reason": None}
+
+
+def gripper_sample(packet, side, config):
+    """(width_m, measured) of one arm, or None: the motor feedback when there
+    is one, otherwise the commanded opening."""
+    arm = (packet.get("arms") or {}).get(side) or {}
+    gripper = arm.get("gripper") or {}
+    q = gripper.get("q_rad")
+    if isinstance(q, (int, float)) and np.isfinite(q):
+        return gripper_width(q, config["gripper"]), True
+    pct = gripper.get("cmd_pct")
+    if isinstance(pct, (int, float)) and np.isfinite(pct):
+        return pct_width(pct, config["gripper"]), False
+    return None
+
+
+def host_times(receive_s, stamp_ns):
+    """Sender stamps on the session timeline (host monotonic seconds since
+    start): the sender's own spacing, shifted by the smallest observed
+    receive latency, as _head_clock does for the head camera. Works whether
+    or not the teleop program runs on this machine."""
+    receive = np.asarray(receive_s, float)
+    stamps = np.asarray(stamp_ns, np.int64)
+    if not len(receive):
+        return receive
+    if not (stamps > 0).all():
+        return receive
+    seconds = (stamps - stamps.min()) / 1e9
+    return seconds + np.percentile(receive - seconds, 1)
+
+
+def _brackets(times, query, max_gap, tolerance):
+    """For each query time: (left index, right index, weight of right, ok)."""
+    n = len(times)
+    right = np.clip(np.searchsorted(times, query, side="right"), 0, n)
+    left = right - 1
+    lo, hi = np.clip(left, 0, n - 1), np.clip(right, 0, n - 1)
+    inside = (left >= 0) & (right < n)
+    gap = times[hi] - times[lo]
+    weight = np.where(inside & (gap > 0), (query - times[lo]) / np.where(gap > 0, gap, 1), 0.0)
+    ok = inside & (gap <= max_gap)
+    # Just outside the samples (first / last frames): the nearest one, if close.
+    before = (left < 0) & (np.abs(times[0] - query) <= tolerance)
+    after = (right >= n) & (np.abs(query - times[-1]) <= tolerance)
+    lo = np.where(before, 0, lo)
+    hi = np.where(before, 0, np.where(after, n - 1, hi))
+    lo = np.where(after, n - 1, lo)
+    weight = np.where(before | after, 0.0, weight)
+    return lo, hi, weight, ok | before | after
+
+
+def interpolate_linear(times, values, valid, query, max_gap, tolerance):
+    """values (n, d) at query times; ok where both neighbours are valid."""
+    times, values, valid = np.asarray(times, float), np.asarray(values, float), np.asarray(valid, bool)
+    keep = valid
+    times, values = times[keep], values[keep]
+    out = np.zeros((len(query), values.shape[1] if values.ndim > 1 else 1))
+    if len(times) == 0:
+        return out, np.zeros(len(query), bool)
+    values = values.reshape(len(times), -1)
+    lo, hi, w, ok = _brackets(times, np.asarray(query, float), max_gap, tolerance)
+    out = values[lo] * (1 - w)[:, None] + values[hi] * w[:, None]
+    return out, ok
+
+
+def interpolate_poses(times, matrices, valid, query, max_gap, tolerance):
+    """4x4 poses at query times: position linear, rotation slerp."""
+    times, matrices, valid = np.asarray(times, float), np.asarray(matrices, float), np.asarray(valid, bool)
+    times, matrices = times[valid], matrices[valid]
+    out = np.tile(np.eye(4), (len(query), 1, 1))
+    if len(times) == 0:
+        return out, np.zeros(len(query), bool)
+    lo, hi, w, ok = _brackets(times, np.asarray(query, float), max_gap, tolerance)
+    position = matrices[lo, :3, 3] * (1 - w)[:, None] + matrices[hi, :3, 3] * w[:, None]
+    rotations = Rotation.from_matrix(matrices[:, :3, :3])
+    out[:, :3, 3] = position
+    quat = np.zeros((len(query), 4))
+    for k in range(len(query)):
+        a, b = lo[k], hi[k]
+        if a == b or w[k] == 0:
+            quat[k] = rotations[a].as_quat()
+        else:
+            quat[k] = Slerp([0.0, 1.0], rotations[[a, b]])(w[k]).as_quat()
+    out[:, :3, :3] = Rotation.from_quat(quat).as_matrix()
+    return out, ok
+
+
+def hold(times, values, valid, query, max_age):
+    """Latest valid value at or before each query time (commands are steps)."""
+    times, values, valid = np.asarray(times, float), np.asarray(values, float), np.asarray(valid, bool)
+    times, values = times[valid], values[valid]
+    if len(times) == 0:
+        return np.zeros((len(query), values.shape[1] if values.ndim > 1 else 1)), np.zeros(len(query), bool)
+    index = np.searchsorted(times, query, side="right") - 1
+    ok = (index >= 0) & (np.asarray(query) - times[np.clip(index, 0, None)] <= max_age)
+    return values.reshape(len(times), -1)[np.clip(index, 0, None)], ok
+
+
+def series(rows, config):
+    """Per-arm arrays from stored 'robot' rows [(t, stamp_ns, payload)], on
+    the session timeline, for align()."""
+    packets = [json.loads(r[2]) for r in rows]
+    times = host_times([r[0] for r in rows], [r[1] or 0 for r in rows])
+    order = np.argsort(times, kind="stable")
+    times = times[order]
+    packets = [packets[i] for i in order]
+    result = {"times": times, "stage": [p.get("stage") for p in packets]}
+    for side in SIDES:
+        n = len(packets)
+        tips, tip_ok = np.tile(np.eye(4), (n, 1, 1)), np.zeros(n, bool)
+        joints, joints_ok = np.zeros((n, JOINTS)), np.zeros(n, bool)
+        command, command_ok = np.zeros((n, JOINTS)), np.zeros(n, bool)
+        width, width_ok, width_t, measured = np.zeros(n), np.zeros(n, bool), times.copy(), np.zeros(n, bool)
+        for k, packet in enumerate(packets):
+            arm = (packet.get("arms") or {}).get(side) or {}
+            tip = _matrix(arm.get("tip_W"))
+            if tip is not None:
+                tips[k], tip_ok[k] = model_pose(tip, side, config), True
+            value = _vector(arm.get("joints_deg"), JOINTS)
+            if value is not None:
+                joints[k], joints_ok[k] = value, True
+            value = _vector(arm.get("cmd_joints_deg"), JOINTS)
+            if value is not None:
+                command[k], command_ok[k] = value, True
+            sample = gripper_sample(packet, side, config)
+            if sample is not None:
+                width[k], width_ok[k], measured[k] = sample[0], True, sample[1]
+                age = (arm.get("gripper") or {}).get("feedback_age_s")
+                if sample[1] and isinstance(age, (int, float)) and 0 <= age < 1:
+                    # When the motor reported it, not when the packet left.
+                    width_t[k] = times[k] - age
+        result[side] = {
+            "tip": tips, "tip_ok": tip_ok, "joints": joints, "joints_ok": joints_ok,
+            "command": command, "command_ok": command_ok,
+            "width": width, "width_ok": width_ok, "width_t": width_t, "measured": measured,
+        }
+    return result
+
+
+def gripper_series(arm):
+    """Gripper samples ordered by when they were measured, one per instant."""
+    t, ok = arm["width_t"][arm["width_ok"]], arm["width_ok"]
+    width = arm["width"][ok]
+    order = np.argsort(t, kind="stable")
+    t, width = t[order], width[order]
+    if len(t):
+        unique = np.r_[True, np.diff(t) > 1e-6]
+        t, width = t[unique], width[unique]
+    return t, width
+
+
+class Link:
+    """Receives the state stream, keeps the live view and the recording
+    requests, and answers the sender. ``on_record(action, source, reason)``
+    runs start / stop exactly as the page buttons do and returns
+    {"recording", "session", "error"}."""
+
+    def __init__(self, capture, on_record=None):
+        self.capture = capture
+        self.on_record = on_record
+        self.config = settings(capture.config)
+        self.lock = threading.Lock()
+        self.latest = None
+        self.received = 0.0
+        self.sender = None
+        self.arrivals = deque(maxlen=400)
+        self.latency = deque(maxlen=400)
+        self.request_id = None
+        self.last_request = None
+        self.last_status_sent = 0.0
+        self.auto_stopped = None
+        self.error = None
+        self.requests = deque()
+        self.wake = threading.Event()
+        self.stop_event = threading.Event()
+        self.socket = None
+        self.threads = []
+
+    # -- lifecycle ----------------------------------------------------------
+    def start(self):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.config["listen_host"], int(self.config["port"])))
+            sock.settimeout(0.2)
+        except OSError as exc:
+            self.error = f"无法监听遥操作状态端口 {self.config['port']}：{exc}"
+            return self
+        self.socket = sock
+        for target, name in ((self._receive, "teleop-rx"), (self._handle, "teleop-req")):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+        return self
+
+    def close(self):
+        self.stop_event.set()
+        self.wake.set()
+        for thread in self.threads:
+            thread.join(1)
+        if self.socket is not None:
+            self.socket.close()
+
+    # -- state --------------------------------------------------------------
+    def fresh(self, within=None):
+        within = self.config["stream_timeout_s"] if within is None else within
+        return self.latest is not None and time.monotonic() - self.received <= within
+
+    def observation(self):
+        """Live arms keyed like the ArUco observation (by arm binding)."""
+        bindings = self.capture.config["arms"]
+        with self.lock:
+            packet, received = self.latest, self.received
+        if packet is None or time.monotonic() - received > 1:
+            return {bindings[s]: {"valid": False, "reason": "teleop_stream_missing"} for s in SIDES}
+        return {bindings[s]: arm_observation(packet, s, self.config) for s in SIDES}
+
+    def grippers(self):
+        with self.lock:
+            packet, received = self.latest, self.received
+        if packet is None:
+            return {}
+        result = {}
+        for side in SIDES:
+            sample = gripper_sample(packet, side, self.config)
+            result[side] = {
+                "valid": sample is not None,
+                "width_m": sample[0] if sample else None,
+                "measured": bool(sample and sample[1]),
+                "received": received,
+            }
+        return result
+
+    def status(self):
+        now = time.monotonic()
+        with self.lock:
+            packet = self.latest
+            recent = [t for t in self.arrivals if now - t < 2]
+            latency = sorted(self.latency)
+            age = now - self.received if packet is not None else None
+            info = {
+                "listening": self.socket is not None,
+                "port": int(self.config["port"]),
+                "error": self.error,
+                "connected": packet is not None and age is not None and age <= self.config["stream_timeout_s"],
+                "age_s": None if age is None else round(age, 3),
+                "rate_hz": round((len(recent) - 1) / (recent[-1] - recent[0]), 1)
+                if len(recent) > 1 and recent[-1] > recent[0] else 0,
+                # Receive time minus sender stamp: meaningful when both clocks
+                # agree (same machine, or NTP), shown as a hint only.
+                "latency_ms": round(latency[len(latency) // 2] * 1000, 1) if latency else None,
+                "stage": packet.get("stage") if packet else None,
+                "seq": packet.get("seq") if packet else None,
+                "sender": f"{self.sender[0]}:{self.sender[1]}" if self.sender else None,
+                "last_request": self.last_request,
+                "auto_stopped": self.auto_stopped,
+            }
+            if packet:
+                info["arms"] = {
+                    side: {
+                        "joints_deg": ((packet["arms"].get(side) or {}).get("joints_deg")),
+                        "gripper": ((packet["arms"].get(side) or {}).get("gripper")),
+                    }
+                    for side in SIDES
+                }
+        return info
+
+    # -- receiving ----------------------------------------------------------
+    def _receive(self):
+        while not self.stop_event.is_set():
+            try:
+                data, address = self.socket.recvfrom(65536)
+            except socket.timeout:
+                self._watchdog()
+                continue
+            except OSError:
+                if self.stop_event.is_set():
+                    return
+                time.sleep(0.1)
+                continue
+            self.ingest(data, address)
+            self._watchdog()
+
+    def ingest(self, data, address, now=None):
+        """One datagram (separate from the socket loop for tests)."""
+        now = time.monotonic() if now is None else now
+        packet = parse(data)
+        if packet is None:
+            return None
+        with self.lock:
+            self.latest, self.received, self.sender = packet, now, address
+            self.arrivals.append(now)
+            self.latency.append(time.time() - packet["t_ns"] / 1e9)
+        capture = self.capture
+        if capture.config.get("capture_mode") == "teleop":
+            capture.submit("robot", "arms", packet["t_ns"], packet, received=now)
+        request = packet.get("record_request")
+        if isinstance(request, dict) and request.get("id") is not None:
+            if request["id"] != self.request_id:
+                self.request_id = request["id"]
+                action = str(request.get("action") or "toggle")
+                with self.lock:
+                    self.last_request = {"id": request["id"], "action": action, "at": time.time(), "result": None}
+                self.requests.append((request["id"], action, "controller", None))
+                self.wake.set()
+        else:
+            # The request is repeated for ~1 s, then the field goes null: a
+            # restarted teleop program may reuse ids, so forget the last one.
+            self.request_id = None
+        return packet
+
+    def _watchdog(self):
+        capture = self.capture
+        if (
+            capture.active
+            and capture.config.get("capture_mode") == "teleop"
+            and self.auto_stopped != capture.active
+            and time.monotonic() - max(self.received, capture.started) > self.config["auto_stop_after_s"]
+        ):
+            self.auto_stopped = capture.active
+            reason = f"遥操作状态流中断超过 {self.config['auto_stop_after_s']:g} 秒，已自动结束并保存"
+            self.requests.append((None, "stop", "watchdog", reason))
+            self.wake.set()
+        now = time.monotonic()
+        if capture.active and self.sender and now - self.last_status_sent >= 1:
+            self.reply(None, {"recording": True, "session": capture.active, "error": None})
+
+    # -- requests -----------------------------------------------------------
+    def _handle(self):
+        while not self.stop_event.is_set():
+            self.wake.wait(0.5)
+            self.wake.clear()
+            while self.requests:
+                request_id, action, source, reason = self.requests.popleft()
+                self.run(request_id, action, source, reason)
+
+    def run(self, request_id, action, source, reason=None):
+        if self.on_record is None:
+            result = {"recording": bool(self.capture.active), "session": self.capture.active,
+                      "error": "采集系统未就绪"}
+        else:
+            try:
+                result = self.on_record(action, source, reason)
+            except Exception as exc:  # noqa: BLE001 - answered to the controller
+                result = {"recording": bool(self.capture.active), "session": self.capture.active,
+                          "error": str(exc) or type(exc).__name__}
+        with self.lock:
+            if request_id is not None and self.last_request and self.last_request["id"] == request_id:
+                self.last_request["result"] = result
+        if request_id is not None:
+            self.reply(request_id, result)
+        return result
+
+    def reply(self, request_id, result):
+        """Recording state to the teleop program (the address its packets
+        come from). Fire and forget."""
+        sender = self.sender
+        if sender is None or self.socket is None:
+            return
+        capture = self.capture
+        body = {
+            "v": 1,
+            "ack": request_id,
+            "recording": bool(result.get("recording")),
+            "session": result.get("session"),
+            "elapsed_s": round(time.monotonic() - capture.started, 1) if capture.active else 0,
+            "error": result.get("error"),
+        }
+        try:
+            self.socket.sendto(json.dumps(body, ensure_ascii=False).encode(), sender)
+        except OSError:
+            pass
+        self.last_status_sent = time.monotonic()
