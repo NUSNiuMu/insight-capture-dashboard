@@ -309,6 +309,7 @@ class Link:
         self.request_id = None
         self.last_request = None
         self.last_status_sent = 0.0
+        self.last_reported = None   # recording session last told to the sender
         self.auto_stopped = None
         self.error = None
         self.requests = deque()
@@ -462,9 +463,16 @@ class Link:
             reason = f"遥操作状态流中断超过 {self.config['auto_stop_after_s']:g} 秒，已自动结束并保存"
             self.requests.append((None, "stop", "watchdog", reason))
             self.wake.set()
+        # The recording state once a second, and at once when it changes (the
+        # page's buttons, the watchdog): the teleop program decides from it
+        # whether quitting must stop a recording, so it must never go stale.
         now = time.monotonic()
-        if capture.active and self.sender and now - self.last_status_sent >= 1:
-            self.reply(None, {"recording": True, "session": capture.active, "error": None})
+        if (
+            self.sender
+            and now - self.received < 5
+            and (now - self.last_status_sent >= 1 or capture.active != self.last_reported)
+        ):
+            self.reply(None, {"recording": bool(capture.active), "session": capture.active, "error": None})
 
     # -- requests -----------------------------------------------------------
     def _handle(self):
@@ -499,12 +507,15 @@ class Link:
         if sender is None or self.socket is None:
             return
         capture = self.capture
+        elapsed = result.get("elapsed_s")
+        if elapsed is None:
+            elapsed = time.monotonic() - capture.started if capture.active else 0
         body = {
             "v": 1,
             "ack": request_id,
             "recording": bool(result.get("recording")),
             "session": result.get("session"),
-            "elapsed_s": round(time.monotonic() - capture.started, 1) if capture.active else 0,
+            "elapsed_s": round(float(elapsed), 1),
             "error": result.get("error"),
         }
         try:
@@ -512,3 +523,4 @@ class Link:
         except OSError:
             pass
         self.last_status_sent = time.monotonic()
+        self.last_reported = capture.active

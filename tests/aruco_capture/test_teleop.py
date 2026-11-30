@@ -182,6 +182,34 @@ class LinkTests(unittest.TestCase):
         finally:
             link.close()
 
+    def test_recording_state_is_reported_when_idle_and_on_change(self):
+        capture = FakeCapture()
+        link = teleop.Link(capture).start()
+        try:
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client.settimeout(2)
+            port = link.socket.getsockname()[1]
+
+            def send():
+                client.sendto(json.dumps(packet(time.time_ns())).encode(), ("127.0.0.1", port))
+
+            send()
+            idle = json.loads(client.recv(65536))   # not recording: still told so
+            self.assertEqual((idle["ack"], idle["recording"]), (None, False))
+            capture.active = "Teleop_1"             # started from the page
+            send()
+            started = json.loads(client.recv(65536))
+            self.assertEqual((started["recording"], started["session"]), (True, "Teleop_1"))
+            capture.active = None                   # stopped from the page: at once, not after 1 s
+            t0 = time.monotonic()
+            send()
+            stopped = json.loads(client.recv(65536))
+            self.assertFalse(stopped["recording"])
+            self.assertLess(time.monotonic() - t0, 0.5)
+            client.close()
+        finally:
+            link.close()
+
     def test_watchdog_stops_a_recording_without_stream(self):
         capture = FakeCapture()
         link = teleop.Link(capture)

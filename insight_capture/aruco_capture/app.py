@@ -258,19 +258,23 @@ def create_app(capture, annotation_url=""):
             raise ValueError("action 只能是 start、stop 或 toggle")
         if action == "toggle":
             action = "stop" if capture.active else "start"
-        error, name = None, capture.active
+        error, name, elapsed = None, capture.active, None
         try:
+            if action == "stop" and not capture.active:
+                # Idempotent: the teleop program stops on quit whenever it
+                # believes a recording runs; nothing to do is not an error.
+                return {"recording": False, "session": None, "error": None, "elapsed_s": 0}
             if source != "watchdog" and not capture.teleop_mode():
                 raise ValueError("采集系统未切换到遥操作模式（录制页“采集方式”）")
             if action == "start":
                 name = await begin(capture.config.get("record_name"))
             else:
-                if not capture.active:
-                    raise ValueError("当前没有在录制")
+                elapsed = time.monotonic() - capture.started
                 name = await end(reason)
         except ValueError as exc:
             error = str(exc)
-        result = {"recording": bool(capture.active), "session": capture.active or name, "error": error}
+        result = {"recording": bool(capture.active), "session": capture.active or name, "error": error,
+                  "elapsed_s": elapsed}
         record_events.append({
             "seq": (record_events[-1]["seq"] + 1) if record_events else 1,
             "action": action, "source": source, "session": name, "error": error,
