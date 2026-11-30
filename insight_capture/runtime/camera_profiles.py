@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from insight_capture.runtime.discovery import camera_links, dhcp_peer, discover_camera, json_request
+from insight_capture.runtime.discovery import CameraLink, camera_links, dhcp_peer, discover_camera, json_request, resolved_cameras
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -122,11 +122,11 @@ def bind_uvc(path, left, right):
     write_json(path, bindings)
 
 
-def probe(link):
+def probe(link, fallback_host=None):
     interface = Path(f"/sys/class/net/{link.name}/device").resolve()
     port = interface.parent.name
     try:
-        host = dhcp_peer(link)
+        host = fallback_host or dhcp_peer(link)
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
         return None
     try:
@@ -174,8 +174,20 @@ def uq2168_devices(devices):
 
 
 def scan(config):
+    try:
+        fallbacks = {
+            CameraLink(camera["name"], camera["index"], camera["address"]): camera["host"]
+            for camera in resolved_cameras() if camera.get("usb_fallback")
+        }
+    except (OSError, ValueError, KeyError):
+        fallbacks = {}
+    def identify(link):
+        if fallbacks and link in fallbacks:
+            return probe(link, fallbacks[link])
+        return probe(link)
+
     with ThreadPoolExecutor() as pool:
-        network = [camera for camera in pool.map(probe, camera_links()) if camera]
+        network = [camera for camera in pool.map(identify, camera_links()) if camera]
     devices = uvc_devices()
     wrists = bound_uvc(devices, read_json(config / BINDINGS, {}))
     automatic = False

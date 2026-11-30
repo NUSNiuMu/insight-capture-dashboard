@@ -28,15 +28,19 @@ class CameraLink:
     address: str
 
 
+def camera_interfaces():
+    for index, name in socket.if_nameindex():
+        driver = Path(f"/sys/class/net/{name}/device/driver").resolve().name
+        if driver == "cdc_ncm":
+            yield name, index
+
+
 def camera_links() -> set[CameraLink]:
     """Discover up, multicast-capable CDC-NCM links without fixed device IPs."""
     links = set()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
-        for index, name in socket.if_nameindex():
+        for name, index in camera_interfaces():
             try:
-                driver = Path(f"/sys/class/net/{name}/device/driver").resolve().name
-                if driver != "cdc_ncm":
-                    continue
                 request = struct.pack("256s", name.encode()[:15])
                 flags = struct.unpack_from(
                     "H", fcntl.ioctl(control.fileno(), 0x8913, request), 16
@@ -72,6 +76,8 @@ def dhcp_peer(link):
         capture_output=True, text=True, check=True, timeout=3)
     options = dict(line.split(':', 1)[-1].split(' = ', 1)
                    for line in result.stdout.splitlines() if ' = ' in line)
+    if 'expiry' in options and int(options['expiry']) <= time.time():
+        raise ValueError('Camera DHCP lease expired')
     host = str(ipaddress.IPv4Address(options['dhcp_server_identifier']))
     network = ipaddress.IPv4Network(f"{link.address}/{options['subnet_mask']}", strict=False)
     if ipaddress.IPv4Address(host) not in network or host == link.address:
@@ -99,10 +105,18 @@ def discover_camera(link, *, host=None):
     return {**vars(link), 'host': host, 'namespace': namespace}
 
 
-def discover_cameras():
+def discover_cameras(fallbacks=None):
+    fallbacks = fallbacks or {}
+
     def probe(link):
         try:
-            return discover_camera(link), None
+            fallback = fallbacks.get(link)
+            if fallback is None:
+                return discover_camera(link), None
+            camera = discover_camera(link, host=fallback)
+            if camera['namespace'] != 'egohalo':
+                raise ValueError('USB fallback peer is not EgoHalo')
+            return {**camera, 'usb_fallback': True}, None
         except Exception as exc:
             return None, {'interface': link.name, 'error': str(exc)}
     links = camera_links()
@@ -408,25 +422,39 @@ def serve_discovery():
     """Publish verified USB peers and reconcile chrony's default-deny ACL."""
     SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['chronyc', 'deny', 'all', '0.0.0.0/0'], check=True, capture_output=True)
+    if __package__:
+        from .usb_fallback import UsbFallback
+    else:
+        from insight_capture_usb_fallback import UsbFallback
+
+    fallback = UsbFallback()
     allowed = set()
     threading.Thread(target=recover_camera_startup, daemon=True).start()
     threading.Thread(target=serve_phone_clock, daemon=True).start()
     while True:
-        # NTP must be available before the camera API/acquisition can start.
-        # Trust only current CDC-NCM DHCP leases, never STA/AP or guessed IPs.
-        current = set()
+        # Permit clock access before the acquisition and camera API are ready.
+        leases = {}
         for link in camera_links():
             try:
-                current.add(dhcp_peer(link))
+                leases[link.name] = dhcp_peer(link)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
+        try:
+            recovered = {
+                CameraLink(peer.name, peer.index, peer.local): peer.peer
+                for peer in fallback.refresh(list(camera_interfaces()), leases)
+            }
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f'EgoHalo USB fallback: {error}', flush=True)
+            recovered = {}
+        current = set(leases.values()) | set(recovered.values())
         for host in sorted(allowed - current):
             subprocess.run(['chronyc', 'deny', host], check=True, capture_output=True)
         # Reapply current peers so a chronyd restart needs no daemon restart.
         for host in sorted(current):
             subprocess.run(['chronyc', 'allow', host], check=True, capture_output=True)
         allowed = current
-        cameras, errors = discover_cameras()
+        cameras, errors = discover_cameras(recovered)
         payload = {'monotonic_s': time.monotonic(), 'cameras': cameras, 'errors': errors}
         temporary = SNAPSHOT.with_suffix('.tmp')
         temporary.write_text(json.dumps(payload))

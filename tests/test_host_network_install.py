@@ -125,7 +125,7 @@ def test_existing_hotspot_gets_all_owned_files_and_keeps_site_settings(host):
     before = file_snapshot(root)
     result = apply(host)
     assert result["hotspot"]
-    assert len(result["changed"]) == 9
+    assert len(result["changed"]) == 10
     assert services.active == {CHRONY, DISCOVERY, AP, DHCP, ISOLATION}
     assert services.enabled == services.active
     after = file_snapshot(root)
@@ -151,6 +151,7 @@ def test_repeat_install_neither_rewrites_nor_restarts(host):
 @pytest.mark.parametrize("path,service", [
     ("usr/local/libexec/insight-capture-hotspot", AP),
     ("usr/local/libexec/insight-capture-camera-discovery", DISCOVERY),
+    ("usr/local/libexec/insight_capture_usb_fallback.py", DISCOVERY),
     ("etc/insight-capture-dnsmasq.conf", DHCP),
 ])
 def test_changed_component_restarts_only_its_service(host, path, service):
@@ -218,7 +219,8 @@ def test_validation_failure_changes_no_host_files_or_services(host, tmp_path, fa
         shutil.copytree(ROOT / "deploy", source)
         (source / "hotspot/insight-capture-dhcp.service").unlink()
         (source.parent / "insight_capture/runtime").mkdir(parents=True)
-        shutil.copy2(ROOT / "insight_capture/runtime/discovery.py", source.parent / "insight_capture/runtime")
+        for name in ("discovery.py", "usb_fallback.py"):
+            shutil.copy2(ROOT / "insight_capture/runtime" / name, source.parent / "insight_capture/runtime")
     with pytest.raises((OSError, RuntimeError, subprocess.SubprocessError)):
         installer.install(source, root, run=services, which=which)
     assert file_snapshot(root) == before
