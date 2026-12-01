@@ -13,3 +13,6 @@ python3-paramiko
 curl
 kmod
 util-linux
+iproute2
+gstreamer1.0-plugins-bad
+gstreamer1.0-nice

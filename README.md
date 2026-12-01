@@ -49,7 +49,7 @@ EgoHalo 可以先开始录制，再开始校准，保存完整过程。停止只
 ./native_dashboard/build.sh --prepare-builder
 ./native_dashboard/build.sh
 node web_dashboard/build.js
-./deploy/build_release.sh v2.1.0
+./deploy/build_release.sh "$RELEASE_VERSION" "$ARM64_OFFLINE_DEBS" "$RTL8822CE_DRIVERS"
 ```
 
 `web_dashboard/` 使用本项目锁定的 Vue 与 esbuild 构建手机页面。首次开发执行 `npm ci --prefix web_dashboard`，更改源码后重建并提交 `dist/`。Vue 运行库包含在本地静态产物中，设备无需 npm、互联网或其他项目。

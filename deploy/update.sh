@@ -49,6 +49,7 @@ try:
     busy = (s["recording"] or s.get("operation_in_progress")
             or s.get("state") in {"starting", "preparing", "saving", "finalizing", "merging", "stopping"}
             or s.get("merge_state") in {"saving", "finalizing", "merging"}
+            or s.get("playback_state") in {"preparing", "playing"}
             or (s.get("current_take") or {}).get("state") in {"preparing", "recording", "saving"})
     print("busy" if busy else "idle" if s.get("upgrade_lock_supported") else "legacy-idle")
 except (ValueError, TypeError, AttributeError):
@@ -100,10 +101,11 @@ runtime_container=""
 runtime_switched=false
 declare -A runtime_privileged_moves=()
 retired_base_files=(compose.yaml compose.yml docker-compose.yaml)
+host_camera_modules=(discovery.py camera_profiles.py usb_fallback.py)
 runtime_paths=(
     deploy scripts docker-compose.yml update.sh
     insight_capture/__init__.py
-    insight_capture/runtime/discovery.py insight_capture/runtime/camera_profiles.py
+    "${host_camera_modules[@]/#/insight_capture\/runtime\/}"
     tools/diagnostics/sync_camera_restart.py native_dashboard/run.sh
     .native-build/insight-native .native-build/runtime
 )
@@ -156,8 +158,9 @@ stage_host_runtime() {
     docker cp "$runtime_container:/workspaces/insight_capture/deploy" "$new/deploy"
     docker cp "$runtime_container:/workspaces/insight_capture/scripts" "$new/scripts"
     docker cp "$runtime_container:/workspaces/insight_capture/insight_capture/__init__.py" "$new/insight_capture/"
-    docker cp "$runtime_container:/workspaces/insight_capture/insight_capture/runtime/discovery.py" "$new/insight_capture/runtime/"
-    docker cp "$runtime_container:/workspaces/insight_capture/insight_capture/runtime/camera_profiles.py" "$new/insight_capture/runtime/"
+    for file in "${host_camera_modules[@]}"; do
+        docker cp "$runtime_container:/workspaces/insight_capture/insight_capture/runtime/$file" "$new/insight_capture/runtime/"
+    done
     docker cp "$runtime_container:/workspaces/insight_capture/tools/diagnostics/sync_camera_restart.py" "$new/tools/diagnostics/"
     docker cp "$runtime_container:/workspaces/insight_capture/config/devices" "$new/devices"
     docker cp "$runtime_container:/opt/insight/native" "$new/native"
@@ -190,13 +193,21 @@ stage_host_runtime() {
     if [[ -f .env ]]; then
         (umask 077; awk '!/^[[:space:]]*(export[[:space:]]+)?INSIGHT_VERSION[[:space:]]*=/' .env > "$new/.env")
         chmod --reference=.env "$new/.env"
+        if (( EUID == 0 )); then chown --reference=.env "$new/.env"; fi
     else
         (umask 077; : > "$new/.env")
+        if (( EUID == 0 )) && [[ -n ${SUDO_UID:-} ]]; then
+            chown "$SUDO_UID:${SUDO_GID:-0}" "$new/.env"
+        fi
     fi
     chmod u+w "$new/.env"
     printf 'INSIGHT_VERSION=%s\n' "$version" >> "$new/.env"
     if [[ -f .env ]]; then chmod --reference=.env "$new/.env"; fi
     runtime_paths+=(.env)
+    if "$full_release"; then
+        install -m 0644 "$UPDATER_DIR/RELEASE" "$new/RELEASE"
+        runtime_paths+=(RELEASE)
+    fi
     for file in "${retired_base_files[@]}"; do
         if [[ -e "$file" || -L "$file" ]]; then runtime_paths+=("$file"); fi
     done
@@ -257,6 +268,7 @@ delete_superseded_runtime() {
 
 force=false
 tarball=""
+upgrade_lock_fd=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --force) force=true; shift ;;
@@ -267,29 +279,44 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ -f "$tarball" ]] || die "provide the release image archive (see --help)"
 cd "${SCRIPT_DIR}"
-command -v docker >/dev/null || die "docker is not installed"
-docker compose version >/dev/null 2>&1 || die "docker compose (v2 plugin) is not available"
 command -v flock >/dev/null || die "flock is not installed"
-if [[ -z "${DASHBOARD_PORT:-}" ]]; then
+exec {install_dir_fd}<.
+flock -n -x "$install_dir_fd" || die "another installer is using this directory"
+acquire_upgrade_lock
+
+if command -v docker >/dev/null && [[ -z "${DASHBOARD_PORT:-}" ]]; then
     installed_port="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' insight-dashboard 2>/dev/null \
         | sed -n 's/^DASHBOARD_PORT=//p' || true)"
     if [[ "$installed_port" =~ ^[0-9]{1,5}$ ]]; then PORT="$installed_port"; fi
 fi
 
-# ── Don't kill an in-flight recording ────────────────────────────────────────
-acquire_upgrade_lock
+full_release=false
+if [[ -f "$UPDATER_DIR/prepare_host.sh" ]]; then
+    full_release=true
+    if command -v docker >/dev/null && systemctl is-active --quiet docker.service; then
+        assert_capture_idle
+    fi
+    bash "$UPDATER_DIR/prepare_host.sh" "$SCRIPT_DIR"
+fi
+command -v docker >/dev/null || die "docker is not installed"
+docker compose version >/dev/null 2>&1 || die "docker compose (v2 plugin) is not available"
 assert_capture_idle
 
 # Keep the previous dependency ID before docker load replaces its stable tag.
 previous_inference="$(docker image inspect --format '{{.Id}}' "${SUPERGLUE_IMAGE}" 2>/dev/null || true)"
-[[ -n "${tarball}" ]] || die "usage: $0 <image-archive> (see --help)"
-[[ -f "${tarball}" ]] || die "file not found: ${tarball}"
 log "Loading image from ${tarball} (this can take a few minutes)..."
 load_output="$(docker load -i "${tarball}")"
 echo "${load_output}"
 version="$(sed -n "s/^Loaded image: ${IMAGE_NAME}://p" <<<"${load_output}" | head -1)"
 [[ -n "${version}" ]] || die "archive did not contain an ${IMAGE_NAME}:* image"
+if "$full_release"; then
+    mapfile -t release < "$UPDATER_DIR/RELEASE"
+    revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE_NAME}:$version")"
+    [[ ${release[0]:-} == "$version" && ${release[1]:-} == "$revision" ]] ||
+        die "release version or source revision does not match the Dashboard image"
+fi
 
 # The single Release payload contains the inference and native-core images too.
 docker image inspect "${SUPERGLUE_IMAGE}" >/dev/null 2>&1 \
@@ -400,15 +427,31 @@ until curl --noproxy '*' --max-time 3 -sf "http://localhost:${PORT}/healthz" >/d
     sleep 2
 done
 
-bash "${SCRIPT_DIR}/deploy/install_power_button.sh" "${SCRIPT_DIR}" "${PORT}"
+if "$full_release"; then
+    DASHBOARD_PORT="$PORT" bash "$SCRIPT_DIR/deploy/host_setup.sh"
+    export upgrade_lock_fd DASHBOARD_PORT="$PORT"
+    bash "$UPDATER_DIR/hotspot-init.sh" --from-release "$UPDATER_DIR" "$INSIGHT_RELEASE_INSTALLER"
+else
+    bash "$SCRIPT_DIR/deploy/install_power_button.sh" "$SCRIPT_DIR" "$PORT"
+    bash "$SCRIPT_DIR/deploy/configure_jetson_fan.sh"
+fi
 if [[ $EUID == 0 ]]; then
     DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/deploy/install_camera_profiles.sh"
 else
     sudo DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/deploy/install_camera_profiles.sh"
 fi
-bash "${SCRIPT_DIR}/deploy/configure_jetson_fan.sh"
 
 "$services_started" || die "Supporting services did not start. Previous Release files are retained."
+if "$full_release"; then
+    running_services="$(docker compose ps --status running --services)"
+    for service in "${device_services[@]}"; do
+        grep -Fxq "$service" <<<"$running_services" || die "required container $service is not running"
+    done
+    for unit in chrony insight-camera-network insight-capture-camera-discovery insight-capture-camera-profiles; do
+        systemctl is-enabled --quiet "$unit.service" && systemctl is-active --quiet "$unit.service" \
+            || die "required host service $unit is not enabled and active"
+    done
+fi
 
 log "Removing superseded Release images and installation packages ..."
 python3 "$SCRIPT_DIR/deploy/cleanup_release.py" "${SCRIPT_DIR}" "${version}" \

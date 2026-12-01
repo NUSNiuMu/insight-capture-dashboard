@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -36,7 +37,8 @@ def installation(tmp_path):
                  "config/devices", "native_dashboard", "native"):
         (image / name).mkdir(parents=True)
     for name in ("insight_capture/__init__.py", "insight_capture/runtime/discovery.py",
-                 "insight_capture/runtime/camera_profiles.py", "tools/diagnostics/sync_camera_restart.py",
+                 "insight_capture/runtime/camera_profiles.py", "insight_capture/runtime/usb_fallback.py",
+                 "tools/diagnostics/sync_camera_restart.py",
                  "native_dashboard/run.sh", "native/insight-native"):
         (image / name).touch()
     (image / "deploy/docker-compose.yml").write_text("services: {}\n")
@@ -54,7 +56,9 @@ if a and a[0]=='load':
             try: fcntl.flock(f,fcntl.LOCK_SH|fcntl.LOCK_NB)
             except BlockingIOError: (p/'locked-during-load').touch()
     (p/'loaded').touch(); print('Loaded image: insight-dashboard:v2.1.1'); sys.exit(0)
-if a[:2]==['image','inspect']: print('sha256:test'); sys.exit(0)
+if a[:2]==['image','inspect']:
+    print('test-revision' if any('org.opencontainers.image.revision' in value for value in a) else 'sha256:test')
+    sys.exit(0)
 if a and a[0]=='ps':
     if os.environ.get('QA_BACKEND_RUNNING')=='1': print('qa-backend')
     sys.exit(0)
@@ -85,7 +89,12 @@ if a[:1]==['cp'] and a[1].startswith('qa-runtime:'):
     if source.is_dir(): shutil.copytree(source,destination)
     else: shutil.copy2(source,destination)
     sys.exit(0)
-# Stop at host migration. No command ever reaches real Docker or sudo.
+if os.environ.get('QA_FULL_RELEASE')=='1':
+    if a and a[0]=='run' and any(value.endswith('/migrate_release.py') for value in a): sys.exit(0)
+    if a[:2]==['compose','up']: sys.exit(0)
+    if a[:2]==['compose','ps'] and '--services' in a: print('insight-dashboard')
+    if a[:2]==['compose','ps']: sys.exit(0)
+# Stop the older internal path at host migration.
 sys.exit(73)
 ''')
     docker.chmod(0o755)
@@ -102,13 +111,16 @@ print(json.dumps(state))
     return tmp_path
 
 
-def run_installer(root, before=IDLE, after=IDLE, *, running=True, force=False, container_state='running 321'):
+def run_installer(root, before=IDLE, after=IDLE, *, running=True, force=False, container_state='running 321',
+                  full_release=False):
+    updater = root / "payload/update.sh" if full_release else ROOT / "deploy/update.sh"
     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}",
                QA_UPGRADE_ROOT=str(root), QA_BEFORE=json.dumps(before),
                QA_AFTER=json.dumps(after), QA_BACKEND_RUNNING=str(int(running)),
-               QA_PYTHON=sys.executable, QA_CONTAINER_STATE=container_state)
+               QA_PYTHON=sys.executable, QA_CONTAINER_STATE=container_state,
+               QA_FULL_RELEASE=str(int(full_release)), INSIGHT_RELEASE_INSTALLER=str(root / "insight-jetson-v2.1.1.run"))
     result = subprocess.run(
-        ["bash", str(ROOT / "deploy/update.sh"), "--install-dir", str(root),
+        ["bash", str(updater), "--install-dir", str(root),
          *(["--force"] if force else []), str(root / "images.tar")],
         env=env, capture_output=True, text=True, timeout=15,
     )
@@ -128,6 +140,7 @@ def assert_old_install_kept(root, result):
     {**IDLE, "merge_state": "finalizing"},
     {**IDLE, "merge_state": "merging"},
     {**IDLE, "operation_in_progress": True},
+    {**IDLE, "playback_state": "playing"},
     {**IDLE, "current_take": {"state": "preparing"}},
 ])
 def test_busy_initial_state_never_loads_or_stops(installation, state):
@@ -162,6 +175,72 @@ def test_idle_upgrade_holds_lock_until_exit(installation):
     with (installation / "config/.capture-upgrade.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert "INSIGHT_VERSION=v2.1.1" in (installation / ".env").read_text()
+
+
+@pytest.fixture
+def full_release(installation):
+    payload = installation / "payload"
+    payload.mkdir()
+    for script in ("update.sh", "release_compose.py"):
+        shutil.copy(ROOT / "deploy" / script, payload / script)
+    (payload / "RELEASE").write_text("v2.1.1\ntest-revision\n")
+    (payload / "prepare_host.sh").write_text("touch host-prepared\n")
+    (payload / "hotspot-init.sh").write_text(
+        'set -eu\n'
+        'test "$1" = --from-release\n'
+        'test "/proc/$$/fd/$upgrade_lock_fd" -ef config/.capture-upgrade.lock\n'
+        'test "$DASHBOARD_PORT" = 8875\n'
+        'touch hotspot-verified\n'
+    )
+    deploy = installation / "fixture-image/deploy"
+    for script in ("install_camera_discovery", "host_setup", "install_camera_profiles"):
+        (deploy / f"{script}.sh").write_text(f"touch {script}\n")
+    (deploy / "device_services.sh").write_text(
+        "load_device_services() { device_services=(insight-dashboard); }\n"
+        "prepare_recording_bind_source() { :; }\n"
+        "start_device_services() { :; }\n"
+    )
+    (deploy / "cleanup_release.py").write_text('from pathlib import Path\nPath("release-verified").touch()\n')
+    for name, body in (
+        ("sudo", 'exec env "$@"'),
+        ("systemctl", '[[ "$1" != --user ]]'),
+    ):
+        command = installation / f"bin/{name}"
+        command.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        command.chmod(0o755)
+    return installation
+
+
+@pytest.mark.parametrize("first_install", [False, True])
+def test_one_release_path_installs_host_and_application(full_release, first_install):
+    if first_install:
+        shutil.rmtree(full_release / "config")
+        (full_release / ".env").unlink()
+        (full_release / "docker-compose.yml").unlink()
+    result = run_installer(full_release, full_release=True, running=not first_install)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for marker in ("host-prepared", "install_camera_discovery", "host_setup",
+                   "hotspot-verified", "install_camera_profiles", "release-verified"):
+        assert (full_release / marker).exists()
+    assert (full_release / "insight_capture/runtime/usb_fallback.py").is_file()
+    assert (full_release / "RELEASE").read_text() == "v2.1.1\ntest-revision\n"
+    if first_install:
+        assert (full_release / "config/seeded.json").exists()
+    else:
+        assert (full_release / "config/calibration.json").read_text() == '{"site": "unchanged"}\n'
+
+
+def test_full_release_does_not_touch_host_during_capture(full_release):
+    result = run_installer(full_release, before={**IDLE, "recording": True}, full_release=True)
+    assert_old_install_kept(full_release, result)
+    assert not (full_release / "host-prepared").exists()
+
+
+def test_missing_host_usb_fallback_is_rejected_before_stopping(installation):
+    (installation / "fixture-image/insight_capture/runtime/usb_fallback.py").unlink()
+    result = run_installer(installation)
+    assert_old_install_kept(installation, result)
+    assert "usb_fallback.py" in result.stderr
 
 
 def test_retries_previous_crash_loop_without_force(installation):
@@ -208,6 +287,7 @@ def test_first_install_still_seeds_config_before_lock(installation):
     assert result.returncode == 73
     assert (installation / "config/seeded.json").exists()
     assert (installation / "config/.capture-upgrade.lock").exists()
+    assert (installation / "insight_capture/runtime/usb_fallback.py").is_file()
 
 
 def test_force_remains_an_explicit_recording_interrupt_override(installation):

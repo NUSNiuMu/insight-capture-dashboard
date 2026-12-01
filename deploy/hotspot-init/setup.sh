@@ -60,15 +60,21 @@ if [[ -n "$application" ]]; then
             (umask 022; set -o noclobber; : >"$lock") 2>/dev/null || [[ -e "$lock" ]] ||
                 die '无法创建录制互斥锁。'
         fi
-        exec {lock_fd}<"$lock"
+        if [[ ${upgrade_lock_fd:-} =~ ^[0-9]+$ && "/proc/$$/fd/$upgrade_lock_fd" -ef "$lock" ]]; then
+            lock_fd=$upgrade_lock_fd
+        else
+            exec {lock_fd}<"$lock"
+        fi
         flock -n -x "$lock_fd" || die '设备正在准备录制或升级，请稍后重试。'
     fi
     if ! python3 - <<'PY'
 import json
-from urllib.request import urlopen
+import os
+from urllib.request import ProxyHandler, build_opener
 
 try:
-    with urlopen("http://127.0.0.1:8765/api/recording/status", timeout=5) as reply:
+    port = int(os.environ.get("DASHBOARD_PORT", "8765"))
+    with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/api/recording/status", timeout=5) as reply:
         state = json.load(reply)
 except (OSError, ValueError):
     raise SystemExit(1)
@@ -120,7 +126,10 @@ if nmcli -g connection.uuid connection show "$profile" >/dev/null 2>&1; then
         existing_password=true
     fi
 fi
+if [[ -n ${INSIGHT_HOTSPOT_REBOOT_MARKER:-} ]] && ! cmp -s "$driver" "$(modinfo -n rtl8822ce)"; then
+    touch "$INSIGHT_HOTSPOT_REBOOT_MARKER"
+fi
 INSIGHT_HOTSPOT_PASSWORD="$password" bash "$deploy/install_capture_hotspot.sh" "$driver" "$uplink" "$ssid"
 printf '\nWi-Fi 名称：%s\n' "$ssid"
 if [[ $existing_password == true ]]; then echo 'Wi-Fi 密码沿用原配置。'; else printf 'Wi-Fi 密码：%s\n' "$password"; fi
-echo '手机连接热点后访问 http://10.77.0.1:8765/mobile 。'
+printf '手机连接热点后访问 http://10.77.0.1:%s/mobile 。\n' "${DASHBOARD_PORT:-8765}"

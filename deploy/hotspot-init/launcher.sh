@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # The builder embeds report.sh immediately after the shebang so damaged payloads can be diagnosed.
 set -euo pipefail
-archive=$(realpath "$0")
+packaged_payload=
+if [[ ${1:-} == --from-release && $# == 3 ]]; then
+    packaged_payload=$(realpath "$2")
+    archive=$(realpath "$3")
+    source "$packaged_payload/report.sh"
+    shift 3
+else
+    archive=$(realpath "$0")
+fi
 folder=$(dirname "$archive")
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     printf '安装：sudo bash %s\n硬件检查：bash %s --check\n' "$0" "$0"
@@ -46,6 +54,7 @@ fi
 uid=${SUDO_UID:-$EUID}
 gid=${SUDO_GID:-$(id -g)}
 printf '%s %s\n' "$uid" "$gid" > "$dir/owner"
+printf '%s\n' "${DASHBOARD_PORT:-8765}" > "$dir/port"
 printf '%s/insight-hotspot-result.%s.txt\n' "$folder" "${dir##*.}" > "$dir/destination"
 
 install_and_verify() (
@@ -57,12 +66,16 @@ install_and_verify() (
     mkdir -p "$state"
     exec 9>"$state/verify.lock"
     flock -x 9
-    work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
-    stage '解包及校验'
-    unpack
+    if [[ -n "$packaged_payload" ]]; then
+        work="$packaged_payload" # The full installer already verified its checksum manifest.
+    else
+        work=$(mktemp -d)
+        trap 'rm -rf -- "$work"' EXIT
+        stage '解包及校验'
+        unpack
+    fi
     stage '安装离线依赖、驱动及热点服务'
-    (umask 022; bash "$work/setup.sh")
+    (umask 022; INSIGHT_HOTSPOT_REBOOT_MARKER="$dir/driver-replaced" bash "$work/setup.sh")
     stage '注册重启后的自动验证'
     install -d "$checks"
     install -m 0644 "$work/report.sh" "$work/verify.sh" "$checks/"
@@ -70,9 +83,12 @@ install_and_verify() (
     systemctl daemon-reload
     systemctl enable insight-hotspot-verify.service
     pending="$state/pending-verification"
-    if reason=$(bash "$checks/verify.sh" --current); then
+    if [[ -f "$dir/driver-replaced" ]]; then
+        reason='无线驱动已更新，需重启加载新驱动'
+    elif reason=$(bash "$checks/verify.sh" --current); then
         echo '热点检查通过。AP 接口、热点地址、DHCP 服务和手机页面均已就绪。' > "$dir/result.txt"
-    else
+    fi
+    if [[ -n "$reason" ]]; then
         printf '热点配置已写入，等待重启验证。请在设备空闲时重启一次。\n当前状态：%s\n' "$reason" > "$dir/result.txt"
     fi
     previous=

@@ -4,9 +4,9 @@
 
 手机连接 `JETSON_CAPTURE_3189C2` 后，打开 **http://10.77.0.1:8765/mobile**。密码使用安装时设置的密码。Qt 无需启动。
 
-## 安装到另一台同配置 Jetson
+## 现场维护
 
-现场修复使用 `insight-hotspot-init-r3.run`。在录制、保存和合包结束后，只需运行一次：
+首次安装和升级均使用 [正式 Jetson 安装包](DEPLOYMENT.md#首次安装与升级)，包内会完成热点配置和验证。仅单独维护旧设备热点时，在录制、保存和合包结束后运行独立修复工具：
 
 ```bash
 sudo bash ./insight-hotspot-init-r3.run
