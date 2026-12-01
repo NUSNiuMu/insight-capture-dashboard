@@ -236,8 +236,14 @@ class Capture:
                 if time.monotonic() - self.latest.get("image/head", 0) > 2:
                     raise ValueError("等待 Insight9 RGB")
                 if self.teleop is None or not self.teleop.fresh():
-                    port = self.teleop.config["port"] if self.teleop else "?"
-                    raise ValueError(f"没有收到遥操作状态流（UDP {port}），请先启动 TJ_teleoperation_pico")
+                    if self.teleop is None:
+                        raise ValueError("遥操作接口未启动")
+                    direct = self.teleop.reader
+                    raise ValueError(
+                        f"没有收到机械臂状态：直读控制器 {direct.config['robot_ip']} "
+                        f"{'（' + direct.error + '）' if direct.error else '无数据'}，"
+                        f"遥操作状态流 UDP {self.teleop.config['port']} 也没有数据"
+                    )
             else:
                 if (
                     time.monotonic() - self.latest.get("image/head", 0) > 2

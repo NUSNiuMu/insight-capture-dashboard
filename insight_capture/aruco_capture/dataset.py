@@ -188,13 +188,22 @@ def align(path, extras=None):
         reasons = {"left": [None] * len(grid), "right": [None] * len(grid)}
         robot = None
         if teleop_mode:
-            settings = meta.get("teleop") or teleop.settings(config)
-            robot = teleop.series(
-                db.execute(
-                    "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name='arms' ORDER BY t"
-                ).fetchall(),
-                settings,
-            )
+            settings = teleop.settings({"teleop": meta.get("teleop") or (config.get("teleop") or {})})
+            rows_of = lambda name: db.execute(  # noqa: E731
+                "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name=? ORDER BY t", (name,)
+            ).fetchall()
+            stream = teleop.series(rows_of("arms"), settings)
+            direct_rows = rows_of("marvin")
+            # The controller's own state when the session has it (read off the
+            # controller link); recordings made before that use the stream.
+            robot = teleop.series_direct(direct_rows, rows_of("gripper"), settings) if direct_rows else stream
+            if direct_rows:
+                robot["stage"] = stream["stage"]
+                for side in ("left", "right"):
+                    if not robot[side]["width_ok"].any():
+                        # No motor replies recorded: the stream's openings.
+                        for key in ("width", "width_ok", "width_t", "measured"):
+                            robot[side][key] = stream[side][key]
             joints = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)
             joints_ok = np.zeros((len(grid), 2), bool)
             commands = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)
@@ -329,15 +338,19 @@ def align(path, extras=None):
     if robot is not None:
         times = robot["times"]
         steps = np.diff(times)
+        direct = robot.get("source") == "direct"
         report["sync_policy"] = (
-            "rows anchored on Insight9 frames (source stamp); robot state (sender stamp shifted by the minimal "
-            "receive latency) interpolated at each frame: position linear, rotation slerp, gripper linear at "
+            "rows anchored on Insight9 frames (source stamp); robot state ("
+            + ("read off the Marvin controller link, kernel receive stamp" if direct
+               else "sender stamp shifted by the minimal receive latency")
+            + ") interpolated at each frame: position linear, rotation slerp, gripper linear at "
             "the motor feedback time; commanded joints held"
         )
         report["pose_trajectory"].update(
             tool=settings["tool"], frame=settings["frame"], rotate_to_model_deg=settings["rotate_to_model_deg"],
         )
         report["teleop"] = {
+            "robot_source": "controller" if direct else "teleop_stream",
             "robot_samples": int(len(times)),
             "robot_rate_hz": round(1 / float(np.median(steps)), 1) if len(steps) and np.median(steps) > 0 else 0,
             "max_robot_gap_ms": round(float(steps.max()) * 1000, 1) if len(steps) else None,

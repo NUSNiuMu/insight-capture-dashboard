@@ -298,6 +298,8 @@ export class Trajectory {
   }
   view(kind) {
     if (this.failed) return;
+    // No head-camera pose (teleop: the arms' frame W has none): fit instead.
+    if (kind === "camera" && !this.cameraView?.reference_from_rgb) kind = "free";
     this.currentView = kind;
     if (kind === "camera") {
       // Look along the head camera's optical axis from just behind it.

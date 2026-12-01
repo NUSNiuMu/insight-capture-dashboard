@@ -329,12 +329,28 @@ function applyImages(results, version) {
     }
   }
 }
+// The live 3D view's empty-state and frame texts: the pose source differs
+// between handheld UMI (ArUco cube seen by Insight9) and teleop (arm stream).
+function liveSceneText() {
+  const teleop = teleopMode(),
+    empty = $("sceneEmpty");
+  empty.querySelector("strong").textContent = teleop ? "等待机械臂状态" : "等待双臂定位";
+  empty.querySelector("span").textContent = teleop
+    ? "直接读取机械臂控制器；读不到时用遥操作程序转发的状态"
+    : "Insight9 识别夹爪上的 cube 后显示轨迹";
+  $("frameLabel").textContent = teleop ? "机械臂坐标系 W · 米" : "录制参考坐标系 · 米";
+}
 function armCards(arms = {}, grippers = {}, rates = {}) {
   $("armCards").replaceChildren();
   for (const side of sides) {
     const p = arms[side],
       g = grippers[side],
-      rate = mode === "capture" && teleopMode() ? liveTeleop().rate_hz : rates["gripper/" + side],
+      rate =
+        mode === "capture" && teleopMode()
+          ? liveTeleop().source === "direct"
+            ? liveTeleop().direct.rate_hz
+            : liveTeleop().rate_hz
+          : rates["gripper/" + side],
       card = el("section", undefined, "arm-card " + side),
       heading = el("div", undefined, "arm-title"),
       status = el("div", undefined, "arm-status-group");
@@ -372,7 +388,11 @@ function armCards(arms = {}, grippers = {}, rates = {}) {
       p?.valid && p.marker_ids
         ? `标记 ${p.marker_ids.join(", ")} · ${p.single_face ? "单面定位" : "多面定位"} · 重投影 ${p.reprojection_px.toFixed(2)} px`
         : mode === "capture" && teleopMode()
-          ? `机械臂指尖 · 阶段 ${liveTeleop().stage || "—"} · 开口${g?.valid ? (g.measured ? "来自夹爪电机反馈" : "暂无反馈，按下发指令") : "无数据"}`
+          ? liveTeleop().source
+            ? `机械臂指尖 · ${liveTeleop().source === "direct" ? "直读控制器" : "遥操作转发"}` +
+              (liveTeleop().connected && liveTeleop().stage ? ` · 阶段 ${liveTeleop().stage}` : "") +
+              ` · 开口${g?.valid ? (g.direct ? "来自夹爪电机反馈" : g.measured ? "来自遥操作转发的反馈" : "暂无反馈，按下发指令") : "无数据"}`
+            : "没有机械臂状态"
           : mode === "capture"
             ? "等待 cube 观测及串口开合度"
             : "与当前回放时刻同步";
@@ -400,6 +420,7 @@ function liveArms(s) {
 function teleopReadiness(s) {
   const age = (k) => s.sources_age_s[k] ?? Infinity,
     t = s.teleop || {},
+    d = t.direct || {},
     arm = (side) => s.arms[s.arm_bindings[side]];
   return [
     [
@@ -407,23 +428,40 @@ function teleopReadiness(s) {
       age("image/head") < 2,
       age("image/head") < 2 ? `${s.source_rates_hz["image/head"] || 0} Hz` : "等待接入",
     ],
+    // Joints and grippers read straight off the controller link; the teleop
+    // program's stream stands in when that is unavailable.
     [
-      "机械臂状态流",
+      "机械臂反馈",
+      !!t.source,
+      d.connected
+        ? `${d.rate_hz} Hz · 直读控制器` + (d.query?.active ? ` · 夹爪查询 ${d.query.rate_hz} Hz` : "")
+        : t.connected
+          ? `来自遥操作程序（直读：${d.error || "无数据"}）`
+          : `等待控制器 ${d.robot_ip || ""}${d.error ? "：" + d.error : ""}`,
+    ],
+    // Only needed for the controller's Y button (and the teleop stage).
+    [
+      "遥操作程序",
       !!t.connected,
       t.error
         ? t.error
         : t.connected
           ? `${t.rate_hz} Hz · ${t.stage || "—"}`
-          : `等待 UDP ${t.port ?? ""}（启动 TJ_teleoperation_pico）`,
+          : "未运行（手柄 Y 键录制不可用）",
     ],
-    ...sides.map((side) => [
-      title(side) + "臂",
-      !!arm(side)?.valid,
-      arm(side)?.valid ? "就绪" : reasonText[arm(side)?.reason] || "未就绪",
-    ]),
     ...sides.map((side) => {
       const g = s.grippers[side];
-      return [title(side) + "夹爪", !!g?.valid, g?.valid ? (g.measured ? "电机反馈" : "仅指令") : "未就绪"];
+      return [
+        title(side) + "臂",
+        !!arm(side)?.valid,
+        !t.source
+          ? "无数据"
+          : !arm(side)?.valid
+            ? reasonText[arm(side)?.reason] || "未就绪"
+            : g?.valid
+              ? `就绪 · 夹爪${g.direct ? "电机反馈" : g.measured ? "反馈（遥操作转发）" : "仅指令"}`
+              : "就绪 · 夹爪无数据",
+      ];
     }),
   ];
 }
@@ -508,7 +546,11 @@ async function pollStatus() {
     const s = await api("/api/status");
     status = s;
     liveStreams = s.streams;
-    if (mode === "capture") scene.setCameraView(s.camera_view);
+    // UMI-only controls and texts are hidden by CSS in teleop mode.
+    document.body.dataset.captureMode = s.capture_mode || "umi";
+    // The head camera's pose is in the ArUco reference frame, not the arms'
+    // frame W: teleop keeps the default viewpoint.
+    if (mode === "capture") scene.setCameraView(s.capture_mode === "teleop" ? null : s.camera_view);
     $("connection").textContent = "服务已连接";
     $("connectionDot").className = "online";
     $("elapsed").textContent = seconds(s.elapsed_s, 1);
@@ -535,7 +577,7 @@ async function pollStatus() {
     followRecordEvent(s.record_event);
     $("poseSource").innerHTML =
       s.capture_mode === "teleop"
-        ? "遥操作 · 机械臂状态流<br />公共坐标系 W（指尖 168 mm）"
+        ? "遥操作 · 直读机械臂控制器<br />公共坐标系 W（指尖 168 mm）"
         : "ArUco cube 定位<br />Insight9 VIO 参考系";
     readiness(s);
     devicePanel.update(s);
@@ -548,6 +590,7 @@ async function pollStatus() {
         : "采集服务运行中，等待设备数据";
     if (mode === "capture") {
       videoCards(s.streams);
+      liveSceneText();
       armCards(liveArms(s), s.grippers, s.source_rates_hz);
       for (const card of $("videos").children) {
         const name = card.dataset.stream;
@@ -743,9 +786,9 @@ function changeMode() {
   placeQuality();
   if (mode === "capture") {
     videoCards(liveStreams);
-    scene.setCameraView(status?.camera_view);
+    scene.setCameraView(teleopMode() ? null : status?.camera_view);
     scene.setData(recentRows(liveRows, 5), true);
-    $("sceneEmpty").querySelector("strong").textContent = "等待双臂定位";
+    liveSceneText();
   } else {
     videoCards(review?.streams || liveStreams);
     scene.setCameraView(review?.camera_view);
@@ -753,6 +796,8 @@ function changeMode() {
     $("sceneEmpty").querySelector("strong").textContent = review
       ? "此录制暂无有效定位"
       : "选择录制查看 3D 轨迹";
+    $("sceneEmpty").querySelector("span").textContent = "";
+    if (!review) $("frameLabel").textContent = "录制参考坐标系 · 米";
     if (review) seek(currentTime);
     else armCards();
   }

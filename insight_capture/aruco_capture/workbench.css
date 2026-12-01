@@ -3086,3 +3086,10 @@ body[data-mode="review"] .topbar,
 body[data-mode="quality"] .topbar {
   display: none;
 }
+
+/* Teleop capture: poses and gripper width come from the arm state stream, so
+   the UMI encoders and the head-camera viewpoint do not apply. */
+body[data-capture-mode="teleop"] .serial-row,
+body[data-mode="capture"][data-capture-mode="teleop"] [data-view="camera"] {
+  display: none;
+}

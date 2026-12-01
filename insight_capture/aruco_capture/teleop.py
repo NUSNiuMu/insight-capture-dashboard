@@ -24,6 +24,14 @@ The controller's left Y button toggles recording: the request rides in the
 state packets (repeated for ~1 s so one lost datagram does not lose the press)
 and is answered to the sender with the recording state, which the teleop side
 turns into a controller vibration.
+
+Joints, fingertips and gripper openings preferably come straight from the
+Marvin controller instead (:mod:`marvin`: its own ~1 kHz feedback, read
+passively on this machine, stamped on arrival by the kernel). The stream
+above then only carries the record requests and the teleop stage, and stands
+in for the direct state when that is unavailable (no CAP_NET_RAW, the
+controller streaming to another machine). Both are recorded; export takes the
+direct rows when a session has them.
 """
 
 import json
@@ -34,6 +42,8 @@ from collections import deque
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
+
+from . import marvin
 
 SIDES = ("left", "right")
 JOINTS = 7
@@ -70,6 +80,7 @@ def settings(config):
     merged = {**DEFAULTS, **given}
     merged["rotate_to_model_deg"] = {**DEFAULTS["rotate_to_model_deg"], **(given.get("rotate_to_model_deg") or {})}
     merged["gripper"] = {**DEFAULTS["gripper"], **(given.get("gripper") or {})}
+    merged["marvin"] = marvin.settings(given.get("marvin"))
     return merged
 
 
@@ -290,6 +301,36 @@ def gripper_series(arm):
     return t, width
 
 
+def series_direct(state_rows, gripper_rows, config):
+    """series() from the controller's own rows: 'robot/marvin' (joints,
+    commands) and 'robot/gripper' (motor replies), [(t, stamp_ns, payload)].
+    Times are the kernel receive stamps already on the session timeline."""
+    direct = marvin.settings(config.get("marvin"))
+    states = [json.loads(r[2]) for r in state_rows]
+    times = np.asarray([r[0] for r in state_rows], float)
+    order = np.argsort(times, kind="stable")
+    times, states = times[order], [states[i] for i in order]
+    replies = sorted(((r[0], json.loads(r[2])) for r in gripper_rows), key=lambda item: item[0])
+    result = {"times": times, "stage": [None] * len(times), "source": "direct"}
+    for k, side in enumerate(SIDES):
+        joints = np.asarray([s["joints"][k] for s in states], float).reshape(-1, JOINTS)
+        command = np.asarray([s["cmd"][k] for s in states], float).reshape(-1, JOINTS)
+        joints_ok = np.isfinite(joints).all(1)
+        tips = np.tile(np.eye(4), (len(times), 1, 1))
+        if joints_ok.any():
+            tips[joints_ok] = marvin.tip_poses(side, joints[joints_ok], direct)
+            tips[:, :3, :3] = tips[:, :3, :3] @ intrinsic_xyz(config["rotate_to_model_deg"][side])
+        mine = [(t, p) for t, p in replies if p.get("side") == side and np.isfinite(p.get("q_rad", np.nan))]
+        width = np.asarray([gripper_width(p["q_rad"], config["gripper"]) for _, p in mine], float)
+        result[side] = {
+            "tip": tips, "tip_ok": joints_ok, "joints": np.nan_to_num(joints), "joints_ok": joints_ok,
+            "command": np.nan_to_num(command), "command_ok": np.isfinite(command).all(1),
+            "width": width, "width_ok": np.ones(len(mine), bool),
+            "width_t": np.asarray([t for t, _ in mine], float), "measured": np.ones(len(mine), bool),
+        }
+    return result
+
+
 class Link:
     """Receives the state stream, keeps the live view and the recording
     requests, and answers the sender. ``on_record(action, source, reason)``
@@ -317,9 +358,15 @@ class Link:
         self.stop_event = threading.Event()
         self.socket = None
         self.threads = []
+        self.last_recorded = 0.0
+        self.reader = marvin.Reader(self.config["marvin"], self._direct_state, self._direct_gripper)
+        # Gripper state asked for only while no teleop program runs here.
+        self.query = marvin.GripperQuery(self.reader)
 
     # -- lifecycle ----------------------------------------------------------
     def start(self):
+        self.reader.start()
+        self.query.start()
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -336,6 +383,8 @@ class Link:
         return self
 
     def close(self):
+        self.query.close()
+        self.reader.close()
         self.stop_event.set()
         self.wake.set()
         for thread in self.threads:
@@ -344,13 +393,48 @@ class Link:
             self.socket.close()
 
     # -- state --------------------------------------------------------------
-    def fresh(self, within=None):
+    def stream_fresh(self, within=None):
         within = self.config["stream_timeout_s"] if within is None else within
         return self.latest is not None and time.monotonic() - self.received <= within
+
+    def fresh(self, within=None):
+        """Robot state to record: the controller's own, or the teleop stream's."""
+        return self.reader.fresh() or self.stream_fresh(within)
+
+    def source(self):
+        return "direct" if self.reader.fresh() else "stream" if self.stream_fresh() else None
+
+    # -- direct state ---------------------------------------------------------
+    def _recording(self):
+        capture = self.capture
+        return capture.active and capture.config.get("capture_mode") == "teleop"
+
+    def _direct_state(self, now, stamp_ns, state):
+        # ~1 kHz in (1 ms apart, a few frames missing): stored at record_hz
+        # while recording; the margin keeps a 4 ms step from becoming 5 ms.
+        if self._recording() and now - self.last_recorded >= 1 / float(self.config["marvin"]["record_hz"]) - 6e-4:
+            self.last_recorded = now
+            self.capture.submit("robot", "marvin", stamp_ns, state, received=now)
+
+    def _direct_gripper(self, now, stamp_ns, side, feedback):
+        if self._recording():
+            self.capture.submit("robot", "gripper", stamp_ns, {"side": side, **feedback}, received=now)
 
     def observation(self):
         """Live arms keyed like the ArUco observation (by arm binding)."""
         bindings = self.capture.config["arms"]
+        state, _ = self.reader.latest()
+        if self.reader.fresh(1.0) and state is not None:
+            result = {}
+            for k, side in enumerate(SIDES):
+                joints = np.asarray(state["joints"][k], float)
+                if not np.isfinite(joints).all():
+                    result[bindings[side]] = {"valid": False, "reason": "teleop_pose_invalid"}
+                    continue
+                tip = marvin.tip_poses(side, joints, self.config["marvin"])[0]
+                result[bindings[side]] = {"valid": True, "matrix": model_pose(tip, side, self.config).tolist(),
+                                          "reason": None}
+            return result
         with self.lock:
             packet, received = self.latest, self.received
         if packet is None or time.monotonic() - received > 1:
@@ -358,17 +442,24 @@ class Link:
         return {bindings[s]: arm_observation(packet, s, self.config) for s in SIDES}
 
     def grippers(self):
+        """Live openings: the motor's own reply read off the controller link
+        when there is one, else what the teleop stream says."""
         with self.lock:
             packet, received = self.latest, self.received
-        if packet is None:
-            return {}
+        stream = packet if packet is not None and time.monotonic() - received <= 1 else None
         result = {}
         for side in SIDES:
-            sample = gripper_sample(packet, side, self.config)
+            feedback = self.reader.gripper_latest(side)
+            if feedback is not None:
+                result[side] = {"valid": True, "width_m": gripper_width(feedback["q_rad"], self.config["gripper"]),
+                                "measured": True, "direct": True, "received": time.monotonic()}
+                continue
+            sample = gripper_sample(stream, side, self.config) if stream else None
             result[side] = {
                 "valid": sample is not None,
                 "width_m": sample[0] if sample else None,
                 "measured": bool(sample and sample[1]),
+                "direct": False,
                 "received": received,
             }
         return result
@@ -381,6 +472,8 @@ class Link:
             latency = sorted(self.latency)
             age = now - self.received if packet is not None else None
             info = {
+                "source": self.source(),
+                "direct": self.reader.status(),
                 "listening": self.socket is not None,
                 "port": int(self.config["port"]),
                 "error": self.error,
@@ -457,10 +550,11 @@ class Link:
             capture.active
             and capture.config.get("capture_mode") == "teleop"
             and self.auto_stopped != capture.active
-            and time.monotonic() - max(self.received, capture.started) > self.config["auto_stop_after_s"]
+            and time.monotonic() - max(self.received, self.reader.received, capture.started)
+            > self.config["auto_stop_after_s"]
         ):
             self.auto_stopped = capture.active
-            reason = f"遥操作状态流中断超过 {self.config['auto_stop_after_s']:g} 秒，已自动结束并保存"
+            reason = f"机械臂状态中断超过 {self.config['auto_stop_after_s']:g} 秒，已自动结束并保存"
             self.requests.append((None, "stop", "watchdog", reason))
             self.wake.set()
         # The recording state once a second, and at once when it changes (the

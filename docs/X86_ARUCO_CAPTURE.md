@@ -384,7 +384,18 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 ## 遥操作采集
 
-“实时采集”页右上的“采集方式”在 **手持 UMI** 和 **遥操作** 之间切换（录制中不能切换，设置写入 `outputs/aruco-capture/_devices.json`，重启后保持）。两种方式的相机完全一样；遥操作时位姿、夹爪开口和关节角不再来自 cube 和编码器，而是来自 `TJ_teleoperation_pico` 发出的机械臂状态流（Marvin 控制器只允许一个客户端连接，所以由遥操作程序转发，采集系统不直连机械臂）。
+“实时采集”页右上的“采集方式”在 **手持 UMI** 和 **遥操作** 之间切换（录制中不能切换，设置写入 `outputs/aruco-capture/_devices.json`，重启后保持）。两种方式的相机完全一样；遥操作时位姿、夹爪开口和关节角不再来自 cube 和编码器，而是来自机械臂：优先由采集系统**直接读取 Marvin 控制器**，读不到时用 `TJ_teleoperation_pico` 转发的状态流。
+
+**直读控制器**（`marvin.py`，配置在 `capture.json` 的 `teleop.marvin`）：控制器每 1 ms 把状态用 UDP 发到最近一次连接它的客户端的 4730 端口（厂商 SDK 写死的本地端口），没有客户端运行时也照发。在 229 上，采集容器用原始套接字在机械臂网卡（自动找通往 `192.168.1.190` 的网卡，实际是 `enxec1ac33ebd04`）上收这些包的副本：**不连接、不发包、不占 4730**，遥操作程序照常运行。需要 root 或 CAP_NET_RAW（容器默认有）。
+
+- 状态包（`FX` + SDK 的 `DCSS` 结构，约 920 帧/秒，控制器本身约 8% 的帧不发出）：两臂实测关节角、关节指令、状态码与错误码；按内核收包时刻打时间戳。
+- 指尖位姿由实测关节角正解得到：DH 参数取自 `ccs_m6_40.MvKDCfg`，指尖 168 mm，基座在 W 中的位置来自 `TJ_teleoperation_pico` 的 `robot.json`/`teleop.json`，与遥操作程序 `state_stream` 的算法一致（测试中逐元素对过）。
+- 夹爪开口取自 485 透传回来的电机应答（`CH` + `DDSS`，A 臂通道 1、B 臂通道 2，CAN id 1/17、2/18，DM4310 MIT 应答）。电机只应答发给它的指令：遥操作程序驱动夹爪时，它自己的指令和 30 Hz 反馈轮询就会引出应答；录制里没有应答时，导出改用状态流里的开口。
+- **夹爪状态查询**（`teleop.marvin.query`）：遥操作程序没运行时，采集系统以 20 Hz 给两个夹爪发 Damiao 状态查询（CAN id `0x7FF` + 电机 id + `0xCC`，按 SDK `set_485_data` 的格式发到控制器 4729 端口），电机不动、不需使能就回一帧反馈，页面因此随时能看到开口。只有同时满足三条才发：控制器正在向本机发状态（否则它的客户端在别处）；本机 4730、63901 端口都没人占（遥操作程序 / SDK 客户端一启动就占，早于它操作夹爪）；最近 3 秒没看到其他程序向控制器发包。任一条不满足就停发，所以遥操作期间不会和它自己的夹爪指令混在一起（它判断指令是否送达时，会把任何一帧夹爪应答当作确认）。实测（2026-12-01）应答率左 74%、右 93%，丢的部分在 485/CAN 一侧。
+- 录制时直读状态按 `record_hz`（250 Hz）存成 `robot/marvin` 记录，夹爪应答逐条存成 `robot/gripper`；导出时有直读记录就用直读记录，质量报告的 `teleop.robot_source` 为 `controller`。
+- 控制器只发给最近一次连接它的机器：遥操作程序在别的电脑上运行时，229 收不到直读数据，自动退回到状态流。
+
+遥操作程序的状态流此时只负责手柄 Y 键录制请求和阶段显示，以及直读不可用时的后备。
 
 **状态流协议（v1）**：遥操作程序以约 100 Hz 往采集机 `UDP 63950`（`capture.json` 的 `teleop.port`）发 JSON：
 
@@ -411,7 +422,7 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 {"v": 1, "ack": 7, "recording": true, "session": "Fold_20261130_120000", "elapsed_s": 0, "error": null}
 ```
 
-录制期间每秒还会回一次状态包（`ack` 为 null）。被拒绝时 `error` 写明原因：未切到遥操作模式、头部画面或状态流没就绪、正在导出等。页面会提示“手柄已开始录制 …”。录制中状态流中断超过 2 秒（`auto_stop_after_s`），自动结束并保存，原因写进 `session.json` 的 `stop_reason`。
+录制期间每秒还会回一次状态包（`ack` 为 null）。被拒绝时 `error` 写明原因：未切到遥操作模式、头部画面或状态流没就绪、正在导出等。页面会提示“手柄已开始录制 …”。录制中直读和状态流都中断超过 2 秒（`auto_stop_after_s`），自动结束并保存，原因写进 `session.json` 的 `stop_reason`。
 
 **接口**：`POST /api/teleop/record {"action": "start"|"stop"|"toggle"}`（与手柄同一套逻辑，没有手柄时也能用命令行触发），`GET /api/teleop/status`（状态流频率、阶段、最近的请求与结果）。`python3 tools/teleop_sim.py --host <采集机> --port 63950` 按同一协议模拟状态流，回车相当于按一次 Y 键，用于不上真机联调。
 
@@ -486,7 +497,7 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 ## 代码位置
 
-`insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
+`insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`marvin.py` 旁路直读 Marvin 控制器（关节、夹爪、指尖正解），`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
 
 ## 界面设计参考
 

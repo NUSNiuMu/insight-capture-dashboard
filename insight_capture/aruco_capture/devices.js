@@ -148,6 +148,7 @@ export class DevicePanel {
       select.dataset.index = i;
       const d = this.row(`编码器串口 ${i + 1}`, select, "serial" + i),
         extra = make("div", undefined, "serial-options");
+      d.classList.add("serial-row"); // UMI encoders: hidden in teleop mode
       const baud = make("input");
       baud.type = "number";
       baud.min = 300;
@@ -352,8 +353,14 @@ export class DevicePanel {
     $("deviceHint").textContent = status?.recording
       ? "录制中仍会自动重连；更换绑定请先停止录制。"
       : "自动重连已启用。更换设备绑定请先停止录制。";
+    // Teleop takes gripper width and poses from the arm state stream: the UMI
+    // encoders and VIO are not used, so their faults are not shown.
+    const teleop = status?.capture_mode === "teleop";
+    $("deviceSummary").textContent = teleop
+      ? "扫描相机，重新选择输入"
+      : "扫描相机与编码器，重新选择输入";
     const faults = Object.entries(status?.source_states || {})
-      .filter(([, s]) => s.state !== "ready")
+      .filter(([key, s]) => s.state !== "ready" && !(teleop && /^(serial|vio)\//.test(key)))
       .map(
         ([key, s]) =>
           `${key.startsWith("serial/") ? "编码器串口 " + (Number(key.split("/")[1]) + 1) : key.replace("image/", "").replace("vio/head", "Insight9 VIO")}：${s.message}`,
