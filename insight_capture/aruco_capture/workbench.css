@@ -356,6 +356,16 @@ main {
   opacity: 0.5;
   cursor: not-allowed;
 }
+.record-mode button {
+  margin-left: 6px;
+  padding: 2px 10px;
+  border-color: #3a5675;
+  font-weight: 600;
+}
+.record-mode button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .readiness {
   display: flex;
   gap: 8px;

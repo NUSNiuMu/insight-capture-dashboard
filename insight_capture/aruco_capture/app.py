@@ -7,8 +7,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 import cv2
@@ -16,7 +19,7 @@ import numpy as np
 from aiohttp import web
 
 from . import action_table, export_views, preannotate, segment_settings, subtask_table
-from .capture import Capture, write_json
+from .capture import RECORD_MODES, Capture, write_json
 from .dataset import (
     align,
     connect,
@@ -33,6 +36,11 @@ from .dataset import (
 from .pose import camera_view
 from .pose_track import pose_settings, recompute, shutdown_pool, update_pose_settings
 from . import pose_track
+
+
+# Set by the page's recording-mode switch: main() then starts this program
+# again, which comes up in the new mode.
+RESTART = {"requested": False}
 
 
 def damaged(exc):
@@ -203,6 +211,45 @@ def create_app(capture, annotation_url=""):
             entries = [e for e in capture.serial_log.get(index, []) if e["seq"] > after]
             angle = capture.serial_angle.get(index)
         return web.json_response({"entries": entries, "angle": angle})
+
+    def mode_switch_problem():
+        """Why the recording mode cannot be switched right now (the switch
+        restarts the workbench), or None."""
+        if RESTART["requested"]:
+            return "正在切换录制方式，工作台重启中"
+        if capture.active or capture.draining:
+            return "请先停止录制，再切换录制方式"
+        if capture.reconfiguring:
+            return "正在切换设备配置，请稍候再切换录制方式"
+        if edge_mode and capture.sources.recording():
+            return "板子正在录制，请先停止录制，再切换录制方式"
+        if busy:
+            return "正在导出，请等导出完成再切换录制方式"
+        if recomputing or recompute_batch["running"]:
+            return "正在离线重算，请等重算完成再切换录制方式"
+        if any(job.get("running") for job in draft_jobs.values()):
+            return "正在做静止检测或预标注，请稍候再切换录制方式"
+        copying = edge_mode and capture.sources.sync.state.get("current")
+        if copying:
+            return f"正在从板子拷贝录制 {copying}，请等拷完再切换录制方式"
+        return None
+
+    async def record_mode(request):
+        if request.method == "POST":
+            target = (await request.json()).get("mode")
+            problem = mode_switch_problem()
+            if problem:
+                raise ValueError(problem)
+            await asyncio.to_thread(capture.switch_record_mode, target)
+            RESTART["requested"] = True
+            # Answer first, then stop as Ctrl+C would: main() closes everything
+            # and starts the workbench again, in the new mode.
+            asyncio.get_running_loop().call_later(0.5, signal.raise_signal, signal.SIGINT)
+            print(f"[mode] 切换到{RECORD_MODES[target]}录制，重启工作台", flush=True)
+            return web.json_response({"mode": target, "restarting": True})
+        return web.json_response(
+            {"mode": capture.record_mode, "board": capture.record_board, "blocked": mode_switch_problem()}
+        )
 
     async def settings(request):
         if capture.active or (edge_mode and capture.sources.recording()):
@@ -845,6 +892,8 @@ def create_app(capture, annotation_url=""):
             web.post("/api/devices", devices),
             web.post("/api/edge/insight", insight),
             web.post("/api/settings", settings),
+            web.get("/api/record-mode", record_mode),
+            web.post("/api/record-mode", record_mode),
             web.post("/api/table-marker", table_marker_settings),
             web.post("/api/serial/{index}/command", serial_command),
             web.get("/api/serial/{index}/log", serial_log),
@@ -933,7 +982,35 @@ def use_dds_interfaces(config):
     print(f"[dds] Fast DDS 只用 {', '.join(addresses)}（{profile}）", flush=True)
 
 
+def restart(env):
+    """Run this program again in place (same process id, so Docker, or the
+    terminal it was started from, keeps it)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    argv = list(getattr(sys, "orig_argv", None) or ["python3", "-m", "insight_capture.aruco_capture.app", *sys.argv[1:]])
+    os.execve(sys.executable, [sys.executable, *argv[1:]], env)
+
+
+def fall_back(capture, exc, env):
+    """A recording mode chosen on the page that does not start: start again
+    right away in the other one, and let the page say why. Only once: if that
+    one fails too, the error stands."""
+    if not capture.mode_from_page or env.get("ARUCO_MODE_FALLBACK"):
+        return
+    failed, other = capture.record_mode, "integrated" if capture.record_mode == "split" else "split"
+    capture.switch_record_mode(other, failed={"mode": failed, "error": str(exc) or type(exc).__name__, "unix": time.time()})
+    print(f"[mode] {RECORD_MODES[failed]}录制没有启动起来（{exc}），改回{RECORD_MODES[other]}录制", flush=True)
+    try:
+        capture.close()
+    except Exception:  # best effort: the process is replaced next
+        pass
+    restart({**env, "ARUCO_MODE_FALLBACK": "1"})
+
+
 def main():
+    # The environment this run started with: a restart into the other recording
+    # mode gets it back, not what this run set up for ROS and Fast DDS.
+    start_env = dict(os.environ)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config", type=Path, default=Path("config/devices/x86-aruco/capture.json")
@@ -947,36 +1024,42 @@ def main():
         help="预标注推理服务地址，如 http://10.198.1.220:8780；留空则不预标注",
     )
     args = parser.parse_args()
-    config = json.loads(args.config.read_text())
-    # "edge": Insight9, the USB cameras and the encoders hang off the RDK X5
-    # board, which streams them here (edge.py); this host then needs no ROS.
-    edge = config.get("edge")
-    if not edge:
-        os.environ["ROS_DOMAIN_ID"] = str(config["ros_domain_id"])
-        use_dds_interfaces(config)
+    # capture.json, with the page's choices (_devices.json, _record_mode.json) over it.
     capture = Capture(args.config, args.output)
-    if edge:
-        from .edge import start_edge_layer
+    config = capture.config
+    try:
+        if capture.record_mode == "split":
+            # 分离式: Insight9, the USB cameras and the encoders hang off the RDK X5
+            # board, which records them and streams them here (edge.py); no ROS here.
+            from .edge import start_edge_layer
 
-        start_edge_layer(capture)
-        print(f"[edge] 设备和录制在板子 {edge.get('host')}:{edge.get('port', 8765)} 上", flush=True)
-        shutdown = capture.close  # also closes capture.sources (the live link)
-    else:
-        from .sources import start_ros_layer
+            start_edge_layer(capture)
+            edge = config["edge"]
+            print(f"[edge] 分离式录制：设备和录制在板子 {edge.get('host')}:{edge.get('port', 8765)} 上", flush=True)
+            shutdown = capture.close  # also closes capture.sources (the live link)
+        else:
+            # 一体式: the devices hang off this host, which also records.
+            os.environ["ROS_DOMAIN_ID"] = str(config["ros_domain_id"])
+            use_dds_interfaces(config)
+            from .sources import start_ros_layer
 
-        ros_layer, watchdog_stop, watchdog = start_ros_layer(capture)
+            ros_layer, watchdog_stop, watchdog = start_ros_layer(capture)
+            print("[capture] 一体式录制：设备接在这台电脑上，在这里录制", flush=True)
 
-        def shutdown():
-            import rclpy
+            def shutdown():
+                import rclpy
 
-            watchdog_stop.set()
-            capture.close()
-            capture.sources.close()
-            ros_layer.node.destroy_node()
-            rclpy.try_shutdown()
-            for worker in ros_layer.workers:
-                worker.join(2)
-            watchdog.join(2)
+                watchdog_stop.set()
+                capture.close()
+                capture.sources.close()
+                ros_layer.node.destroy_node()
+                rclpy.try_shutdown()
+                for worker in ros_layer.workers:
+                    worker.join(2)
+                watchdog.join(2)
+    except Exception as exc:
+        fall_back(capture, exc, start_env)
+        raise
 
     try:
         web.run_app(
@@ -986,6 +1069,8 @@ def main():
         )
     finally:
         shutdown()
+    if RESTART["requested"]:
+        restart({key: value for key, value in start_env.items() if key != "ARUCO_MODE_FALLBACK"})
 
 
 if __name__ == "__main__":

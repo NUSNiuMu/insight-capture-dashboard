@@ -83,6 +83,10 @@
           <div class="legend">
             <span><i class="left-color"></i>左手</span
             ><span><i class="right-color"></i>右手</span
+            ><span
+                class="vio-toggle record-mode"
+                title="分离式：RDK 板子接设备并录到它的 TF 卡上，这台电脑做检测和解算，停止后录制自动拷过来。一体式：设备直接接这台电脑，检测、解算和录制都在这台电脑上。点按钮切换，工作台会重启（约 10 秒），录制中不能切换"
+              >录制方式<button id="recordMode" type="button" class="quiet" disabled>…</button></span
             ><span class="sample-rate"
               ><label for="sampleRate">采样</label
               ><input id="sampleRate" type="number" min="1" max="120" step="1" />Hz</span

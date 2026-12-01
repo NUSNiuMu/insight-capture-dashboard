@@ -38,6 +38,13 @@ import numpy as np
 from insight_capture.runtime.mapping.geometry import matrix_from_pose
 
 from . import stereo_pose, table_marker
+
+# Recording modes, switched on the page (app.py restarts into the new one):
+# "split" (分离式) — the RDK X5 board records the devices onto its TF card and this
+# host detects and solves (edge.py); "integrated" (一体式) — the devices hang off
+# this host (or one board), which detects, solves and records.
+RECORD_MODES = {"split": "分离式", "integrated": "一体式"}
+DEFAULT_EDGE = {"host": "192.168.127.10", "port": 8765}
 from .pose import GRAVITY_FRAME, DirectPose, camera_view, marker_detector
 
 # capture.json head keys the stereo option needs on top of the RGB ones.
@@ -119,6 +126,20 @@ class Capture:
         self.root.mkdir(parents=True, exist_ok=True)
         self.config_path = Path(config_path)
         self.config = json.loads(self.config_path.read_text())
+        # The recording mode last chosen on the page (_record_mode.json) wins over
+        # capture.json, whose "edge" is only the default and the board's address.
+        self.mode_path = self.root / "_record_mode.json"
+        saved = self.saved_mode()
+        self.template_edge = self.config.get("edge")
+        self.mode_from_page = saved.get("mode") in RECORD_MODES
+        if saved.get("mode") == "split":
+            self.config["edge"] = saved.get("edge") or self.template_edge or dict(DEFAULT_EDGE)
+        elif saved.get("mode") == "integrated":
+            self.config.pop("edge", None)
+        self.record_mode = "split" if self.config.get("edge") else "integrated"
+        board = self.config.get("edge") or saved.get("edge") or self.template_edge or DEFAULT_EDGE
+        self.record_board = f"{board.get('host', DEFAULT_EDGE['host'])}:{int(board.get('port', DEFAULT_EDGE['port']))}"
+        self.record_mode_note = saved.get("failed")  # a switch that did not start, for the page
         self.default_rgb = self.config.get("rgb", [])
         override = self.root / "_devices.json"
         if override.is_file():
@@ -669,6 +690,46 @@ class Capture:
         self.pose.reference = reference
         self.pose.reference_camera = reference @ world_from_imu @ extrinsic
         self.table_in_use = world_from_table
+
+    def saved_mode(self):
+        try:
+            value = json.loads(self.mode_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def switch_record_mode(self, target, failed=None):
+        """Make `target` the recording mode of the next start (app.py restarts
+        right after). Each mode keeps its own device bindings, since its cameras
+        and encoders hang off another machine: this mode's go into
+        _record_mode.json and the target's come back into _devices.json. The
+        first time there are none: the current ones stay, to be rebound on the
+        device panel. fps, VIO, tracking and the table frame are shared."""
+        if target not in RECORD_MODES:
+            raise ValueError("录制方式只能是 split（分离式）或 integrated（一体式）")
+        if target == self.record_mode:
+            raise ValueError(f"已经是{RECORD_MODES[target]}录制")
+        saved = self.saved_mode()
+        devices_path = self.root / "_devices.json"
+        try:
+            current = json.loads(devices_path.read_text())
+        except (OSError, ValueError):
+            current = {}
+        template = json.loads(self.config_path.read_text())
+        bindings = dict(saved.get("devices") or {})
+        # This host's own bindings (in split mode capture.config holds the board's
+        # while it is connected; the file has what was last applied here).
+        bindings[self.record_mode] = {key: current.get(key, template.get(key, [])) for key in ("rgb", "serial")}
+        value = {
+            "mode": target,
+            "edge": self.config.get("edge") or saved.get("edge") or self.template_edge or dict(DEFAULT_EDGE),
+            "devices": bindings,
+        }
+        if failed:
+            value["failed"] = failed
+        write_json(self.mode_path, value)
+        if target in bindings:
+            write_json(devices_path, {**current, **bindings[target]})
 
     def save_devices(self):
         """Keep the page's settings in _devices.json, which overrides
@@ -1236,6 +1297,12 @@ class Capture:
                 "camera_view": camera_view(self._reference_rgb(), self.calibration),
                 "streams": ["head"] + [x["name"] for x in self.config.get("rgb", [])],
                 "table_marker": self.table_status(),
+                "record_mode": self.record_mode,
+                "record_board": self.record_board,
+                # A switch that did not start, for the page to say so: only for a while.
+                "record_mode_note": self.record_mode_note
+                if self.record_mode_note and time.time() - self.record_mode_note.get("unix", 0) < 600
+                else None,
             }
 
     def close(self):
