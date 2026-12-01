@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id),
   sides = ["left", "right"];
 const names = {
   head: "Insight9 观察相机",
+  stereo: "Insight9 双目（红外，绿框 = 已定位）",
   rgb_left_up: "左手上侧 RGB",
   rgb_left_down: "左手下侧 RGB",
   rgb_right_up: "右手上侧 RGB",
@@ -23,9 +24,13 @@ const reasonText = {
   reprojection_too_high: "重投影误差过大",
   pose_jump: "位姿跳变，当前帧无效",
   head_vio_reset: "VIO 重置，请重新录制",
+  missing_head_pose: "等不到这一帧的 VIO 位姿",
+  missing_calibration: "缺少相机标定或外参",
   missing_head_pose_or_calibration: "缺少同步 VIO 或标定",
   image_decode_failed: "画面解码失败",
 };
+// With the trail on, the live 3D view keeps only this many recent seconds.
+const TRAIL_SECONDS = 3;
 let mode = "capture",
   status = null,
   records = [],
@@ -40,7 +45,6 @@ let mode = "capture",
   anchor = null,
   playing = false,
   currentTime = 0,
-  frameBusy = false,
   frameVersion = 0,
   liveRows = [],
   trailMode = true,
@@ -65,7 +69,20 @@ let mode = "capture",
   // Pre-annotation service status and the open session's draft / job.
   service = null,
   draftInfo = null,
-  draftTimer = null;
+  draftTimer = null,
+  // Subtask labelling (子任务标注): the shared list (subtask_table.py), this
+  // recording's episodes [{start_s, task, spans: [{end_s, index, text}]}] in
+  // time order (the one space just started may have no span yet), the steps
+  // Backspace / Ctrl+Z go back through, and the autosave.
+  subtaskTable = { task: "", subtasks: [] },
+  chains = [],
+  undoSteps = [],
+  // Each recording keeps its own undo steps while the page is open.
+  undoBySession = new Map(),
+  labelsFor = "",
+  labelSave = { timer: null, version: 0, saved: 0, busy: false, again: false, state: "", error: "" },
+  tableSaveTimer = null,
+  qualityTimer = null;
 const scene = new Trajectory($("scene"), $("sceneEmpty"));
 const devicePanel = new DevicePanel(api);
 const el = (tag, text, cls) => {
@@ -110,6 +127,18 @@ function seconds(t, precision = 2) {
 function title(name) {
   return names[name] || name;
 }
+// Status key whose age / rate belongs to a live tile: the infrared tile shows
+// the stereo pair, every other tile an image source.
+function sourceKey(name) {
+  return name === "stereo" ? "stereo/head" : "image/" + name;
+}
+// Live tiles: with stereo tracking the infrared pair follows the head camera.
+// It only localises and is never recorded, so review never shows it.
+function captureStreams() {
+  if (status?.tracking !== "stereo") return liveStreams;
+  const i = liveStreams.indexOf("head") + 1;
+  return [...liveStreams.slice(0, i), "stereo", ...liveStreams.slice(i)];
+}
 function setDirty(value) {
   dirty = value;
   $("dirty").hidden = !value;
@@ -142,6 +171,8 @@ function updateControls() {
   for (const id of ["from", "to", "task", "taskId", "subtask", "hands"])
     $(id).disabled = reviewBusy;
   $("subtaskId").disabled = reviewBusy || !tableTask($("taskId").value);
+  $("undoLabel").disabled = !review || !undoSteps.length;
+  $("clearLabels").disabled = !review || (!chains.length && !parts.length);
   for (const id of ["poseSource", "poseFilter", "poseRecompute"])
     $(id).disabled = !review || reviewBusy || !!poseInfo?.job?.running;
   updateMerge();
@@ -165,6 +196,13 @@ function videoCards(streams) {
       image = el("img");
     image.width = 640;
     image.height = 360;
+    if (name === "stereo") {
+      // Left | right side by side: a full-width row, sized like the server's
+      // preview (two 320 px images and the status line).
+      card.style.gridColumn = "1 / -1";
+      image.width = 642;
+      image.height = 294;
+    }
     image.alt = title(name) + "画面";
     image.hidden = true;
     const empty = el("div", undefined, "video-empty");
@@ -272,9 +310,17 @@ function armCards(arms = {}, grippers = {}, rates = {}) {
     meter.append(fill);
     grip.append(meter);
     values.append(coords, grip);
+    // Stereo tracking: observe() saw exact points, so the error that means
+    // something is the stereo solve's, over the views that saw the cube.
+    const px = p?.stereo?.stereo_reprojection_px ?? p?.reprojection_px,
+      views = p?.stereo
+        ? p.stereo.views === 2
+          ? " · 左右红外"
+          : " · 单侧红外"
+        : "";
     const detail =
       p?.valid && p.marker_ids
-        ? `标记 ${p.marker_ids.join(", ")} · ${p.single_face ? "单面定位" : "多面定位"} · 重投影 ${p.reprojection_px.toFixed(2)} px`
+        ? `标记 ${p.marker_ids.join(", ")} · ${p.single_face ? "单面定位" : "多面定位"}${views} · 重投影 ${px != null ? px.toFixed(2) : "—"} px`
         : mode === "capture"
           ? "等待 cube 观测及串口开合度"
           : "与当前回放时刻同步";
@@ -299,9 +345,206 @@ function liveArms(s) {
     }),
   );
 }
+// Edge mode (capture.json "edge"): every input comes from the RDK X5 board,
+// which also records. Shown: link latency (board receive -> here), how many
+// MB/s of samples the link carries, the cable's speed when it is under
+// 1000 Mb/s full duplex, board load, images the link had to drop since
+// connecting, the board's free space (and how many minutes of recording that
+// is), and the copy of finished sessions to this host. A slow cable or a
+// latency over 1 s turns the item amber. Why it is not connected is in the
+// alerts line.
+function edgeItem(e) {
+  if (!e.connected) return ["RDK 板子", false, "未连接"];
+  const parts = [],
+    r = e.record || {},
+    s = e.sync || {},
+    cable = e.link || {};
+  const slowCable =
+    (cable.speed_mbps != null && cable.speed_mbps < 1000) ||
+    (cable.duplex != null && cable.duplex !== "full");
+  const lagging = !!e.latency_ms && e.latency_ms.p50 > 1000;
+  // Frames the board drops right now (sent too late or not at all), from the
+  // change in its counters over the last second.
+  const dropping = (e.dropped_s ?? 0) >= 1;
+  // Rows the board's recorder had to drop in the recording under way (its
+  // buffer was full: the card fell behind), and that buffer once it grows.
+  const recDrops = r.recording ? Object.values(r.drops || {}).reduce((a, b) => a + b, 0) : 0;
+  if (e.latency_ms) parts.push(`延迟 ${e.latency_ms.p50} ms`);
+  if (e.board_mb_s != null && e.sent_mb_s != null)
+    parts.push(`板子收 ${e.board_mb_s} MB/s · 发 ${e.sent_mb_s} MB/s`);
+  else if (e.sent_mb_s != null) parts.push(`链路 ${e.sent_mb_s} MB/s`);
+  if (slowCable)
+    parts.push(
+      `网口只有 ${cable.speed_mbps ?? "?"} Mb/s${cable.duplex && cable.duplex !== "full" ? " 半双工" : ""}`,
+    );
+  if (e.cpu_percent != null) parts.push(`CPU ${Math.round(e.cpu_percent)}%`);
+  if (e.temperature_c != null) parts.push(`${Math.round(e.temperature_c)}°C`);
+  if (dropping) parts.push(`正在丢帧 ${Math.round(e.dropped_s)} 帧/秒`);
+  else if (e.dropped) parts.push(`传输丢 ${e.dropped} 帧`);
+  if (recDrops) parts.push(`录制丢了 ${recDrops} 条`);
+  else if (r.recording && (r.queue_mb ?? 0) >= 64) parts.push(`录制缓冲 ${Math.round(r.queue_mb)} MB`);
+  if (r.free_bytes != null) {
+    const rate = r.write_rate > 1e6 ? r.write_rate : 15e6;
+    parts.push(
+      `剩余 ${(r.free_bytes / 1e9).toFixed(1)} GB（约 ${Math.floor(r.free_bytes / rate / 60)} 分钟）`,
+    );
+  }
+  if (s.current) parts.push(`拷贝 ${s.current} ${s.percent ?? 0}%`);
+  else if (r.unsynced) parts.push(`待拷贝 ${r.unsynced} 条`);
+  return ["RDK 板子", !slowCable && !lagging && !dropping && !recDrops, parts.join(" · ") || "已连接"];
+}
+// The table marker (table_marker.py): calibrated, collecting or not in view.
+function tableItem(t) {
+  if (t.problem) return ["桌面码", false, t.problem];
+  const size = Math.round(t.size_m * 1000);
+  if (t.state === "calibrated")
+    return [
+      "桌面码",
+      true,
+      `ID ${t.id} · 离相机 ${t.distance_m ?? "?"} m · 散布 ${t.spread_mm} mm / ${t.spread_deg}°` +
+        // measured on the infrared pair only; the stereo frame does not depend on size_m
+        (t.side_mm
+          ? ` · 边长 ${t.side_mm} mm` + (Math.abs(t.side_mm / size - 1) > 0.05 ? `（设置是 ${size} mm）` : "")
+          : "") +
+        (t.tilt_deg > 10 ? ` · 码倾斜 ${t.tilt_deg}°` : ""),
+    ];
+  if (t.state === "collecting")
+    return [
+      "桌面码",
+      false,
+      `标定中 ${t.collected} / ${t.needed} 帧` + (t.rejected ? ` · 跳过 ${t.rejected} 帧：${t.skipped}` : ""),
+    ];
+  return [
+    "桌面码",
+    false,
+    (t.vio_reset ? "VIO 重置过，" : "") +
+      `没看到 ID ${t.id}（${size / 10} cm）` +
+      (t.note ? `：${t.note}` : ""),
+  ];
+}
+function readyChips(items) {
+  return items.map(([label, ok, value]) => {
+    const d = el("div", undefined, "ready-item" + (ok ? " ok" : ""));
+    d.append(el("i"), el("strong", label), el("span", value));
+    return d;
+  });
+}
+function hoursText(hours) {
+  const minutes = Math.round(Number(hours) * 60);
+  return minutes < 60
+    ? `${minutes} 分钟`
+    : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+// Edge mode: Insight9 as the board sees it through Insight9's own HTTP API
+// (the endpoints of its web page): its camera program on or off ("Device
+// Sleep"), ROS_DOMAIN_ID against the board's, topic prefix, version,
+// temperature and uptime, and what the board found or did when its data
+// stopped. The buttons have the board wake it, put it to sleep, restart its
+// camera program or reboot it; all but waking are refused while recording.
+let insightBusy = false;
+function insightPanel(s) {
+  const panel = $("insightPanel");
+  if (!panel) return; // an index.html from before the panel
+  panel.hidden = mode !== "capture" || !s?.edge;
+  if (panel.hidden) return;
+  const e = s.edge,
+    i = e.connected ? e.insight : null,
+    ok = !!i && !i.error;
+  $("insightSummary").textContent = !e.connected
+    ? "板子未连接"
+    : !i
+      ? "等待板子报告 Insight9 的状态…"
+      : i.error
+        ? i.error
+        : i.enabled === true
+          ? "相机程序运行中"
+          : i.enabled === false
+            ? "休眠中（相机程序已停止）"
+            : "相机程序状态未知";
+  const facts = [];
+  if (ok) {
+    // Head frames as the board gets them from Insight9 (its own counters,
+    // every second): that is Insight9's health. Whether they also reach this
+    // page is the link's business (the "RDK 板子" item).
+    const boardHz = e.head_hz,
+      pageAge = s.sources_age_s?.["image/head"] ?? Infinity,
+      pageHz = s.source_rates_hz?.["image/head"] || 0,
+      sameDomain = i.domain == null || i.domain === i.board_domain;
+    facts.push(
+      ["相机程序", i.enabled === true, i.enabled === true ? "运行中" : i.enabled === false ? "已停止（休眠）" : "未知"],
+      [
+        "头部画面",
+        boardHz > 0,
+        boardHz == null
+          ? "等待板子统计"
+          : boardHz > 0
+            ? `板子收 ${boardHz} Hz` + (pageAge < 2 ? `，页面 ${pageHz} Hz` : "，没到页面（看「RDK 板子」一项）")
+            : "板子没收到",
+      ],
+    );
+    if (i.domain != null)
+      facts.push(["ROS 域", sameDomain, sameDomain ? String(i.domain) : `${i.domain}（板子在 ${i.board_domain}）`]);
+    if (i.prefix) facts.push(["话题前缀", true, i.prefix]);
+    if (i.version) facts.push(["版本", true, String(i.version)]);
+    if (i.temperature_c != null)
+      facts.push(["温度", Number(i.temperature_c) < 75, `${Number(i.temperature_c).toFixed(1)}°C`]);
+    if (i.uptime_h != null) facts.push(["已运行", true, hoursText(i.uptime_h)]);
+  }
+  if (i?.camera) facts.push(["地址", ok, i.camera]);
+  else if (i?.link) facts.push(["网卡", false, `${i.link.interface}：${i.link.address || "没有 IP"}`]);
+  $("insightFacts").replaceChildren(...readyChips(facts));
+  $("insightHint").textContent = i?.note
+    ? "板子：" + i.note
+    : "板子通过 Insight9 自带网页的接口读取和控制它；Insight9 的数据断了，板子会自动唤醒或重启它。";
+  const blocked = insightBusy || !ok,
+    recording = !!s.recording;
+  $("insightRefresh").disabled = insightBusy || !e.connected;
+  $("insightWake").disabled = blocked || i.enabled === true; // already running: nothing to wake
+  $("insightRestart").disabled = blocked || recording;
+  $("insightReboot").disabled = blocked || recording;
+  $("insightSleep").disabled = blocked || recording || i.enabled === false;
+}
+const insightWorking = {
+  refresh: "正在刷新…",
+  wake: "正在唤醒…",
+  sleep: "正在让它休眠…",
+  restart: "正在重启相机程序（约 5 秒）…",
+  reboot: "正在让它整机重启…",
+};
+async function insightAction(action, question) {
+  if (question && !window.confirm(question)) return;
+  insightBusy = true;
+  $("insightMessage").textContent = insightWorking[action];
+  insightPanel(status);
+  try {
+    const r = await api("/api/edge/insight", "POST", { action });
+    $("insightMessage").textContent = r.message;
+  } catch (err) {
+    $("insightMessage").textContent = err.message;
+  } finally {
+    insightBusy = false;
+    insightPanel(status);
+  }
+}
+if ($("insightPanel")) {
+  $("insightRefresh").onclick = () => insightAction("refresh");
+  $("insightWake").onclick = () => insightAction("wake");
+  $("insightRestart").onclick = () =>
+    insightAction("restart", "重启 Insight9 的相机程序？头部数据会中断几秒到十几秒。");
+  $("insightReboot").onclick = () =>
+    insightAction("reboot", "让 Insight9 整机重启？大约 1～2 分钟没有头部数据。");
+  $("insightSleep").onclick = () =>
+    insightAction(
+      "sleep",
+      "让 Insight9 休眠（停止它的相机程序）？之后板子不会自动唤醒它，要在这里点「唤醒」。",
+    );
+}
 function readiness(s) {
-  const age = (k) => s.sources_age_s[k] ?? Infinity;
+  const age = (k) => s.sources_age_s[k] ?? Infinity,
+    stereo = s.tracking === "stereo",
+    c = s.calibration;
   const items = [
+    ...(s.edge ? [edgeItem(s.edge)] : []),
     [
       "Insight9 图像",
       age("image/head") < 2,
@@ -309,6 +552,18 @@ function readiness(s) {
         ? `${s.source_rates_hz["image/head"] || 0} Hz`
         : "等待接入",
     ],
+    // Stereo tracking localises on the infrared pair (counted in pairs).
+    ...(stereo
+      ? [
+          [
+            "红外双目",
+            age("stereo/head") < 2,
+            age("stereo/head") < 2
+              ? `${s.source_rates_hz["stereo/head"] || 0} Hz`
+              : "等待接入",
+          ],
+        ]
+      : []),
     s.vio_enabled
       ? [
           "VIO",
@@ -323,29 +578,65 @@ function readiness(s) {
       s.calibrated,
       s.calibrated
         ? "就绪"
-        : !s.calibration.intrinsic
+        : !c.intrinsic
           ? "缺少相机内参"
-          : "缺少 IMU→RGB 外参",
+          : !c.extrinsic
+            ? "缺少 IMU→RGB 外参"
+            : stereo && !c.stereo_intrinsic
+              ? "缺少红外双目内参"
+              : "缺少 IMU→左红外外参",
     ],
     ...sides.map((side) => [
       title(side) + "编码器",
       !!s.grippers[side]?.valid,
       s.grippers[side]?.valid ? "就绪" : "未就绪",
     ]),
+    ...(s.table_marker?.enabled || s.table_marker?.problem ? [tableItem(s.table_marker)] : []),
   ];
-  $("readiness").replaceChildren(
-    ...items.map(([label, ok, value]) => {
-      const d = el("div", undefined, "ready-item" + (ok ? " ok" : ""));
-      d.append(el("i"), el("strong", label), el("span", value));
-      return d;
-    }),
-  );
+  $("readiness").replaceChildren(...readyChips(items));
 }
-function livePeriodMs() {
-  return Math.max(8, Math.round(1000 / (status?.fps || 20)));
+// Polling runs inside the capture service's process, so every request costs it
+// time it needs for the cameras. The trajectory gets a row every 0.1 s, so it
+// and the camera tiles are polled at 10 Hz; status (readiness, rates, arm
+// cards) at 5 Hz, and once a second while the tab is hidden.
+const LIVE_PERIOD_MS = 100;
+function statusPeriodMs() {
+  return document.hidden ? 1000 : 200;
 }
+// When pollLive last got trajectory rows (performance.now()).
+let lastRowAt = -Infinity;
+// Edge mode: how many sessions had been copied from the board at the last
+// status poll; a new one is added to the session lists.
+let lastSynced = null;
+// How many background recomputes / drafts the server had started or finished
+// at the last status poll; a change reloads the list tags and the open
+// recording.
+let lastJobEvents = null;
 const sampleRateEdit = { until: 0, pending: false, committedAt: 0 };
+const trackingEdit = { pending: false, committedAt: 0 };
+const tableEdit = { pending: false };
+function syncTracking(s, requested) {
+  const select = $("tracking"),
+    stereoOption = select.querySelector('option[value="stereo"]'),
+    unavailable = !s.stereo_configured && s.tracking !== "stereo";
+  // Same rules as the sample rate: never overwrite the control while it is
+  // focused, while a change is in flight, or with a response older than it.
+  if (
+    document.activeElement !== select &&
+    !trackingEdit.pending &&
+    requested >= trackingEdit.committedAt
+  )
+    select.value = s.tracking;
+  select.disabled = !!s.recording || trackingEdit.pending;
+  if (stereoOption.disabled !== unavailable) {
+    stereoOption.disabled = unavailable;
+    stereoOption.textContent = unavailable
+      ? "红外双目（capture.json 未配置红外话题）"
+      : "红外双目";
+  }
+}
 async function pollStatus() {
+  const started = performance.now();
   try {
     const requested = performance.now();
     const s = await api("/api/status");
@@ -369,30 +660,58 @@ async function pollStatus() {
     $("recordName").disabled = !!s.recording;
     if (document.activeElement !== $("vioEnabled")) $("vioEnabled").checked = s.vio_enabled;
     $("vioEnabled").disabled = !!s.recording;
+    const table = s.table_marker || {},
+      recordingNow = !!s.recording || !!s.edge?.record?.recording;
+    if (document.activeElement !== $("tableMarker") && !tableEdit.pending)
+      $("tableMarker").checked = !!table.enabled;
+    $("tableMarker").disabled = recordingNow || tableEdit.pending || !!table.problem;
+    $("tableCalibrate").disabled = !table.enabled || recordingNow;
+    syncTracking(s, requested);
     readiness(s);
     devicePanel.update(s);
+    insightPanel(s);
+    const synced = s.edge?.sync?.synced;
+    if (synced !== undefined && synced !== lastSynced) {
+      if (lastSynced !== null) refresh().catch(() => {});
+      lastSynced = synced;
+    }
+    // A background recompute or draft started or finished (after a board
+    // recording is copied nobody clicks anything): the list's tags and the
+    // open recording.
+    if (s.job_events !== undefined && s.job_events !== lastJobEvents) {
+      if (lastJobEvents !== null) {
+        refresh().catch(() => {});
+        refreshSelected().catch((e) => notice(e.message, true));
+      }
+      lastJobEvents = s.job_events;
+    }
     $("footerState").textContent = s.recording
       ? `正在保存 ${s.recording}`
       : s.calibrated
         ? "采集服务运行中"
         : "采集服务运行中，等待设备数据";
     if (mode === "capture") {
-      videoCards(s.streams);
+      videoCards(captureStreams());
       armCards(liveArms(s), s.grippers, s.source_rates_hz);
+      liveFrameLabel();
       for (const card of $("videos").children) {
-        const name = card.dataset.stream;
+        const key = sourceKey(card.dataset.stream);
         card.querySelector(".video-rate").textContent =
-          (s.sources_age_s["image/" + name] ?? Infinity) < 2
-            ? `${s.source_rates_hz["image/" + name] || 0} Hz`
+          (s.sources_age_s[key] ?? Infinity) < 2
+            ? `${s.source_rates_hz[key] || 0} Hz`
             : "未连接";
       }
-      scene.cursor({ arms: liveArms(s) });
+      // The cursor follows the trajectory rows (pollLive, 10 Hz); status only
+      // drives it while no rows come in, e.g. to clear it once localisation
+      // frames stop arriving (status then sends no arms).
+      if (performance.now() - lastRowAt > 500) scene.cursor({ arms: liveArms(s) });
     }
     if (s.error) notice(s.error, true);
     updateControls();
   } catch (e) {
     status = null;
     devicePanel.update(null);
+    insightPanel(null);
     $("connection").textContent = "服务连接中断";
     $("connectionDot").className = "";
     $("footerState").textContent = "连接中断，请检查服务是否运行";
@@ -403,7 +722,7 @@ async function pollStatus() {
     }
     updateControls();
   }
-  setTimeout(pollStatus, livePeriodMs());
+  setTimeout(pollStatus, Math.max(100, statusPeriodMs() - (performance.now() - started)));
 }
 function recentRows(rows, seconds) {
   if (!trailMode || !rows.length) return rows;
@@ -412,6 +731,7 @@ function recentRows(rows, seconds) {
   return cutoff <= 0 ? rows : rows.slice(cutoff);
 }
 async function pollLive() {
+  const started = performance.now();
   if (mode === "capture" && status && !document.hidden) {
     try {
       if (epoch !== status.history_epoch) {
@@ -433,33 +753,49 @@ async function pollLive() {
           liveRows.push({ t: r.t, arms });
         }
         liveRows = liveRows.slice(-2400);
-        scene.setData(recentRows(liveRows, 5), lastPoseTime === 0);
+        scene.setData(recentRows(liveRows, TRAIL_SECONDS), lastPoseTime === 0);
         lastPoseTime = cursor;
+        scene.cursor({ arms: liveRows[liveRows.length - 1].arms });
+        lastRowAt = performance.now();
       }
-      if (!frameBusy && mode === "capture") {
-        frameBusy = true;
-        const version = frameVersion;
-        try {
-          const results = await Promise.all(
-            [...$("videos").children].map((card) =>
-              loadImage(
-                card,
-                "/api/preview/" + encodeURIComponent(card.dataset.stream),
-                (status.sources_age_s["image/" + card.dataset.stream] ??
-                  Infinity) < 2,
-              ),
-            ),
-          );
-          applyImages(results, version);
-        } finally {
-          frameBusy = false;
-        }
-      }
+      refreshTiles();
     } catch (e) {
       notice("实时视图更新失败：" + e.message, true);
     }
   }
-  setTimeout(pollLive, livePeriodMs());
+  // The period counts from the start of this round; rounds never overlap, and
+  // a slow round is still followed by a short pause rather than an immediate
+  // retry.
+  setTimeout(pollLive, Math.max(20, LIVE_PERIOD_MS - (performance.now() - started)));
+}
+function timeoutSignal(ms) {
+  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+// Camera tiles whose picture is being fetched right now.
+const tileLoading = new WeakSet();
+// Each camera tile loads on its own: pollLive starts the fetches and goes on,
+// so a slow image (the service busy) holds up neither the trajectory nor the
+// other tiles, and a request that hangs is given up after 3 s (the tile keeps
+// its last picture).
+function refreshTiles() {
+  if (mode !== "capture" || !status) return;
+  const version = frameVersion;
+  for (const card of $("videos").children) {
+    if (tileLoading.has(card)) continue;
+    tileLoading.add(card);
+    loadImage(
+      card,
+      "/api/preview/" + encodeURIComponent(card.dataset.stream),
+      (status.sources_age_s[sourceKey(card.dataset.stream)] ?? Infinity) < 2,
+      timeoutSignal(3000),
+    )
+      .then((result) => applyImages([result], version))
+      .catch((e) => notice("相机画面更新失败：" + e.message, true))
+      .finally(() => tileLoading.delete(card));
+  }
 }
 function changeMode() {
   const requested = location.hash.slice(1).split("?")[0];
@@ -487,6 +823,7 @@ function changeMode() {
   }[mode];
   $("readiness").hidden = mode !== "capture";
   $("devicePanel").hidden = mode !== "capture";
+  if ($("insightPanel")) $("insightPanel").hidden = mode !== "capture" || !status?.edge;
   $("sourceAlerts").hidden =
     mode !== "capture" || !$("sourceAlerts").textContent;
   $("sessionBar").hidden = mode !== "review";
@@ -503,10 +840,11 @@ function changeMode() {
   $("cameraTitle").textContent = mode === "capture" ? "相机画面" : "同步视频";
   scene.setVisible(mode !== "quality");
   if (mode === "capture") {
-    videoCards(liveStreams);
+    videoCards(captureStreams());
     scene.setCameraView(status?.camera_view);
-    scene.setData(recentRows(liveRows, 5), true);
+    scene.setData(recentRows(liveRows, TRAIL_SECONDS), true);
     $("sceneEmpty").querySelector("strong").textContent = "等待双臂定位";
+    liveFrameLabel();
   } else {
     videoCards(review?.streams || liveStreams);
     scene.setCameraView(review?.camera_view);
@@ -515,7 +853,10 @@ function changeMode() {
       ? "此录制暂无有效定位"
       : "选择录制查看 3D 轨迹";
     if (review) seek(currentTime);
-    else armCards();
+    else {
+      armCards();
+      $("frameLabel").textContent = "录制参考系 · 米";
+    }
   }
   if (mode === "quality") {
     renderQualitySessions();
@@ -607,7 +948,8 @@ function renderDrawer() {
       if (r.status !== "stopped") tag("录制中", "todo");
       else if (r.annotated) tag("已标注");
       else tag(r.drafted ? "有草稿" : "未标注", "todo");
-      if (r.pose_offline) tag("已重算");
+      if (r.recomputing) tag("重算中", "todo");
+      else if (r.pose_offline) tag("已重算");
       if (r.exported_to?.length) tag("已导出");
       b.append(el("strong", r.name), el("small", `${sessionTimestamp(r)} · ${seconds(r.duration_s, 1)}`), tags);
       b.onclick = (e) => {
@@ -746,6 +1088,7 @@ function discardApproval() {
 }
 async function selectSession(name) {
   if (name === selectedName) return;
+  await flushLabels();
   if ((dirty || editorDirty) && !(await discardApproval())) {
     $("sessions").value = selectedName;
     return;
@@ -759,6 +1102,8 @@ async function selectSession(name) {
   editorDirty = false;
   review = null;
   parts = [];
+  chains = [];
+  clearTimeout(qualityTimer);
   setDirty(false);
   editing = -1;
   currentTime = 0;
@@ -790,7 +1135,7 @@ async function selectSession(name) {
     if (selectedName !== token) return;
     installReview(data);
     loadService();
-    loadDraft(name, true);
+    loadDraft(name, false);
     $("sessionMeta").textContent =
       `${seconds(data.duration_s, 1)} · ${data.streams.length} 路视频 · ${data.fps} Hz`;
     notice("");
@@ -807,13 +1152,28 @@ function installReview(data) {
   review = data;
   lastRenderedFrame = "";
   editorDirty = false;
-  parts = data.segments.map((p) => ({
-    ...p,
-    subtask: p.subtask || "",
-    task_id: p.task_id || "",
-    subtask_id: p.subtask_id || "",
-    hands: p.hands || "both",
-  }));
+  const keepLabels = labelsFor === selectedName && labelSave.version !== labelSave.saved;
+  if (!keepLabels) {
+    // An episode start just set has no subtask yet, so it is not saved: keep
+    // it when the same recording is reloaded (pose recompute, re-evaluate).
+    const started = labelsFor === selectedName ? chains.find((c) => !c.spans.length) : undefined;
+    parts = data.segments.map((p) => ({
+      ...p,
+      subtask: p.subtask || "",
+      task_id: p.task_id || "",
+      subtask_id: p.subtask_id || "",
+      hands: p.hands || "both",
+    }));
+    chains = chainsFromParts(parts);
+    if (started && !isLegacy() && !coveringChain(started.start_s))
+      chains = [...chains, started].sort((a, b) => a.start_s - b.start_s);
+  }
+  if (labelsFor !== selectedName) {
+    labelsFor = selectedName;
+    if (!undoBySession.has(selectedName)) undoBySession.set(selectedName, []);
+    undoSteps = undoBySession.get(selectedName);
+    labelSave = { timer: null, version: 0, saved: 0, busy: false, again: false, state: "", error: "" };
+  }
   selection = new Set();
   anchor = null;
   review.rows = data.samples.map((row) => ({
@@ -827,7 +1187,7 @@ function installReview(data) {
       right: { valid: !!row[4], width_m: row[24] },
     },
   }));
-  setDirty(false);
+  setDirty(keepLabels);
   $("time").max = data.duration_s;
   $("time").step = 1 / data.fps;
   $("from").step = $("to").step = "any";
@@ -872,11 +1232,22 @@ function renderPose(pose) {
       : job?.error
         ? `离线重算失败：${job.error}`
         : pose.offline
-          ? `离线结果 ${new Date(pose.offline.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false })} · 用时 ${pose.offline.elapsed_s} s`
+          ? `离线结果 ${new Date(pose.offline.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false })} · 用时 ${pose.offline.elapsed_s} s` +
+            tableText(pose.offline.table_marker)
           : "尚未离线重算";
   if (running && !poseTimer)
     poseTimer = setTimeout(() => pollPose(selectedName), 1000);
   updateControls();
+}
+function tableText(t) {
+  if (!t) return "";
+  return t.found
+    ? ` · 桌面坐标系（ID ${t.id}，${t.frames} 帧` +
+        (t.rejected ? `，跳过 ${t.rejected} 帧` : "") +
+        `，散布 ${t.spread_mm} mm / ${t.spread_deg}°` +
+        (t.side_mm ? `，边长 ${t.side_mm} mm` : "") +
+        "）"
+    : ` · 桌面码 ID ${t.id} 没用上（${t.reason || "没找到"}），仍用重力参考系`;
 }
 async function pollPose(name) {
   poseTimer = null;
@@ -907,6 +1278,28 @@ async function pollPose(name) {
         : "离线重算完成；请先保存标注，再切换到离线轨迹查看",
       !!pose.job.error,
     );
+}
+// A background job started or finished (a board recording is recomputed and
+// drafted with nobody clicking): show its progress on the open recording, and
+// switch to the offline trajectory once it is done.
+async function refreshSelected() {
+  const name = selectedName;
+  if (!name || !review) return;
+  // While a recompute is shown as running, pollPose() follows it instead.
+  if (!poseTimer && !poseInfo?.job?.running) {
+    const pose = await api(base() + "/pose");
+    if (name !== selectedName) return;
+    const created = (p) => p?.offline?.created_unix_ns;
+    const fresh = !pose.job?.running && pose.source === "offline" && created(pose) && created(pose) !== created(poseInfo);
+    if (fresh && !dirty && !editorDirty) {
+      await reloadReview();
+      notice("离线重算完成，已切换为离线轨迹；回放、静止分段与导出都使用此轨迹");
+    } else {
+      renderPose(pose);
+      if (fresh) notice("离线重算完成；请先保存标注，再切换到离线轨迹查看");
+    }
+  }
+  if (name === selectedName && !draftTimer) loadDraft(name, !draftInfo?.draft);
 }
 async function changePose(values) {
   if (dirty || editorDirty) {
@@ -970,13 +1363,20 @@ function seek(t) {
   displayPose(currentTime);
   highlightParts();
 }
+// The 3D view's frame in capture mode: the live trajectory is in the table
+// frame once it is calibrated (capture.py), else in the gravity frame set at
+// the first head pose. A review labels its own frame (displayPose).
+function liveFrameLabel() {
+  $("frameLabel").textContent =
+    `${status?.table_marker?.in_use ? "桌面坐标系" : "重力参考系"} · 实时 · 米`;
+}
 function displayPose(t) {
   if (!review) return;
   const row =
     review.rows[Math.min(review.rows.length - 1, Math.round(t * review.fps))];
   scene.cursor(row);
   armCards(row?.arms, row?.grippers);
-  $("frameLabel").textContent = `录制参考系 · ${seconds(t)} · 米`;
+  $("frameLabel").textContent = `${review.table_frame ? "桌面坐标系" : "录制参考系"} · ${seconds(t)} · 米`;
 }
 let replayAbort = null,
   replaySeq = 0;
@@ -1100,7 +1500,7 @@ function focusUnfilled(after) {
 // open in the editor, current = under the playhead.
 function highlightParts() {
   for (const node of document.querySelectorAll(
-    "#segments .segment-row, #segmentTrack button",
+    "#segments .segment-row, #segmentTrack button[data-index]",
   )) {
     const i = Number(node.dataset.index),
       p = parts[i];
@@ -1111,6 +1511,7 @@ function highlightParts() {
       !!p && currentTime >= p.start_s && currentTime < p.end_s,
     );
   }
+  highlightSpans();
   updateMerge();
 }
 function updateMerge() {
@@ -1243,8 +1644,8 @@ function renderParts() {
     };
     row.append(b, remove);
     $("segments").append(row);
-    if (review) {
-      // Fine-grained drafts share one task text, so the subtask tells them apart.
+    if (review && isLegacy()) {
+      // Labelled the old way (动作片段): shown as they are; a click jumps there.
       const block = el("button", p.subtask || p.task || "未填写", p.hands || "both");
       block.dataset.index = i;
       block.classList.toggle("unfilled", unfilled(p));
@@ -1252,14 +1653,496 @@ function renderParts() {
       block.style.width =
         ((p.end_s - p.start_s) / review.duration_s) * 100 + "%";
       block.title = `#${i + 1} ${p.task || "未填写任务"}${p.subtask ? " / " + p.subtask : ""}：${seconds(p.start_s)} 至 ${seconds(p.end_s)}`;
-      block.onclick = (e) => pickPart(i, e);
+      block.onclick = () => seek(p.start_s);
       $("segmentTrack").append(block);
     }
   });
+  renderChainTrack();
   highlightParts();
   renderGuide();
   renderQuality();
+  renderLabels();
 }
+// ---- Subtask labelling (子任务标注) ------------------------------------
+// A recording holds several episodes, each a chain of subtasks. Space starts
+// an episode at the playhead (the labelled ones stay). Digit n labels, in the
+// episode right before the playhead, the span from its last node to the
+// playhead as subtask n of the shared list (the same subtask as the span
+// before it just extends that span); the playhead becomes the episode's last
+// node. Each episode is saved as one segment with its nodes (`subtasks`, see
+// dataset.py) and exported as one episode. Saved after every change;
+// Backspace / Ctrl+Z step back through the changes.
+const MAX_UNDO = 300;
+const EPS = 1e-6;
+const spanClass = (index) => "span-" + (((Math.max(1, index) - 1) % 9) + 1);
+// Episodes from saved segments: [] when there are none, or when they were
+// labelled the old way (动作片段, no subtasks: isLegacy()).
+function chainsFromParts(list) {
+  if (!list.length || !list.every((p) => Array.isArray(p.subtasks) && p.subtasks.length)) return [];
+  return list
+    .map((p) => ({
+      start_s: p.start_s,
+      task: p.task,
+      spans: p.subtasks.map((s) => ({ end_s: s.end_s, index: s.index || 0, text: s.text })),
+    }))
+    .sort((a, b) => a.start_s - b.start_s);
+}
+function isLegacy() {
+  return !chains.length && parts.length > 0;
+}
+function lastNode(c) {
+  return c.spans.length ? c.spans[c.spans.length - 1].end_s : c.start_s;
+}
+function chainSegment(c) {
+  return {
+    start_s: c.start_s,
+    end_s: lastNode(c),
+    task: c.task,
+    subtask: "",
+    task_id: "",
+    subtask_id: "",
+    hands: "both",
+    subtasks: c.spans.map((s) => ({ ...s })),
+  };
+}
+// What is saved: the episodes with at least one subtask, in time order.
+function syncParts() {
+  parts = chains.filter((c) => c.spans.length).map(chainSegment);
+}
+// The labelled episode time t lies in: [start, last node) for a new start;
+// with `after_start` only past its start, since a span may end right where
+// the next episode starts.
+function coveringChain(t, after_start = false) {
+  return chains.find(
+    (c) => c.spans.length && t > c.start_s + (after_start ? EPS : -EPS) && t < lastNode(c) - EPS,
+  );
+}
+// The episode a digit at time t extends: its last node is the latest one
+// before t (on a tie the later episode: one started where another ended).
+function targetChain(t) {
+  let best;
+  for (const c of chains)
+    if (lastNode(c) < t - EPS && (!best || lastNode(c) >= lastNode(best))) best = c;
+  return best;
+}
+// Another labelled episode the span lastNode(c) -> t would run into.
+function blockingChain(c, t) {
+  return chains.find(
+    (o) => o !== c && o.spans.length && o.start_s < t - EPS && lastNode(o) > lastNode(c) + EPS,
+  );
+}
+function episodeText(c) {
+  return `第 ${chains.indexOf(c) + 1} 个 episode（${seconds(c.start_s)} – ${seconds(lastNode(c))}）`;
+}
+// The playhead on the recording's frame grid, which the export cuts on, and
+// never past the end of the recording (its length is not on the grid).
+function playhead() {
+  const fps = review.fps;
+  return Math.min(Math.round(currentTime * fps), Math.floor(review.duration_s * fps + 1e-6)) / fps;
+}
+function remember(what) {
+  undoSteps.push({ chains: structuredClone(chains), parts: structuredClone(parts), what });
+  if (undoSteps.length > MAX_UNDO) undoSteps.shift();
+}
+function startChain() {
+  const task = subtaskTable.task.trim();
+  if (!task) {
+    notice("先在右边「子任务表」填任务名，再按空格", true);
+    $("taskName").focus();
+    return;
+  }
+  const t = playhead(),
+    legacy = isLegacy();
+  if (legacy) {
+    if (
+      !confirm(
+        `这条录制有 ${parts.length} 段旧方式（动作片段）的标注，要按 episode 和子任务重新标，得先清掉它们（之后按 Backspace 可撤回）。清掉吗？`,
+      )
+    )
+      return;
+  } else {
+    const inside = coveringChain(t);
+    if (inside) {
+      notice(`${seconds(t)} 在${episodeText(inside)}里面：新 episode 的起点要放在已标的 episode 之外`, true);
+      return;
+    }
+  }
+  const pending = chains.find((c) => !c.spans.length);
+  remember(
+    legacy
+      ? `清掉旧标注，新 episode 起点 ${seconds(t)}`
+      : pending
+        ? `起点从 ${seconds(pending.start_s)} 挪到 ${seconds(t)}`
+        : `新 episode 起点 ${seconds(t)}`,
+  );
+  if (legacy) parts = [];
+  // An episode still without subtasks gives way to the new start.
+  const added = { start_s: t, task, spans: [] };
+  chains = [...chains.filter((c) => c.spans.length), added].sort((a, b) => a.start_s - b.start_s);
+  syncParts();
+  labelsChanged(
+    `第 ${chains.indexOf(added) + 1} 个 episode 起点 ${seconds(t)}：拖到第一个子任务结束处，按它的编号`,
+  );
+}
+function labelSpan(n) {
+  const text = (subtaskTable.subtasks[n - 1] || "").trim();
+  if (!text) {
+    notice(`子任务表里还没有 ${n} 号：先在右边「新建子任务」`, true);
+    return;
+  }
+  if (isLegacy()) {
+    notice("这条录制是旧方式标的：先按空格（会问要不要清掉旧标注）", true);
+    return;
+  }
+  const t = playhead();
+  if (chains.some((c) => Math.abs(lastNode(c) - t) <= EPS)) {
+    notice(`要拖到上一个节点 ${seconds(t)} 之后再按`, true);
+    return;
+  }
+  const inside = coveringChain(t, true);
+  if (inside) {
+    notice(`${seconds(t)} 已经在${episodeText(inside)}里面：要接着标就拖到它最后一个节点之后`, true);
+    return;
+  }
+  const c = targetChain(t);
+  if (!c) {
+    notice("先拖到这个 episode 的起点，按空格", true);
+    return;
+  }
+  const blocking = blockingChain(c, t);
+  if (blocking) {
+    notice(`会和${episodeText(blocking)}重叠：先拖回它的起点之前`, true);
+    return;
+  }
+  const from = lastNode(c),
+    last = c.spans[c.spans.length - 1];
+  if (last && last.index === n && last.text === text) {
+    remember(`「${n} ${text}」从 ${seconds(from)} 延长到 ${seconds(t)}`);
+    last.end_s = t;
+    syncParts();
+    labelsChanged(`「${n} ${text}」延长到 ${seconds(t)}`);
+    return;
+  }
+  remember(`「${n} ${text}」${seconds(from)} – ${seconds(t)}`);
+  c.spans.push({ end_s: t, index: n, text });
+  syncParts();
+  labelsChanged(
+    `第 ${chains.indexOf(c) + 1} 个 episode：${seconds(from)} – ${seconds(t)} 记为「${n} ${text}」`,
+  );
+}
+function undoLabel() {
+  if (!review) return;
+  const step = undoSteps.pop();
+  if (!step) {
+    notice("没有可以回退的操作");
+    return;
+  }
+  chains = step.chains;
+  parts = step.parts;
+  labelsChanged("已回退：" + step.what);
+}
+function deleteChain(c) {
+  const what = episodeText(c);
+  remember("删除" + what);
+  chains = chains.filter((o) => o !== c);
+  syncParts();
+  labelsChanged(`已删除${what}（Backspace 可撤回）`);
+}
+function clearLabels() {
+  if (!review || (!chains.length && !parts.length)) return;
+  remember("清空本条标注");
+  chains = [];
+  parts = [];
+  labelsChanged("已清空本条录制的标注（Backspace 可撤回）");
+}
+function labelsChanged(message) {
+  labelSave.version++;
+  setDirty(true);
+  clearTimeout(labelSave.timer);
+  labelSave.timer = setTimeout(saveLabels, 300);
+  renderParts();
+  updateControls();
+  if (message) notice(message);
+}
+// One save at a time, so an older list can never land after a newer one.
+async function saveLabels() {
+  clearTimeout(labelSave.timer);
+  labelSave.timer = null;
+  if (labelSave.busy) {
+    labelSave.again = true;
+    return;
+  }
+  if (!review || labelSave.version === labelSave.saved) return;
+  const version = labelSave.version,
+    name = selectedName,
+    state = labelSave;
+  state.busy = true;
+  renderLabelState();
+  try {
+    const payload = parts.map(({ note, flags, ...p }) => p);
+    await api(base() + "/segments", "POST", payload);
+    state.saved = version;
+    state.error = "";
+    state.state = "";
+    if (name === selectedName && state.version === version) setDirty(false);
+    if (name === selectedName) scheduleQuality();
+    // The recordings list marks labelled ones: refresh it when that flips.
+    const record = records.find((r) => r.name === name);
+    if (record && record.annotated !== payload.length > 0) refresh().catch(() => {});
+  } catch (e) {
+    state.state = "failed";
+    state.error = e.message;
+    if (name === selectedName) notice("标注保存失败：" + e.message, true);
+  } finally {
+    state.busy = false;
+    if (state === labelSave) {
+      renderLabelState();
+      if (state.again || (state.state !== "failed" && state.version !== state.saved)) {
+        state.again = false;
+        saveLabels();
+      }
+    }
+  }
+}
+// Before leaving a recording: wait for its labels to be saved.
+async function flushLabels() {
+  clearTimeout(labelSave.timer);
+  labelSave.timer = null;
+  for (let i = 0; i < 100 && labelSave.version !== labelSave.saved && labelSave.state !== "failed"; i++) {
+    if (!labelSave.busy) await saveLabels();
+    else await new Promise((r) => setTimeout(r, 100));
+  }
+}
+// The export plan in the quality panel follows the saved labels.
+function scheduleQuality() {
+  clearTimeout(qualityTimer);
+  const name = selectedName;
+  qualityTimer = setTimeout(async () => {
+    try {
+      const data = await api(base() + "/review");
+      if (name !== selectedName || !review) return;
+      review.quality = data.quality;
+      renderQuality();
+    } catch {
+      // the panel keeps the previous plan
+    }
+  }, 1500);
+}
+function renderChainTrack() {
+  if (!review || !chains.length) return;
+  const d = review.duration_s,
+    track = $("segmentTrack");
+  chains.forEach((c, e) => {
+    let from = c.start_s;
+    c.spans.forEach((s, k) => {
+      const block = el("button", `${s.index} ${s.text}`, "span " + spanClass(s.index)),
+        start = from;
+      block.type = "button";
+      block.dataset.chain = e;
+      block.dataset.span = k;
+      block.style.left = (start / d) * 100 + "%";
+      block.style.width = ((s.end_s - start) / d) * 100 + "%";
+      block.title = `第 ${e + 1} 个 episode · ${s.index} ${s.text}：${seconds(start)} – ${seconds(s.end_s)}`;
+      block.onclick = () => seek(start);
+      track.append(block);
+      from = s.end_s;
+    });
+    [c.start_s, ...c.spans.map((s) => s.end_s)].forEach((t, k) => {
+      const node = el("i", undefined, k ? "node" : "node start");
+      node.style.left = (t / d) * 100 + "%";
+      if (!k) node.title = `第 ${e + 1} 个 episode 起点 ${seconds(t)}`;
+      track.append(node);
+    });
+  });
+  const pending = el("i", undefined, "pending");
+  pending.id = "pendingSpan";
+  track.append(pending);
+}
+// The span under the playhead, and (dashed) what a digit would label now.
+function highlightSpans() {
+  if (!review) return;
+  let chain = -1,
+    span = -1;
+  chains.forEach((c, e) => {
+    let from = c.start_s;
+    c.spans.forEach((s, k) => {
+      if (currentTime >= from && currentTime < s.end_s) [chain, span] = [e, k];
+      from = s.end_s;
+    });
+  });
+  for (const node of document.querySelectorAll("#segmentTrack button[data-span], #spanList li[data-span]"))
+    node.classList.toggle(
+      "current",
+      Number(node.dataset.chain) === chain && Number(node.dataset.span) === span,
+    );
+  for (const node of document.querySelectorAll("#spanList li.episode"))
+    node.classList.toggle("current", Number(node.dataset.chain) === chain);
+  const pending = $("pendingSpan");
+  if (!pending) return;
+  const t = playhead(),
+    c = isLegacy() || coveringChain(t, true) ? undefined : targetChain(t),
+    shown = !!c && !blockingChain(c, t);
+  pending.hidden = !shown;
+  if (!shown) return;
+  pending.style.left = (lastNode(c) / review.duration_s) * 100 + "%";
+  pending.style.width = ((t - lastNode(c)) / review.duration_s) * 100 + "%";
+}
+function renderLabels() {
+  const list = $("spanList");
+  list.replaceChildren();
+  let text;
+  if (!review) text = "选择一条录制后开始标注";
+  else if (isLegacy())
+    text = `这条录制是旧方式（动作片段）标的 ${parts.length} 段，时间轴上照常显示、照常导出；按空格会先问要不要清掉它们、改按 episode 标`;
+  else if (!chains.length) text = "还没有标注：拖到第一个 episode 的起点，按空格";
+  else {
+    const labelled = chains.filter((c) => c.spans.length),
+      total = labelled.reduce((sum, c) => sum + lastNode(c) - c.start_s, 0);
+    text =
+      `${labelled.length} 个 episode，共 ${total.toFixed(2)} s` +
+      (labelled.length < chains.length ? " · 有一个刚设了起点、还没标子任务" : "");
+    chains.forEach((c, e) => {
+      const item = el("li", undefined, "episode"),
+        head = el("div", undefined, "episode-head"),
+        name = el("button", `第 ${e + 1} 个 episode · ${c.task}`, "quiet episode-title"),
+        remove = el("button", "删除", "quiet delete-action"),
+        spans = el("ol", undefined, "span-list");
+      item.dataset.chain = e;
+      name.type = remove.type = "button";
+      name.title = "跳到这个 episode 的起点";
+      name.onclick = () => seek(c.start_s);
+      remove.title = "删除这个 episode 的全部子任务（Backspace 可撤回）";
+      remove.onclick = () => deleteChain(c);
+      head.append(
+        name,
+        el(
+          "small",
+          c.spans.length
+            ? `${seconds(c.start_s)} – ${seconds(lastNode(c))} · ${(lastNode(c) - c.start_s).toFixed(2)} s`
+            : `起点 ${seconds(c.start_s)}，还没标子任务（只有起点不保存）`,
+        ),
+        remove,
+      );
+      let from = c.start_s;
+      c.spans.forEach((s, k) => {
+        const row = el("li"),
+          start = from;
+        row.dataset.chain = e;
+        row.dataset.span = k;
+        row.append(
+          el("b", String(s.index), "tag " + spanClass(s.index)),
+          el("span", s.text),
+          el("small", `${seconds(start)} – ${seconds(s.end_s)} · ${(s.end_s - start).toFixed(2)} s`),
+        );
+        row.title = "跳到这段的起点";
+        row.onclick = () => seek(start);
+        spans.append(row);
+        from = s.end_s;
+      });
+      item.append(head, spans);
+      list.append(item);
+    });
+  }
+  $("chainSummary").textContent = text;
+  highlightSpans();
+  renderLabelState();
+}
+function renderLabelState() {
+  const badge = $("labelState");
+  const state = !review
+    ? ""
+    : labelSave.state === "failed"
+      ? "failed"
+      : labelSave.version !== labelSave.saved
+        ? "saving"
+        : labelSave.saved
+          ? "saved"
+          : "";
+  badge.hidden = !state;
+  badge.textContent = { saving: "保存中…", saved: "已保存", failed: "保存失败" }[state] || "";
+  badge.className = "badge" + (state === "failed" ? " recording" : "");
+  badge.title = state === "failed" ? labelSave.error : "";
+}
+$("undoLabel").onclick = () => undoLabel();
+$("clearLabels").onclick = () => clearLabels();
+// The shared list: rebuilt on add / remove / load only, so typing keeps focus.
+function renderSubtaskTable() {
+  if (document.activeElement !== $("taskName")) $("taskName").value = subtaskTable.task;
+  const list = $("subtaskList");
+  list.replaceChildren();
+  subtaskTable.subtasks.forEach((text, k) => {
+    const row = el("li"),
+      input = el("input"),
+      remove = el("button", "删除", "quiet delete-action");
+    input.value = text;
+    input.placeholder = "子任务名，例如：把毛巾铺平";
+    input.autocomplete = "off";
+    input.setAttribute("aria-label", `子任务 ${k + 1} 的名字`);
+    input.addEventListener("input", () => {
+      subtaskTable.subtasks[k] = input.value;
+      saveTableSoon();
+    });
+    remove.type = "button";
+    remove.title = "删掉后，后面的编号往前挪；已经标好的录制不变";
+    remove.onclick = () => {
+      subtaskTable.subtasks.splice(k, 1);
+      renderSubtaskTable();
+      saveTableSoon();
+    };
+    row.append(el("b", String(k + 1), "tag " + spanClass(k + 1)), input, remove);
+    list.append(row);
+  });
+  const full = subtaskTable.subtasks.length >= 9;
+  $("addSubtask").disabled = full;
+  $("addSubtask").textContent = full ? "最多 9 个（按键 1–9）" : "＋ 新建子任务";
+}
+function tableProblem() {
+  const names = subtaskTable.subtasks.map((s) => s.trim());
+  const empty = names.findIndex((s) => !s);
+  if (empty >= 0) return `子任务 ${empty + 1} 还没有名字（有名字才保存）`;
+  const twice = names.findIndex((s, i) => names.indexOf(s) !== i);
+  if (twice >= 0) return `子任务 ${twice + 1} 和前面的重名`;
+  return "";
+}
+function tableState(text, bad) {
+  $("tableState").textContent = text;
+  $("tableState").className = bad ? "error-text" : "muted";
+}
+function saveTableSoon() {
+  clearTimeout(tableSaveTimer);
+  const problem = tableProblem();
+  if (problem) {
+    tableState(problem, true);
+    return;
+  }
+  tableState("保存中…");
+  tableSaveTimer = setTimeout(async () => {
+    try {
+      const saved = await api("/api/subtask-table", "POST", subtaskTable);
+      tableState(`已保存：任务「${saved.task || "未填写"}」，${saved.subtasks.length} 个子任务`);
+    } catch (e) {
+      tableState("保存失败：" + e.message, true);
+    }
+  }, 500);
+}
+$("addSubtask").onclick = () => {
+  if (subtaskTable.subtasks.length >= 9) return;
+  subtaskTable.subtasks.push("");
+  renderSubtaskTable();
+  $("subtaskList").lastElementChild.querySelector("input").focus();
+  tableState(`子任务 ${subtaskTable.subtasks.length}：输入名字，回车确认`);
+};
+$("taskName").addEventListener("input", () => {
+  subtaskTable.task = $("taskName").value;
+  saveTableSoon();
+});
+// Enter / Esc leave a name field, so the next keys label again.
+$("subtaskPanel").addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === "Escape") && e.target.tagName === "INPUT") {
+    e.preventDefault();
+    e.target.blur();
+  }
+});
 function metricLabel(key) {
   return (
     {
@@ -1483,7 +2366,10 @@ function renderQuality() {
     [
       "可导出帧",
       q.export_plan.frames.toLocaleString(),
-      `${q.export_plan.episodes} 个连续片段（按已保存分段）`,
+      `${q.export_plan.episodes} 个 episode（按已保存的标注）` +
+        (q.export_plan.interpolated_frames
+          ? `，其中 ${q.export_plan.interpolated_frames} 帧无效、导出时插值`
+          : ""),
     ],
   ];
   for (const [label, value, sub] of metrics) {
@@ -1585,7 +2471,23 @@ function updateBatchExport() {
 }
 $("datasetTarget").onchange = () => {
   $("newDatasetName").hidden = $("datasetTarget").value !== "__new__";
+  syncDatasetVersion();
   adoptDatasetViews($("datasetTarget").value).catch((e) => notice(e.message, true));
+};
+// LeRobot format: a new folder takes the one picked here, an existing folder
+// keeps its own (shown, not changeable).
+let newDatasetVersion = "v3.0";
+function syncDatasetVersion() {
+  const existing = datasets.find((d) => d.name === $("datasetTarget").value),
+    select = $("datasetVersion");
+  select.disabled = !!existing;
+  select.value = existing ? existing.version || "v3.0" : newDatasetVersion;
+  select.title = existing
+    ? `${existing.name} 是 LeRobot ${select.value} 格式，往里追加都沿用它`
+    : "新文件夹用这个格式，之后往里追加都沿用它";
+}
+$("datasetVersion").onchange = () => {
+  if (!$("datasetVersion").disabled) newDatasetVersion = $("datasetVersion").value;
 };
 async function refreshDatasets() {
   datasets = await api("/api/datasets");
@@ -1593,9 +2495,10 @@ async function refreshDatasets() {
     previous = select.value;
   select.replaceChildren(new Option("+ 新建文件夹…", "__new__"));
   for (const d of datasets)
-    select.add(new Option(`${d.name}（${d.episode_count} 段）`, d.name));
+    select.add(new Option(`${d.name}（${d.version} · ${d.episode_count} 段）`, d.name));
   select.value = datasets.some((d) => d.name === previous) ? previous : "__new__";
   $("newDatasetName").hidden = select.value !== "__new__";
+  syncDatasetVersion();
   renderDatasetFolders();
 }
 function renderDatasetFolders() {
@@ -1612,7 +2515,7 @@ function renderDatasetFolders() {
       el("strong", d.name),
       el(
         "small",
-        `${d.episode_count} 个片段 · ${d.total_frames} 帧 · ${d.session_count} 条录制 · ${(d.size_bytes / 1e6).toFixed(1)} MB`,
+        `LeRobot ${d.version} · ${d.episode_count} 个片段 · ${d.total_frames} 帧 · ${d.session_count} 条录制 · ${(d.size_bytes / 1e6).toFixed(1)} MB`,
       ),
     );
     const actions = el("div", undefined, "dataset-folder-actions");
@@ -1637,7 +2540,7 @@ async function loadDatasetDetail(name) {
 }
 function renderDatasetDetail(detail) {
   $("datasetDetail").replaceChildren();
-  $("datasetDetail").append(el("h4", `${detail.name} 内的录制`));
+  $("datasetDetail").append(el("h4", `${detail.name} 内的录制（LeRobot ${detail.version}）`));
   if (!detail.sessions.length) {
     $("datasetDetail").append(el("div", "空文件夹。", "empty-state"));
     return;
@@ -1784,6 +2687,54 @@ $("vioEnabled").addEventListener("change", async () => {
     if (status) input.checked = status.vio_enabled;
   }
 });
+$("tableMarker").addEventListener("change", async () => {
+  const input = $("tableMarker"),
+    enabled = input.checked;
+  tableEdit.pending = true;
+  input.disabled = true;
+  try {
+    const t = await api("/api/table-marker", "POST", { enabled });
+    if (status) status.table_marker = t;
+    notice(
+      enabled
+        ? `已启用桌面坐标系：画面里看到 ID ${t.id} 约 1 秒后自动标定，之后的录制以它为原点`
+        : "已关闭桌面坐标系，实时画面和之后的录制回到重力参考系",
+    );
+  } catch (e) {
+    notice(e.message, true);
+    input.checked = !enabled;
+  } finally {
+    tableEdit.pending = false;
+    input.disabled = !!status?.recording;
+  }
+});
+bind("tableCalibrate", async () => {
+  const t = await api("/api/table-marker", "POST", { calibrate: true });
+  if (status) status.table_marker = t;
+  notice(`正在用接下来约 1 秒的画面标定桌面码 ID ${t.id}`);
+});
+$("tracking").addEventListener("change", async () => {
+  const input = $("tracking"),
+    tracking = input.value;
+  trackingEdit.pending = true;
+  input.disabled = true;
+  try {
+    await api("/api/settings", "POST", { tracking });
+    trackingEdit.committedAt = performance.now();
+    if (status) status.tracking = tracking;
+    notice(
+      tracking === "stereo"
+        ? "已改为红外双目定位：约 1–2 秒后接入左右红外图，RGB 彩色图照常录制"
+        : "已改为 RGB 彩色图定位，红外图已停止接收",
+    );
+  } catch (e) {
+    notice(e.message, true);
+    if (status) input.value = status.tracking;
+  } finally {
+    trackingEdit.pending = false;
+    input.disabled = !!status?.recording;
+  }
+});
 bind("start", async () => {
   const name = $("recordName").value.trim();
   if (name && !/^[A-Za-z0-9_-]+$/.test(name))
@@ -1801,6 +2752,14 @@ bind("stop", async () => {
   actionBusy = true;
   try {
     const r = await api("/api/stop", "POST");
+    if (r.syncing) {
+      // Edge mode: saved on the board; it shows up here once copied over.
+      notice(
+        "录制已保存在板子上，正在拷到笔记本；拷完自动离线重算，之后可在回放与标注中查看。",
+      );
+      await refresh();
+      return;
+    }
     notice("录制已保存，可进入回放与标注。");
     await refresh();
     if (r.stopped) {
@@ -2230,9 +3189,8 @@ async function loadDraft(name, apply) {
     notice("预标注失败：" + state.job.error, true);
     return;
   }
-  if (!state.draft || !(apply || finished)) return;
-  if (!parts.length && !dirty && !editorDirty) applyDraft(true);
-  else if (finished) notice("预标注完成，可点「载入草稿」替换当前片段");
+  // Labels come from the subtask keys now: a draft is not installed by itself.
+  if (apply && state.draft && !parts.length && !dirty && !editorDirty) applyDraft(true);
 }
 function applyDraft(auto) {
   const draft = draftInfo?.draft;
@@ -2611,12 +3569,16 @@ bind("batchExport", async () => {
       sessions: chosen,
       views,
       hand_crop_m: Number($("handCropM").value) || undefined,
+      version: $("datasetVersion").value,
     });
+    const interpolated = r.results.reduce((n, x) => n + (x.interpolated_frames || 0), 0);
     $("exportResult").replaceChildren(
       el("strong", "导出完成"),
       el(
         "p",
-        `累计 ${r.detail.episode_count} 个片段 · ${r.detail.total_frames} 帧，来自 ${r.detail.sessions.length} 条录制`,
+        `本次 ${r.results.reduce((n, x) => n + x.episodes_added, 0)} 个 episode` +
+          (interpolated ? `（其中 ${interpolated} 帧无效，已插值）` : "") +
+          ` · LeRobot ${r.detail.version} · 累计 ${r.detail.episode_count} 个 episode · ${r.detail.total_frames} 帧，来自 ${r.detail.sessions.length} 条录制`,
       ),
       el("p", r.detail.name),
     );
@@ -2638,7 +3600,7 @@ $("zoomIn").onclick = () => scene.zoom(0.8);
 $("zoomOut").onclick = () => scene.zoom(1.25);
 $("trailMode").onchange = () => {
   trailMode = $("trailMode").checked;
-  if (mode === "capture") scene.setData(recentRows(liveRows, 5));
+  if (mode === "capture") scene.setData(recentRows(liveRows, TRAIL_SECONDS));
 };
 $("clearTrail").onclick = () => {
   liveRows = [];
@@ -2679,57 +3641,43 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = "";
   }
 });
-// Del removes the picked segments (or the one open in the editor). Checked
-// before the button guard below: a clicked segment leaves focus on its button.
-function deletePickedParts() {
-  const targets = selection.size ? selectedParts() : editing >= 0 ? [parts[editing]] : [];
-  if (!targets.length) {
-    notice("先点击要删除的片段（Ctrl / Shift 点击可多选），再按 Del", true);
-    return;
-  }
-  const previous = parts.map((p) => ({ ...p })),
-    numbers = targets.map((p) => parts.indexOf(p) + 1);
-  parts = parts.filter((p) => !targets.includes(p));
-  selection = new Set();
-  anchor = null;
-  setDirty(true);
-  resetEditor();
-  renderParts();
-  notice(`已删除第 ${numbers.join("、")} 段，保存后生效。`);
-  offerUndo("撤销删除", previous);
-}
+// Review keys (子任务标注). They work right after dragging the timeline (its
+// slider keeps the focus) or clicking a button, but not while typing a name.
 document.addEventListener("keydown", (e) => {
-  if (
-    e.key === "Delete" &&
-    mode === "review" &&
-    review &&
-    !reviewBusy &&
-    !["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) &&
-    !e.target.isContentEditable &&
-    !$("discardDialog").open
-  ) {
-    e.preventDefault();
-    deletePickedParts();
-    return;
-  }
+  const target = e.target;
   if (
     mode !== "review" ||
     !review ||
-    ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(e.target.tagName) ||
-    $("discardDialog").open
+    $("discardDialog").open ||
+    target.isContentEditable ||
+    (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) && target.id !== "time")
   )
     return;
+  const key = e.key;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && key.toLowerCase() === "z") {
+    e.preventDefault();
+    if (!e.repeat) undoLabel();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === "Space") {
-    e.preventDefault();
-    $("play").click();
-  } else if (e.key === "ArrowLeft") {
-    e.preventDefault();
-    $("prevFrame").click();
-  } else if (e.key === "ArrowRight") {
-    e.preventDefault();
-    $("nextFrame").click();
-  } else if (e.key.toLowerCase() === "i") $("markStart").click();
-  else if (e.key.toLowerCase() === "o") $("markEnd").click();
+    if (!e.repeat) startChain();
+  } else if (/^[1-9]$/.test(key)) {
+    if (!e.repeat) labelSpan(Number(key));
+  } else if (key === "Backspace") {
+    if (!e.repeat) undoLabel();
+  } else if (key === "p" || key === "P") {
+    if (!e.repeat) $("play").click();
+  } else if (key === "ArrowLeft") $("prevFrame").click();
+  else if (key === "ArrowRight") $("nextFrame").click();
+  else return;
+  e.preventDefault();
+  // A focused button would also take the space or arrow as its own click.
+  if (target.tagName === "BUTTON") target.blur();
+});
+// Space on a focused button clicks it when the key comes back up.
+document.addEventListener("keyup", (e) => {
+  if (mode === "review" && review && e.code === "Space" && e.target.tagName === "BUTTON") e.preventDefault();
 });
 armCards();
 changeMode();
@@ -2743,6 +3691,12 @@ api("/api/action-table")
     renderActionTable();
   })
   .catch((e) => notice("动作表加载失败：" + e.message, true));
+api("/api/subtask-table")
+  .then((table) => {
+    subtaskTable = table;
+    renderSubtaskTable();
+  })
+  .catch((e) => tableState("子任务表加载失败：" + e.message, true));
 refresh()
   .then(() => {
     const session = new URL(location).searchParams.get("session");

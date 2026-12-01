@@ -2,18 +2,20 @@
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
 from aiohttp import web
 
-from . import action_table, export_views, preannotate, segment_settings
+from . import action_table, export_views, preannotate, segment_settings, subtask_table
 from .capture import Capture, write_json
 from .dataset import (
     align,
@@ -33,6 +35,23 @@ from .pose_track import pose_settings, recompute, shutdown_pool, update_pose_set
 from . import pose_track
 
 
+def damaged(exc):
+    """A recording's database file is broken: SQLite's "database disk image is
+    malformed" / "file is not a database", or a write cut off mid-way whose
+    journal a read-only open cannot roll back ("attempt to write a readonly
+    database")."""
+    return type(exc) is sqlite3.DatabaseError or (
+        isinstance(exc, sqlite3.OperationalError) and "readonly database" in str(exc)
+    )
+
+
+def damaged_message(name, exc):
+    return (
+        f"录制 {name} 的数据库文件损坏（{exc}）。在仓库根目录运行 "
+        f"sudo python3 deploy/aruco/check_recordings.py {name} 查看，加 --repair 修复"
+    )
+
+
 def create_app(capture, annotation_url=""):
     # Sessions being exported or recomputed; recording waits for them too,
     # since both saturate the CPU.
@@ -48,6 +67,11 @@ def create_app(capture, annotation_url=""):
     # and never blocks recording: it is mostly waiting on the service.
     draft_jobs, draft_tasks = {}, set()
     draft_lock = asyncio.Lock()
+    # Background recomputes and drafts started or finished so far: /api/status
+    # carries it, and the page reloads the recording list (and the open
+    # recording) when it changes — a board recording is copied, then
+    # recomputed and drafted with nobody clicking anything.
+    job_events = {"count": 0}
     # Settable from the page; the env/CLI value is only the first default.
     service = {"url": preannotate.load_url(capture.root, annotation_url)}
 
@@ -56,7 +80,10 @@ def create_app(capture, annotation_url=""):
         try:
             return await handler(request)
         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            # /api/sessions/{name}/…: say which recording's file is broken.
+            name = request.match_info.get("name") if request.path.startswith("/api/sessions/") else None
+            text = damaged_message(name, exc) if name and damaged(exc) else str(exc)
+            return web.json_response({"error": text}, status=400)
 
     app = web.Application(middlewares=[errors])
 
@@ -99,17 +126,29 @@ def create_app(capture, annotation_url=""):
         return web.FileResponse(path, headers=no_cache)
 
     async def trajectory(request):
-        after = int(request.query.get("after", 0))
-        with capture.lock:
-            return web.json_response(
-                {
-                    "epoch": capture.history_epoch,
-                    "rows": [x for x in capture.history if x["seq"] > after],
-                }
-            )
+        # Only the new rows, and encoded after the capture lock is released.
+        epoch, rows = capture.history_since(int(request.query.get("after", 0)))
+        return web.json_response({"epoch": epoch, "rows": rows})
+
+    # Edge mode (capture.json "edge"): the RDK X5 board records; this host
+    # shows it live, starts / stops it and gets each session copied over.
+    edge_mode = hasattr(capture.sources, "start_recording")
 
     async def status(request):
-        return web.json_response(capture.status())
+        value = capture.status()
+        value["job_events"] = job_events["count"]
+        if edge_mode:
+            # The board's link, load and drops, and its recording in place of
+            # Capture's own (which never records in this mode).
+            value["edge"] = edge = capture.sources.status()
+            record = edge.get("record") or {}
+            if record.get("recording"):
+                value["recording"] = record["recording"]
+                value["elapsed_s"] = record.get("elapsed_s", 0)
+                value["queue_drops"] = record.get("drops") or {}
+                if record.get("error") and not value.get("error"):
+                    value["error"] = "板子录制：" + record["error"]
+        return web.json_response(value)
 
     async def devices(request):
         from .devices import scan_devices
@@ -119,7 +158,8 @@ def create_app(capture, annotation_url=""):
                 raise ValueError("当前无法应用设备配置，请等待导出完成")
             settings = await request.json()
             await asyncio.to_thread(capture.sources.apply, settings)
-        found = await asyncio.to_thread(scan_devices)
+        # The board's devices in edge mode, this host's otherwise.
+        found = await asyncio.to_thread(getattr(capture.sources, "scan", None) or scan_devices)
         return web.json_response(
             {
                 "available": found,
@@ -129,6 +169,15 @@ def create_app(capture, annotation_url=""):
                 },
             }
         )
+
+    async def insight(request):
+        """The page's Insight9 panel (edge mode): wake / sleep / restart its
+        camera program, reboot it, or refresh its status; the board does it."""
+        if not edge_mode:
+            raise ValueError("只有接 RDK 板子（edge 模式）时才能从页面控制 Insight9")
+        body = await request.json()
+        message = await asyncio.to_thread(capture.sources.insight_action, str(body.get("action", "")))
+        return web.json_response({"message": message})
 
     async def serial_command(request):
         index = int(request.match_info["index"])
@@ -156,41 +205,63 @@ def create_app(capture, annotation_url=""):
         return web.json_response({"entries": entries, "angle": angle})
 
     async def settings(request):
-        if capture.active:
-            raise ValueError("录制中不能修改采样率或 VIO 开关")
+        if capture.active or (edge_mode and capture.sources.recording()):
+            raise ValueError("录制中不能修改采样率、VIO 开关或定位方式")
         body = await request.json()
+        fps = None
         if "fps" in body:
             fps = int(body["fps"])
             if not 1 <= fps <= 120:
                 raise ValueError("fps 须在 1-120 之间")
+        if "tracking" in body:
+            # Validates and refuses during a recording or device switch; waits
+            # for the writer thread to finish its current frame.
+            await asyncio.to_thread(capture.set_tracking, body["tracking"])
+        if fps is not None:
             capture.config["fps"] = fps
         if "vio_enabled" in body:
             capture.config["vio_enabled"] = bool(body["vio_enabled"])
-        write_json(
-            capture.root / "_devices.json",
-            {
-                **{key: capture.config.get(key, []) for key in ("rgb", "serial")},
-                "fps": capture.config.get("fps", 20),
-                "vio_enabled": capture.config.get("vio_enabled", True),
-            },
-        )
+        capture.save_devices()
         return web.json_response(
             {
                 "fps": capture.config.get("fps", 20),
                 "vio_enabled": capture.config.get("vio_enabled", True),
+                "tracking": capture.tracking,
             }
         )
 
+    async def table_marker_settings(request):
+        """The page's 桌面坐标系 switch ({"enabled"}) and 标定桌面码 button
+        ({"calibrate": true}); answers the table marker's state."""
+        body = await request.json()
+        if "enabled" in body:
+            if capture.active or (edge_mode and capture.sources.recording()):
+                raise ValueError("录制中不能切换桌面坐标系")
+            await asyncio.to_thread(capture.set_table_marker, bool(body["enabled"]))
+        if body.get("calibrate"):
+            await asyncio.to_thread(capture.request_table_calibration)
+        return web.json_response(capture.table_status())
+
     async def start(request):
-        if busy:
-            raise ValueError("请等待当前导出或离线重算完成，再开始录制")
         text = await request.text()
         label = json.loads(text).get("name") if text else None
+        if edge_mode:
+            # Recorded on the board: exports and recomputes here do not slow it.
+            return web.json_response(
+                {"recording": await asyncio.to_thread(capture.sources.start_recording, label)}
+            )
+        if busy:
+            raise ValueError("请等待当前导出或离线重算完成，再开始录制")
         return web.json_response(
             {"recording": await asyncio.to_thread(capture.start, label)}
         )
 
     async def stop(request):
+        if edge_mode:
+            # The session is on the board; on_synced (below) takes it from
+            # there once it is copied here.
+            name = await asyncio.to_thread(capture.sources.stop_recording)
+            return web.json_response({"stopped": name, "syncing": bool(name)})
         name = await asyncio.to_thread(capture.stop)
         if name:
             # In the background so stopping never waits on alignment or the network.
@@ -206,13 +277,18 @@ def create_app(capture, annotation_url=""):
             "running": True, "queued": False, "done": 0, "total": 0,
             "error": None, "model": "", "stage": "pause",
         }
+        job_events["count"] += 1
         try:
             segmentation = await asyncio.to_thread(segment_settings.load, capture.root)
             await asyncio.to_thread(preannotate.pause_draft, path, segmentation)
         except Exception as exc:  # reported to the page, not raised
-            job["error"] = "静止检测失败：" + (str(exc) or type(exc).__name__)
+            job["error"] = (
+                damaged_message(path.name, exc) if damaged(exc)
+                else "静止检测失败：" + (str(exc) or type(exc).__name__)
+            )
         finally:
             job["running"] = False
+            job_events["count"] += 1
         if service["url"]:
             await start_draft(path, required=False)
 
@@ -236,6 +312,7 @@ def create_app(capture, annotation_url=""):
             "running": True, "queued": True, "done": 0, "total": 0,
             "error": None, "model": health.get("model", ""),
         }
+        job_events["count"] += 1
 
         def progress(done, total):
             job.update(done=done, total=total)
@@ -250,9 +327,10 @@ def create_app(capture, annotation_url=""):
                         preannotate.run, path, url, table, job["model"], progress, segmentation
                     )
             except Exception as exc:  # reported to the page, not raised
-                job["error"] = str(exc) or type(exc).__name__
+                job["error"] = damaged_message(path.name, exc) if damaged(exc) else (str(exc) or type(exc).__name__)
             finally:
                 job["running"] = False
+                job_events["count"] += 1
 
         task = asyncio.get_running_loop().create_task(run())
         draft_tasks.add(task)
@@ -304,6 +382,7 @@ def create_app(capture, annotation_url=""):
                     "drafted": (path.parent / preannotate.DRAFT).is_file(),
                     "exported_to": exported_index.get(path.parent.name, []),
                     "pose_offline": (path.parent / pose_track.OFFLINE_DB).is_file(),
+                    "recomputing": path.parent.name in recomputing,
                     "_order": value.get("started_unix_ns") or int(path.stat().st_mtime * 1e9),
                 }
             )
@@ -327,11 +406,25 @@ def create_app(capture, annotation_url=""):
 
     async def preview(request):
         name = request.match_info["stream"]
+        if name == "stereo":
+            # The infrared tile (stereo tracking) is drawn at preview size from
+            # the newest pair, so it skips the shrink below.
+            payload = await asyncio.to_thread(capture.stereo_preview)
+            if payload is None:
+                raise web.HTTPNotFound(text="尚无图像")
+            return web.Response(
+                body=payload,
+                content_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
         payload = capture.preview.get(name)
         if payload is None:
             raise web.HTTPNotFound(text="尚无图像")
         source, small = preview_small.get(name, (None, None))
-        if source is not payload:
+        if payload is getattr(capture, "preview_small", {}).get(name):
+            # Made at preview size already (the head frame while not recording).
+            small = payload
+        elif source is not payload:
             small = await asyncio.to_thread(shrink, payload)
             preview_small[name] = (payload, small)
         return web.Response(
@@ -411,6 +504,8 @@ def create_app(capture, annotation_url=""):
         report["export_plan"] = {
             "episodes": len(runs),
             "frames": sum(len(r[0]) - 1 for r in runs),
+            # rows whose frame was invalid and gets interpolated on export
+            "interpolated_frames": int(sum((~good[r[0][:-1]]).sum() for r in runs)),
             "annotated_segments": len(parts),
         }
         write_json(path / "quality.json", report)
@@ -419,6 +514,8 @@ def create_app(capture, annotation_url=""):
             "pose": pose_state(path),
             "segments": parts,
             "streams": list(video),
+            # The recording's reference is the table frame (table_marker.py).
+            "table_frame": "table_marker" in meta,
             "duration_s": meta["duration_s"],
             "fps": report["fps"],
             # Older sessions have no gravity alignment; their reference is the
@@ -492,6 +589,7 @@ def create_app(capture, annotation_url=""):
         if path.name in busy or path.name in recomputing:
             raise ValueError("这条录制正在导出或离线重算，请稍候")
         recomputing.add(path.name)
+        job_events["count"] += 1
         job = pose_jobs[path.name] = {
             "running": True, "queued": True, "done": 0, "total": 0, "error": None, "fast": bool(fast),
         }
@@ -505,10 +603,11 @@ def create_app(capture, annotation_url=""):
                     job["queued"] = False
                     await asyncio.to_thread(recompute, path, progress, recompute_limit, bool(fast))
             except Exception as exc:  # reported to the page, not raised
-                job["error"] = str(exc) or type(exc).__name__
+                job["error"] = damaged_message(path.name, exc) if damaged(exc) else (str(exc) or type(exc).__name__)
             finally:
                 job["running"] = False
                 recomputing.discard(path.name)
+                job_events["count"] += 1
 
         task = asyncio.get_running_loop().create_task(run())
         pose_tasks.add(task)
@@ -598,6 +697,14 @@ def create_app(capture, annotation_url=""):
             await asyncio.to_thread(segment_settings.save, capture.root, await request.json())
         return web.json_response(await asyncio.to_thread(segment_settings.describe, capture.root))
 
+    async def subtasks(request):
+        """The subtask list every recording is labelled with (subtask_table.py)."""
+        if request.method == "POST":
+            return web.json_response(
+                await asyncio.to_thread(subtask_table.save, capture.root, await request.json())
+            )
+        return web.json_response(await asyncio.to_thread(subtask_table.load, capture.root))
+
     async def export_catalog(request):
         names = [n for n in request.query.get("sessions", "").split(",") if n]
         rgb = []
@@ -650,6 +757,8 @@ def create_app(capture, annotation_url=""):
         hand_crop_m = float(body["hand_crop_m"]) if body.get("hand_crop_m") else None
         if hand_crop_m is not None and not 0.05 <= hand_crop_m <= 1.0:
             raise ValueError("手部裁剪范围须在 0.05–1 m 之间")
+        # LeRobot format of a new folder; an existing one keeps its own.
+        version = body.get("version") or None
         done = []
         try:
             for name in names:
@@ -659,8 +768,12 @@ def create_app(capture, annotation_url=""):
                 busy.add(path.name)
                 try:
                     done.append(
-                        await asyncio.to_thread(export_to_dataset, path, output_root, views, hand_crop_m)
+                        await asyncio.to_thread(export_to_dataset, path, output_root, views, hand_crop_m, version)
                     )
+                except sqlite3.Error as exc:
+                    if damaged(exc):
+                        raise ValueError(damaged_message(name, exc)) from exc
+                    raise
                 finally:
                     busy.remove(path.name)
         except ValueError as exc:
@@ -692,10 +805,35 @@ def create_app(capture, annotation_url=""):
         await asyncio.to_thread(delete_dataset, output_root)
         return web.json_response({"deleted": output_root.name})
 
+    def process_synced(path):
+        """A session just copied from the board was recorded without poses:
+        track the cubes offline, then draft segments as after a local stop."""
+        try:
+            task = queue_recompute(path, False)
+        except ValueError as exc:
+            print(f"[edge] {path.name} 未能自动离线重算：{exc}", flush=True)
+            return
+
+        def then(_):
+            if not (pose_jobs.get(path.name) or {}).get("error"):
+                follow = asyncio.get_running_loop().create_task(after_stop(path))
+                draft_tasks.add(follow)
+                follow.add_done_callback(draft_tasks.discard)
+
+        task.add_done_callback(then)
+
+    async def startup(app):
+        if edge_mode:
+            loop = asyncio.get_running_loop()
+            capture.sources.set_on_synced(
+                lambda path: loop.call_soon_threadsafe(process_synced, path)
+            )
+
     async def cleanup(app):
         capture.close()
         await asyncio.to_thread(shutdown_pool)
 
+    app.on_startup.append(startup)
     app.on_cleanup.append(cleanup)
     app.add_routes(
         [
@@ -705,7 +843,9 @@ def create_app(capture, annotation_url=""):
             web.get("/api/status", status),
             web.get("/api/devices", devices),
             web.post("/api/devices", devices),
+            web.post("/api/edge/insight", insight),
             web.post("/api/settings", settings),
+            web.post("/api/table-marker", table_marker_settings),
             web.post("/api/serial/{index}/command", serial_command),
             web.get("/api/serial/{index}/log", serial_log),
             web.post("/api/start", start),
@@ -733,6 +873,8 @@ def create_app(capture, annotation_url=""):
             web.post("/api/drafts/run-all", drafts_all),
             web.get("/api/segment-settings", segmentation),
             web.post("/api/segment-settings", segmentation),
+            web.get("/api/subtask-table", subtasks),
+            web.post("/api/subtask-table", subtasks),
             web.get("/api/export/catalog", export_catalog),
             web.delete("/api/sessions/{name}", delete_session),
             web.get("/api/datasets", datasets_list),
@@ -743,6 +885,52 @@ def create_app(capture, annotation_url=""):
         ]
     )
     return app
+
+
+def use_dds_interfaces(config):
+    """Limit Fast DDS to the addresses in capture.json "dds_interfaces".
+
+    Fast DDS in ROS 2 Humble sends every sample to each address a subscriber
+    announces. With Ethernet and Tailscale up next to Insight9's USB link, the
+    Jetson announced three addresses and Insight9 pushed all its data over the
+    USB link three times. Loopback stays in the list so the service also
+    starts before Insight9 is plugged in (the head watchdog then rebuilds the
+    participant). Must run before the first rclpy.init()."""
+    addresses = config.get("dds_interfaces")
+    if not addresses:
+        return
+    if os.environ.get("FASTRTPS_DEFAULT_PROFILES_FILE"):
+        print("[dds] 已设置 FASTRTPS_DEFAULT_PROFILES_FILE，忽略 dds_interfaces", flush=True)
+        return
+    addresses = ["127.0.0.1"] + [str(ipaddress.IPv4Address(a)) for a in addresses if a != "127.0.0.1"]
+    whitelist = "\n".join(f"          <address>{a}</address>" for a in addresses)
+    profile = Path(tempfile.gettempdir()) / "aruco_capture_fastdds.xml"
+    profile.write_text(
+        f"""<?xml version="1.0" encoding="UTF-8" ?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>aruco_capture_udp</transport_id>
+      <type>UDPv4</type>
+      <receiveBufferSize>33554432</receiveBufferSize>
+      <interfaceWhiteList>
+{whitelist}
+      </interfaceWhiteList>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="aruco_capture" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>aruco_capture_udp</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>
+"""
+    )
+    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(profile)
+    print(f"[dds] Fast DDS 只用 {', '.join(addresses)}（{profile}）", flush=True)
 
 
 def main():
@@ -760,11 +948,36 @@ def main():
     )
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
-    os.environ["ROS_DOMAIN_ID"] = str(config["ros_domain_id"])
+    # "edge": Insight9, the USB cameras and the encoders hang off the RDK X5
+    # board, which streams them here (edge.py); this host then needs no ROS.
+    edge = config.get("edge")
+    if not edge:
+        os.environ["ROS_DOMAIN_ID"] = str(config["ros_domain_id"])
+        use_dds_interfaces(config)
     capture = Capture(args.config, args.output)
-    from .sources import start_ros_layer
+    if edge:
+        from .edge import start_edge_layer
 
-    ros_layer, watchdog_stop, watchdog = start_ros_layer(capture)
+        start_edge_layer(capture)
+        print(f"[edge] 设备和录制在板子 {edge.get('host')}:{edge.get('port', 8765)} 上", flush=True)
+        shutdown = capture.close  # also closes capture.sources (the live link)
+    else:
+        from .sources import start_ros_layer
+
+        ros_layer, watchdog_stop, watchdog = start_ros_layer(capture)
+
+        def shutdown():
+            import rclpy
+
+            watchdog_stop.set()
+            capture.close()
+            capture.sources.close()
+            ros_layer.node.destroy_node()
+            rclpy.try_shutdown()
+            for worker in ros_layer.workers:
+                worker.join(2)
+            watchdog.join(2)
+
     try:
         web.run_app(
             create_app(capture, args.annotation_url.strip()),
@@ -772,16 +985,7 @@ def main():
             port=args.port,
         )
     finally:
-        import rclpy
-
-        watchdog_stop.set()
-        capture.close()
-        capture.sources.close()
-        ros_layer.node.destroy_node()
-        rclpy.try_shutdown()
-        for worker in ros_layer.workers:
-            worker.join(2)
-        watchdog.join(2)
+        shutdown()
 
 
 if __name__ == "__main__":
