@@ -979,6 +979,7 @@ def create_app(capture, annotation_url=""):
         return lerobot_view.resolve(capture.root.parent / "lerobot_datasets", request.query.get("path"))
 
     lerobot_frames = lerobot_view.FrameReader()
+    lerobot_previews = lerobot_view.Previews(capture.root.parent / ".lerobot_previews")
 
     def readable(handler):
         """Datasets come from other tools: any failure reading one is reported
@@ -1020,6 +1021,17 @@ def create_app(capture, annotation_url=""):
     async def lerobot_video(request):
         file = lerobot_view.video_file(lerobot_path(request), request.query.get("file"))
         return web.FileResponse(file, headers={"Content-Type": "video/mp4"})
+
+    @readable
+    async def lerobot_preview(request):
+        file = lerobot_view.video_file(lerobot_path(request), request.query.get("file"))
+        q = request.query
+        preview = await asyncio.to_thread(
+            lerobot_previews.get, file, float(q.get("from", 0)), float(q.get("to", 0)), float(q.get("fps", 30))
+        )
+        if q.get("prepare"):   # made ahead for the next episode; the page loads it later
+            return web.json_response({"ready": True})
+        return web.FileResponse(preview, headers={"Content-Type": "video/mp4", "Cache-Control": "max-age=3600"})
 
     @readable
     async def lerobot_frame(request):
@@ -1100,6 +1112,7 @@ def create_app(capture, annotation_url=""):
             web.get("/api/lerobot", lerobot_summary),
             web.get("/api/lerobot/episode", lerobot_episode),
             web.get("/api/lerobot/video", lerobot_video),
+            web.get("/api/lerobot/preview", lerobot_preview),
             web.get("/api/lerobot/frame", lerobot_frame),
             web.get("/api/lerobot/browse", lerobot_browse),
         ]

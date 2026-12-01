@@ -3,11 +3,18 @@
 Only reads: the dataset folder is never written. The page asks for the
 summary (episodes, cameras, state names), then one episode at a time (its
 state / action rows and, per camera, which mp4 holds it and from what time),
-and streams the mp4 files themselves. Codecs a browser cannot play (MPEG-4
-Part 2, common in v2.x datasets) are decoded here and sent frame by frame.
+and streams the mp4 files themselves. Large videos (1080p heads at ~25 Mbit/s,
+several per episode, more than Wi-Fi carries) are cut to the episode and
+re-encoded small once, kept in a cache outside the dataset. Codecs a browser
+cannot play (MPEG-4 Part 2, common in v2.x datasets) are decoded here and sent
+frame by frame.
 """
 
+import hashlib
 import json
+import os
+import shutil
+import subprocess
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -84,6 +91,19 @@ def _episodes(path, info):
 
 def _video_keys(info):
     return [k for k, f in info.get("features", {}).items() if f.get("dtype") == "video"]
+
+
+def _video_height(feature):
+    """Pixel height of a video feature, 0 when the dataset does not say."""
+    extra = feature.get("info") or feature.get("video_info") or {}
+    if extra.get("video.height"):
+        return int(extra["video.height"])
+    shape, names = feature.get("shape") or [], feature.get("names") or []
+    if isinstance(names, list) and "height" in names and len(shape) == len(names):
+        return int(shape[names.index("height")])
+    if len(shape) == 3:   # [h, w, c] in exports, [c, h, w] in some v2.x
+        return int(shape[1] if shape[0] in (1, 3, 4) else shape[0])
+    return 0
 
 
 def _clean(value):
@@ -212,7 +232,8 @@ def episode(path, index):
             )
             begin, end = 0.0, count / fps
         if (path / relative).is_file():
-            videos[key] = {"file": relative, "from": begin, "to": end}
+            videos[key] = {"file": relative, "from": begin, "to": end,
+                           "preview": _video_height(info["features"][key]) > PREVIEW_HEIGHT}
     return {"index": index, "fps": fps, "length": count, "rows": rows, "videos": videos}
 
 
@@ -222,6 +243,87 @@ def video_file(path, relative):
     if file.suffix != ".mp4" or path not in file.parents or not file.is_file():
         raise ValueError("视频文件不存在")
     return file
+
+
+PREVIEW_HEIGHT = 540
+
+
+class Previews:
+    """One episode of a large video, re-encoded small for playback.
+
+    Exported heads are 1080p, CRF 18, a keyframe every 2 frames (~25 Mbit/s),
+    and an episode plays up to six cameras at once: more than Wi-Fi delivers,
+    so the page's clock ran on while the videos stalled. A preview is the
+    episode alone, at most 540 px high, a keyframe a second (~1 Mbit/s), and
+    starts at 0. Made on first request (about a second for 30 s of 1080p),
+    kept under ``root`` up to ``limit`` bytes, oldest used dropped first."""
+
+    def __init__(self, root, limit=3 * 1024**3, workers=6):
+        self.root, self.limit = Path(root), limit
+        self.slots = threading.Semaphore(workers)
+        self.lock = threading.Lock()
+        self.making = {}   # key -> lock held while that preview is made
+
+    def get(self, file, start, end, fps):
+        file, start, end = Path(file), float(start), float(end)
+        if not end > start:
+            raise ValueError("预览时间段为空")
+        stat = file.stat()
+        key = hashlib.sha1(
+            f"{file}|{stat.st_mtime_ns}|{stat.st_size}|{start:.4f}|{end:.4f}|{PREVIEW_HEIGHT}".encode()
+        ).hexdigest()[:24]
+        out = self.root / f"{key}.mp4"
+        with self.lock:
+            making = self.making.setdefault(key, threading.Lock())
+        with making:
+            if out.is_file():
+                os.utime(out)   # recently used: kept longest
+                return out
+            with self.slots:
+                self._encode(file, start, end, float(fps), out)
+        with self.lock:
+            self.making.pop(key, None)
+        self._prune(keep=out)
+        return out
+
+    def _encode(self, file, start, end, fps, out):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise ValueError("服务器上没有 ffmpeg，无法生成预览")
+        self.root.mkdir(parents=True, exist_ok=True)
+        part = out.with_suffix(".part.mp4")
+        # Half a frame early so float rounding cannot drop the episode's first
+        # frame; setpts then puts that frame at 0.
+        begin = max(0.0, start - 0.5 / fps)
+        result = subprocess.run(
+            [ffmpeg, "-v", "error", "-y", "-ss", f"{begin:.6f}", "-i", str(file),
+             "-t", f"{end - start:.6f}", "-map", "0:v:0", "-an", "-sn",
+             "-vf", f"setpts=PTS-STARTPTS,scale=-2:'min({PREVIEW_HEIGHT},trunc(ih/2)*2)'",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", str(max(1, round(fps))),
+             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(part)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if result.returncode != 0 or not part.is_file():
+            part.unlink(missing_ok=True)
+            raise ValueError("生成预览失败：" + (result.stderr.strip().splitlines() or ["ffmpeg 出错"])[-1])
+        os.replace(part, out)
+
+    def _prune(self, keep):
+        files = []
+        for f in self.root.glob("*.mp4"):
+            if f.name.endswith(".part.mp4"):
+                continue
+            try:
+                files.append((f.stat().st_mtime, f.stat().st_size, f))
+            except OSError:
+                continue
+        total = sum(size for _, size, _ in files)
+        for _, size, f in sorted(files):
+            if total <= self.limit:
+                break
+            if f != keep:
+                f.unlink(missing_ok=True)
+                total -= size
 
 
 class FrameReader:

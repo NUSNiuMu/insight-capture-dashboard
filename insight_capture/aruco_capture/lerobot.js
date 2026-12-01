@@ -36,7 +36,8 @@ const ARM_CURVES = [
   { index: 12, label: "右 z", color: "#f3c46b", dash: [4, 3] },
 ];
 const PALETTE = ["#83abff", "#ffb77d", "#7cd8b2", "#ff9b9b", "#f3c46b", "#69cde4"];
-const DRIFT_S = 0.08;
+// A playing video further than this from the page clock is moved to it.
+const DRIFT_S = 0.15;
 
 export class LerobotPlayer {
   constructor(notice) {
@@ -67,6 +68,18 @@ export class LerobotPlayer {
       this.picker.show(typed || this.dataset?.path || "");
     };
     $("lrFilter").oninput = () => this.renderEpisodes();
+    // 播完接着放下一个: on unless the viewer turned it off (remembered).
+    try {
+      $("lrAutoNext").checked = localStorage.getItem("lerobot.autoNext") !== "0";
+    } catch {
+      $("lrAutoNext").checked = true;
+    }
+    $("lrAutoNext").onchange = () => {
+      try {
+        localStorage.setItem("lerobot.autoNext", $("lrAutoNext").checked ? "1" : "0");
+      } catch {}
+      if ($("lrAutoNext").checked) this.prepareNext();
+    };
     $("lrPlay").onclick = () => this.toggle();
     $("lrPrev").onclick = () => this.step(-1);
     $("lrNext").onclick = () => this.step(1);
@@ -217,6 +230,29 @@ export class LerobotPlayer {
     this.renderInfo();
     this.seek(0);
     if (play) this.play();
+    this.prepareNext();
+  }
+  // With 播完接着放下一个 on, have the server make the next episode's
+  // previews while this one plays, so the switch does not wait for them.
+  async prepareNext() {
+    if (!$("lrAutoNext").checked || !this.episode) return;
+    const list = this.filtered(),
+      next = list[list.findIndex((e) => e.index === this.episode.index) + 1];
+    if (!next) return;
+    const source = this.source,
+      token = this.token;
+    try {
+      const episode = await api(`/api/lerobot/episode?path=${encodeURIComponent(source)}&index=${next.index}`);
+      for (const info of Object.values(episode.videos)) {
+        if (!info.preview || token !== this.token) continue;
+        await fetch(
+          `/api/lerobot/preview?path=${encodeURIComponent(source)}&file=${encodeURIComponent(info.file)}` +
+            `&from=${info.from}&to=${info.to}&fps=${episode.fps}&prepare=1`,
+        );
+      }
+    } catch {
+      /* Only a head start: the next episode still makes its own previews. */
+    }
   }
   buildVideos() {
     const wrap = $("lrVideos");
@@ -232,10 +268,13 @@ export class LerobotPlayer {
     wrap.replaceChildren();
     // Head-camera views (head_view, subtask_end_head_view…) lead, side by side
     // in one row; a single head view takes the whole row. Wrist views follow.
+    // The head camera itself comes first, then head_view, subtask_end_head….
     const isHead = ([key]) => /head/i.test(key.replace(/^observation\.images\./, ""));
+    const plainHead = ([key]) => /^head$/i.test(key.replace(/^observation\.images\./, ""));
     const all = Object.entries(this.episode.videos),
-      entries = [...all.filter(isHead), ...all.filter((e) => !isHead(e))],
-      heads = all.filter(isHead).length;
+      headViews = all.filter(isHead).sort((a, b) => plainHead(b) - plainHead(a)),
+      entries = [...headViews, ...all.filter((e) => !isHead(e))],
+      heads = headViews.length;
     wrap.classList.toggle("single", entries.length === 1);
     wrap.classList.toggle("pair", entries.length === 2);
     wrap.classList.toggle("lead", heads === 1 && entries.length > 2);
@@ -271,14 +310,36 @@ export class LerobotPlayer {
         // Metadata only: the files are hundreds of MB (many episodes each);
         // the frames shown are fetched by range when the player seeks there.
         video.preload = "metadata";
-        video.dataset.from = info.from;
-        video.dataset.to = info.to;
-        video.src =
-          `/api/lerobot/video?path=${encodeURIComponent(this.source)}&file=${encodeURIComponent(info.file)}`;
+        const file = `path=${encodeURIComponent(this.source)}&file=${encodeURIComponent(info.file)}`;
+        // The original file: the episode sits at [from, to] in it.
+        const original = () => {
+          video.dataset.from = info.from;
+          video.dataset.to = info.to;
+          video.src = `/api/lerobot/video?${file}`;
+          rate.textContent = name;
+        };
+        if (info.preview) {
+          // Large video (1080p heads, raw wrist views): the server cuts this
+          // episode out and re-encodes it small, starting at 0. The original
+          // is too much for Wi-Fi with several cameras playing at once.
+          video.dataset.from = 0;
+          video.dataset.to = info.to - info.from;
+          video.dataset.preview = "1";
+          video.src =
+            `/api/lerobot/preview?${file}&from=${info.from}&to=${info.to}&fps=${this.episode.fps}`;
+          rate.textContent = `${name} · 预览画质`;
+        } else original();
         video.addEventListener("loadedmetadata", () => this.place(video, this.frame), { once: true });
         video.onerror = () => {
           video.removeAttribute("src");
           video.load();
+          // No preview (no ffmpeg, odd file): the original, then server frames.
+          if (video.dataset.preview) {
+            delete video.dataset.preview;
+            original();
+            video.addEventListener("loadedmetadata", () => this.place(video, this.frame), { once: true });
+            return;
+          }
           toFrames();
         };
         box.append(video);
@@ -289,8 +350,10 @@ export class LerobotPlayer {
     }
     if (!entries.length) wrap.append(el("div", "这个 episode 没有视频文件", "empty-state"));
     // A player still without a picture after 5 s (stalled download, slow
-    // network) switches to frames decoded on the server instead of staying black.
+    // network) switches to frames decoded on the server instead of staying
+    // black; 20 s when a preview is being made first.
     const episode = this.episode;
+    const wait = cards.some(({ video }) => video.dataset.preview) ? 20000 : 5000;
     this.videoWatch = setTimeout(() => {
       if (this.episode !== episode) return;
       for (const { video, toFrames } of cards)
@@ -300,7 +363,7 @@ export class LerobotPlayer {
           video.load();
           toFrames();
         }
-    }, 5000);
+    }, wait);
   }
   // One request in flight per frame-by-frame camera; when it lands, ask for
   // the frame the clock has reached by then (frames in between are skipped).
@@ -406,7 +469,8 @@ export class LerobotPlayer {
     $("lrSeek").value = this.frame;
     for (const item of this.framed || []) this.requestFrame(item, this.frame);
     $("lrTime").textContent =
-      `${clock(this.frame / ep.fps)} / ${clock((ep.length - 1) / ep.fps)} · 第 ${this.frame + 1} / ${ep.length} 帧`;
+      `${clock(this.frame / ep.fps)} / ${clock((ep.length - 1) / ep.fps)} · 第 ${this.frame + 1} / ${ep.length} 帧` +
+      (this.waiting ? " · 视频缓冲中…" : "");
     this.scene?.cursor(this.trajectory?.[this.frame] || null);
     this.renderState(row);
     this.drawChart();
@@ -508,18 +572,46 @@ export class LerobotPlayer {
     if (!this.episode) return;
     if (this.frame >= this.episode.length - 1) this.seek(0);
     this.playing = true;
+    this.waiting = false;
     $("lrPlay").textContent = "❚❚ 暂停";
-    const started = performance.now(),
-      from = this.frame,
-      fps = this.episode.fps,
+    const fps = this.episode.fps,
       run = this.token;
+    let seconds = this.frame / fps,
+      last = performance.now();
     for (const v of this.videos()) {
+      v.preload = "auto"; // keep buffering ahead while playing
       v.playbackRate = this.speed();
       v.play().catch(() => {});
     }
     const tick = () => {
       if (!this.playing || run !== this.token) return;
-      const frame = from + ((performance.now() - started) / 1000) * fps * this.speed();
+      const now = performance.now(),
+        videos = this.videos();
+      // A camera that ran out of data holds the clock, and the other cameras
+      // wait with it, until it can go on. Pulling it to the clock instead
+      // (as before) threw its buffer away each time: smooth trajectory,
+      // videos jumping.
+      const starved = videos.filter(
+        (v) => !v.ended && (v.seeking || v.readyState < 3) && v.currentTime < Number(v.dataset.to) - 0.05,
+      );
+      if (starved.length) {
+        if (!this.waiting) {
+          this.waiting = true;
+          for (const v of videos) if (!starved.includes(v)) v.pause();
+        }
+      } else {
+        if (this.waiting) {
+          this.waiting = false;
+          for (const v of videos) {
+            const want = Number(v.dataset.from) + seconds;
+            if (Math.abs(v.currentTime - want) > DRIFT_S) v.currentTime = want;
+            v.play().catch(() => {});
+          }
+        }
+        seconds += ((now - last) / 1000) * this.speed();
+      }
+      last = now;
+      const frame = seconds * fps;
       if (frame >= this.episode.length - 1) {
         this.seek(this.episode.length - 1);
         this.pause();
@@ -527,12 +619,12 @@ export class LerobotPlayer {
         return;
       }
       this.frame = Math.floor(frame);
-      // The page clock leads; a video that drifts is pulled back to it.
-      const t = frame / fps;
-      for (const v of this.videos()) {
-        const want = Number(v.dataset.from) + t;
-        if (v.readyState >= 2 && Math.abs(v.currentTime - want) > DRIFT_S) v.currentTime = want;
-      }
+      // The page clock leads; a playing video that drifts is moved to it.
+      if (!this.waiting)
+        for (const v of videos) {
+          const want = Number(v.dataset.from) + seconds;
+          if (!v.seeking && v.readyState >= 3 && Math.abs(v.currentTime - want) > DRIFT_S) v.currentTime = want;
+        }
       this.renderFrame();
       this.raf = requestAnimationFrame(tick);
     };
@@ -540,6 +632,7 @@ export class LerobotPlayer {
   }
   pause() {
     this.playing = false;
+    this.waiting = false;
     cancelAnimationFrame(this.raf);
     $("lrPlay").textContent = "▶ 播放";
     for (const v of this.videos()) v.pause();

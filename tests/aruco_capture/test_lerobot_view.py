@@ -1,7 +1,13 @@
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+import cv2
+import numpy as np
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -100,6 +106,59 @@ class LerobotViewTests(unittest.TestCase):
                 lerobot_view.video_file(root, "../secret.mp4")
             with self.assertRaises(ValueError):
                 lerobot_view.video_file(root, "meta/info.json")
+
+
+class PreviewTests(unittest.TestCase):
+    def test_only_large_videos_get_a_preview(self):
+        self.assertEqual(lerobot_view._video_height({"shape": [1088, 1920, 3]}), 1088)
+        self.assertEqual(lerobot_view._video_height({"shape": [3, 720, 1280]}), 720)
+        self.assertEqual(lerobot_view._video_height({"info": {"video.height": 480}, "shape": [9, 9, 3]}), 480)
+        self.assertEqual(lerobot_view._video_height({"shape": [3, 224, 224], "names": ["channels", "height", "width"]}), 224)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ds"
+            write_v3(root)
+            info = json.loads((root / "meta/info.json").read_text())
+            info["features"]["observation.images.head"]["shape"] = [1088, 1920, 3]
+            (root / "meta/info.json").write_text(json.dumps(info))
+            self.assertTrue(lerobot_view.episode(root, 0)["videos"]["observation.images.head"]["preview"])
+            write_v3(Path(tmp) / "small")
+            self.assertFalse(lerobot_view.episode(Path(tmp) / "small", 0)["videos"]["observation.images.head"]["preview"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_preview_starts_at_the_episode_and_is_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            # Frame k is grey level 4k, 1080p, keyframe every 2 frames like the exports.
+            source = tmp / "head.mp4"
+            frames = b"".join(np.full((1088, 1920), 4 * k, np.uint8).tobytes() for k in range(60))
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1920x1088",
+                            "-r", "30", "-i", "pipe:0", "-c:v", "libx264", "-g", "2", "-crf", "10",
+                            "-pix_fmt", "yuv420p", str(source)], input=frames, check=True)
+            previews = lerobot_view.Previews(tmp / "cache")
+            out = previews.get(source, 20 / 30, 50 / 30, 30)
+            video = cv2.VideoCapture(str(out))
+            levels = []
+            while True:
+                ok, image = video.read()
+                if not ok:
+                    break
+                levels.append(float(image.mean()))
+                height = image.shape[0]
+            video.release()
+            self.assertEqual(height, lerobot_view.PREVIEW_HEIGHT)
+            self.assertEqual(len(levels), 30)
+            self.assertAlmostEqual(levels[0], 80, delta=3)    # frame 20 comes first
+            self.assertAlmostEqual(levels[-1], 196, delta=3)  # frame 49 last
+            self.assertEqual(previews.get(source, 20 / 30, 50 / 30, 30), out)   # cached, not re-made
+            self.assertEqual(len(list((tmp / "cache").glob("*.mp4"))), 1)
+            # Over the limit: the least recently used preview goes.
+            os.utime(out, (1, 1))
+            previews.limit = out.stat().st_size
+            other = previews.get(source, 0, 10 / 30, 30)
+            self.assertTrue(other.is_file())
+            self.assertFalse(out.exists())
+            with self.assertRaises(ValueError):
+                previews.get(source, 1, 1, 30)
 
 
 if __name__ == "__main__":
