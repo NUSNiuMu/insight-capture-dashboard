@@ -120,10 +120,6 @@
           <p id="contextHint">检查视频、定位和开合度，准备一次完整采集。</p>
           <div class="legend">
             <span
-              class="device-profile"
-              title="用哪一套设备：本机直连（Insight9、相机和编码器接在这台电脑上）或 RDK X5 采集板（设备接在板子上，由板子录制）。切换会重启采集服务，约 10 秒；录制中不能切换"
-              ><label for="deviceProfile">设备</label><select id="deviceProfile"></select></span
-            ><span
               class="mode-toggle"
               role="group"
               aria-label="采集方式"
@@ -132,6 +128,10 @@
               ><button type="button" data-capture-mode="teleop">遥操作</button></span
             ><span><i class="left-color"></i>左手</span
             ><span><i class="right-color"></i>右手</span
+            ><span
+                class="vio-toggle record-mode"
+                title="分离式：RDK 板子接设备并录到它的 TF 卡上，这台电脑做检测和解算，停止后录制自动拷过来。一体式：设备直接接这台电脑，检测、解算和录制都在这台电脑上。点按钮切换，工作台会重启（约 10 秒），录制中不能切换"
+              >录制方式<button id="recordMode" type="button" class="quiet" disabled>…</button></span
             ><span class="sample-rate"
               ><label for="sampleRate">采样</label
               ><input id="sampleRate" type="number" min="1" max="120" step="1" />Hz</span

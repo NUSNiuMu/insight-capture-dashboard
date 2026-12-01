@@ -102,7 +102,11 @@ let mode = "capture",
   labelsFor = "",
   labelSave = { timer: null, version: 0, saved: 0, busy: false, again: false, state: "", error: "" },
   tableSaveTimer = null,
-  qualityTimer = null;
+  qualityTimer = null,
+  // The recording-mode switch while the workbench restarts into the new mode:
+  // {target, since, down} (down: the service was seen gone, i.e. restarting).
+  modeSwitch = null,
+  modeNoteShown = false;
 const CJK = /[㐀-鿿]/;
 const scene = new Trajectory($("scene"), $("sceneEmpty"));
 const lerobot = new LerobotPlayer(notice);
@@ -258,7 +262,7 @@ function updateControls() {
   $("start").hidden = active;
   $("stop").hidden = !active;
   $("start").disabled =
-    actionBusy || exportBusy || !status || status?.reconfiguring;
+    actionBusy || exportBusy || !status || status?.reconfiguring || !!modeSwitch;
   $("stop").disabled = actionBusy;
   $("play").disabled = !review;
   for (const id of ["prevFrame", "nextFrame", "qc", "save", "add", "autoSegment", "splitPart", "moveBoundary"])
@@ -823,6 +827,71 @@ function syncTracking(s, requested) {
       : "红外双目";
   }
 }
+// 录制方式: 分离式 (split) — the RDK X5 board records onto its TF card and this
+// computer detects and solves; 一体式 (integrated) — the devices hang off this
+// computer, which does everything. Switching restarts the workbench (app.py), so
+// the page waits for the service to come back and then reloads.
+const RECORD_MODES = {
+  split: {
+    label: "分离式",
+    detail: "RDK 板子接设备并录到它的 TF 卡上，这台电脑做检测和解算，停止后录制自动拷过来",
+  },
+  integrated: { label: "一体式", detail: "设备直接接这台电脑，检测、解算和录制都在这台电脑上" },
+};
+function syncRecordMode(s) {
+  const button = $("recordMode");
+  if (modeSwitch) {
+    if (s && (modeSwitch.down || s.record_mode === modeSwitch.target)) {
+      location.reload();
+      return;
+    }
+    if (performance.now() - modeSwitch.since < 120000) {
+      button.textContent = `切换到${RECORD_MODES[modeSwitch.target].label}…`;
+      button.disabled = true;
+      return;
+    }
+    notice(
+      `工作台 2 分钟内没有重新起来：看一下日志（docker compose -f deploy/aruco/compose.yml logs --tail=100）`,
+      true,
+    );
+    modeSwitch = null;
+  }
+  const current = RECORD_MODES[s?.record_mode];
+  button.disabled = !current || !!s.recording || !!s.edge?.record?.recording;
+  if (!current) return;
+  const other = RECORD_MODES[s.record_mode === "split" ? "integrated" : "split"];
+  button.textContent = current.label;
+  button.title = `现在是${current.label}录制：${current.detail}。点击切换到${other.label}录制（工作台会重启，约 10 秒）`;
+  if (s.record_mode_note && !modeNoteShown) {
+    modeNoteShown = true;
+    const failed = RECORD_MODES[s.record_mode_note.mode]?.label || s.record_mode_note.mode;
+    notice(`上次切换到${failed}录制没有启动起来（${s.record_mode_note.error}），已改回${current.label}录制`, true);
+  }
+}
+$("recordMode").addEventListener("click", async () => {
+  const s = status;
+  if (!s?.record_mode || modeSwitch) return;
+  const target = s.record_mode === "split" ? "integrated" : "split";
+  const question =
+    target === "integrated"
+      ? "切换到一体式录制？\n\nInsight9、鱼眼相机和编码器要直接接到这台电脑上，检测、解算和录制都在这台电脑上。" +
+        "第一次切过来要在「设备连接与端口」里扫描、绑定一次这台电脑上的设备，之后来回切换各自记住。\n\n工作台会重启，约 10 秒。"
+      : `切换到分离式录制？\n\n设备接到 RDK 板子（${s.record_board}）上，板子把数据录到它的 TF 卡里，这台电脑做检测和解算，` +
+        "停止录制后录制自动拷过来。\n\n工作台会重启，约 10 秒。";
+  if (!confirm(question)) return;
+  const button = $("recordMode");
+  button.disabled = true;
+  try {
+    await api("/api/record-mode", "POST", { mode: target });
+    modeSwitch = { target, since: performance.now(), down: false };
+    notice(`正在切换到${RECORD_MODES[target].label}录制，工作台重启中…`);
+    syncRecordMode(null);
+    updateControls();
+  } catch (e) {
+    notice(e.message, true);
+    button.disabled = false;
+  }
+});
 async function pollStatus() {
   const started = performance.now();
   try {
@@ -853,18 +922,14 @@ async function pollStatus() {
     if (document.activeElement !== $("vioEnabled")) $("vioEnabled").checked = s.vio_enabled;
     $("vioEnabled").disabled = !!s.recording;
     $("vioEnabled").parentElement.hidden = s.capture_mode === "teleop";
-    for (const b of document.querySelectorAll("[data-capture-mode]")) {
+    for (const b of document.querySelectorAll("button[data-capture-mode]")) {
       b.setAttribute("aria-pressed", String(b.dataset.captureMode === s.capture_mode));
       b.disabled = !!s.recording;
     }
     syncRecordName(s);
     followRecordEvent(s.record_event);
-    if (profileList && s.device_profile && s.device_profile !== profileList.active)
-      // Back after a switch (or another page switched): the new list and label.
-      loadProfiles().then(() =>
-        notice(`已切换到「${$("deviceProfile").selectedOptions[0]?.textContent || s.device_profile}」`),
-      );
-    else $("deviceProfile").disabled = !!s.recording || !!s.edge?.record?.recording;
+    // 分离式: no robot next to this host, so no 遥操作 (CSS hides its button).
+    document.body.dataset.edge = s.record_mode === "split" ? "1" : "0";
     $("poseSourceNote").innerHTML =
       s.capture_mode === "teleop"
         ? "遥操作 · 直读机械臂控制器<br />公共坐标系 W（指尖 168 mm）"
@@ -876,6 +941,7 @@ async function pollStatus() {
     $("tableMarker").disabled = recordingNow || tableEdit.pending || !!table.problem;
     $("tableCalibrate").disabled = !table.enabled || recordingNow;
     syncTracking(s, requested);
+    syncRecordMode(s);
     readiness(s);
     devicePanel.update(s);
     insightPanel(s);
@@ -923,6 +989,8 @@ async function pollStatus() {
   } catch (e) {
     console.warn("status poll failed:", e);
     status = null;
+    if (modeSwitch) modeSwitch.down = true;
+    syncRecordMode(null);
     devicePanel.update(null);
     insightPanel(null);
     $("connection").textContent = "服务连接中断";
@@ -1083,7 +1151,7 @@ function changeMode() {
   playing = false;
   updatePlay();
   frameVersion++;
-  document.querySelectorAll("[data-mode]").forEach((a) => {
+  document.querySelectorAll("a[data-mode]").forEach((a) => {
     if (a.dataset.mode === mode) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
@@ -2629,14 +2697,14 @@ function labelMode() {
 }
 function setLabelMode(value, remember = true) {
   document.body.dataset.labelMode = value;
-  for (const b of document.querySelectorAll("[data-label-mode]"))
+  for (const b of document.querySelectorAll("button[data-label-mode]"))
     b.setAttribute("aria-pressed", String(b.dataset.labelMode === value));
   if (remember)
     try {
       localStorage.setItem(LABEL_MODE_KEY, value);
     } catch {}
 }
-for (const b of document.querySelectorAll("[data-label-mode]"))
+for (const b of document.querySelectorAll("button[data-label-mode]"))
   b.addEventListener("click", () => {
     const target = b.dataset.labelMode;
     if (target === labelMode()) return;
@@ -3685,44 +3753,6 @@ $("vioEnabled").addEventListener("change", async () => {
     if (status) input.checked = status.vio_enabled;
   }
 });
-// 设备 (profiles.py): this host's own devices or the RDK X5 board. The device
-// layer (ROS here, or the board link) is chosen at start, so switching
-// restarts the service; the status poll notices when it is back.
-let profileList = null;
-async function loadProfiles() {
-  try {
-    profileList = await api("/api/profiles");
-  } catch {
-    return;
-  }
-  const select = $("deviceProfile"),
-    active = profileList.profiles.find((p) => p.id === profileList.active);
-  select.replaceChildren(...profileList.profiles.map((p) => new Option(p.label, p.id)));
-  select.value = profileList.active;
-  select.disabled = !!status?.recording;
-  select.parentElement.hidden = profileList.profiles.length < 2;
-  document.body.dataset.edge = active?.edge ? "1" : "0";
-}
-$("deviceProfile").addEventListener("change", async () => {
-  const select = $("deviceProfile"),
-    target = select.value,
-    active = profileList?.active,
-    label = select.selectedOptions[0]?.textContent || target;
-  if (target === active) return;
-  if (!window.confirm(`切换到「${label}」？采集服务会重启（约 10 秒），实时画面暂时中断。`)) {
-    select.value = active;
-    return;
-  }
-  select.disabled = true;
-  try {
-    await api("/api/profiles", "POST", { profile: target });
-    notice(`正在切换到「${label}」，采集服务重启中…`);
-  } catch (e) {
-    notice(e.message, true);
-    select.value = active;
-    select.disabled = false;
-  }
-});
 let recordNameSynced = false;
 function syncRecordName(s) {
   // The server keeps the name for recordings started from the controller.
@@ -3745,7 +3775,7 @@ async function pushRecordName() {
   }
 }
 $("recordName").addEventListener("change", pushRecordName);
-for (const b of document.querySelectorAll("[data-capture-mode]"))
+for (const b of document.querySelectorAll("button[data-capture-mode]"))
   b.addEventListener("click", async () => {
     const target = b.dataset.captureMode;
     if (status?.capture_mode === target) return;
@@ -4938,7 +4968,6 @@ document.addEventListener("keyup", (e) => {
 });
 armCards();
 changeMode();
-loadProfiles();
 pollStatus();
 pollLive();
 renderReplay();

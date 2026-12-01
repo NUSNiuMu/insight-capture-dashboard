@@ -1,6 +1,6 @@
 {
-  "_label": "RDK X5 采集板",
-  "_comment": "Laid over capture.json when 设备 is RDK X5 采集板 (profiles.py): Insight9, the fisheye cameras and the encoders hang off the RDK X5 board, which records them (edge); its Insight9 publishes under /c1. From shimingliang's lsm/StereoCapture capture.json.",
+  "_label": "分离式（RDK X5 采集板）",
+  "_comment": "Laid over capture.json in 分离式 recording (capture.py, profiles.py): Insight9, the fisheye cameras and the encoders hang off the RDK X5 board, which records them (edge); its Insight9 publishes under /c1. Only the keys that differ from this host's own setup (一体式). From shimingliang's lsm/StereoCapture capture.json.",
   "edge": {
     "host": "192.168.127.10",
     "port": 8765

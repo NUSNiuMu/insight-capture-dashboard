@@ -73,14 +73,16 @@ python3 -m insight_capture.aruco_capture.app --config config/devices/x86-aruco/c
 
 依赖见 `deploy/aruco/Dockerfile`。镜像使用 ROS Humble/Ubuntu 22.04 的多架构基础镜像，不包含 Jetson、TensorRT、模型权重或浏览器。相机发现使用 host 网络；设备须与主机网络互通，`ros_domain_id` 须与 Insight9 一致。
 
-## 设备切换（本机直连 / RDK X5 采集板）
+## 录制方式：分离式 / 一体式
 
-“实时采集”页右上的“设备”下拉框在两套设备之间切换（`profiles.py`）：
+- **分离式**：Insight9、鱼眼和编码器接在 RDK X5 板子上，板子把数据录到它的 TF 卡上（见下一节）；这台电脑负责检测、解算和可视化，停止录制后录制自动拷过来。
+- **一体式**：设备直接接这台电脑（或一块板子），检测、解算和录制都在这里。
 
-- **本机直连**：`config/devices/x86-aruco/capture.json` 本身，Insight9、USB 相机和编码器接在运行工作台的这台电脑上（229 现在的接法），经 ROS / V4L2 读取，本机录制；遥操作采集只在这一套下可用。
-- **RDK X5 采集板**：`config/devices/x86-aruco/profiles/rdk_x5.json` 叠加在 `capture.json` 上（只写和本机不同的键：`edge` 板子地址、`/c1` 的 Insight9 话题、帧率、鱼眼相机与曝光、`table_marker` 等，对象逐键合并，其余整体替换；cube 几何等共用）。设备接在板子上，由板子录制（见下一节）。
+实时页上方「录制方式」按钮一键切换。录制、导出、离线重算、静止检测 / 预标注、从板子拷贝录制都不在进行时才能切。切换会重启工作台：同一个进程原地重启，Docker 容器不用动，约几秒到十几秒，页面等它起来后自动刷新。选择存在 `outputs/aruco-capture/_record_mode.json`，优先于 capture.json：capture.json 有 `edge` 时默认分离式，板子地址也取自这里，没有就用 `192.168.127.10:8765`。
 
-切换时先检查没有在录制、导出或离线重算，记下选择（`outputs/aruco-capture/_profile.json`），然后服务正常关闭（释放相机、编码器和 ROS）并用新配置原地重启，约 10 秒，页面自动重连。两套设备的端口绑定和页面设置分开存（本机 `_devices.json`，板子 `_devices.rdk_x5.json`），来回切换不会互相覆盖。在 `profiles/` 下再放一个 JSON（带 `_label`）就多一个选项。接口：`GET /api/profiles`（可选设备与当前设备）、`POST /api/profiles {"profile": "rdk_x5"}`。
+两种方式的设备接在不同的机器上，设备绑定（`rgb`、`serial`，含每路相机的曝光）各存一份：切换时当前方式的存进 `_record_mode.json`，切回来时恢复。第一次切到某种方式时沿用当前的绑定，在「设备连接与端口」里扫描、重新绑定一次即可；采样率、VIO、定位方式和桌面坐标系两种方式共用。新的方式起不来时（比如一体式下 ROS 初始化失败）自动改回原来的方式，页面上说明原因。
+
+两种方式的设备不一定是同一套：229 本机接的 Insight9 发 `/base_insight9` 的话题，RDK 板子上的 Insight9 发 `/c1` 的，帧率、鱼眼相机也不同。所以 `capture.json` 只描述这台电脑自己的设备（一体式），分离式另有 `config/devices/x86-aruco/profiles/split.json`：只写和一体式不同的键（`edge` 板子地址、`/c1` 的 Insight9 话题、帧率、鱼眼相机与曝光、`table_marker`、`dds_interfaces` 等），分离式启动时叠加在 `capture.json` 上（`profiles.py`：对象逐键合并，其余整体替换；cube 几何等共用）。没有这个文件时分离式直接用 `capture.json`。遥操作采集只在一体式下可用（机械臂接在这台电脑边上），分离式下不显示「遥操作」按钮。
 
 ## RDK X5 采集板模式（edge）
 
@@ -478,7 +480,7 @@ v2.1 的文件名就是 episode 编号，所以删除某条录制时除了删掉
 
 `insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`marvin.py` 旁路直读 Marvin 控制器（关节、夹爪、指尖正解），`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
 
-另有（RDK X5 采集板与双目，合并自 lsm/StereoCapture）：`profiles.py` 设备配置切换，`edge.py` / `edge_agent.py` / `edge_ctl.py` / `ros_side.py` 采集板模式，`stereo_pose.py` 红外双目定位，`table_marker.py` 桌面坐标系，`subtask_table.py` 快速子任务表，`encoder_line.py` 编码器串口行读取。
+另有（RDK X5 采集板与双目，合并自 lsm/StereoCapture）：`profiles.py` 分离式的板子配置叠加，`edge.py` / `edge_agent.py` / `edge_ctl.py` / `ros_side.py` 采集板模式，`stereo_pose.py` 红外双目定位，`table_marker.py` 桌面坐标系，`subtask_table.py` 快速子任务表，`encoder_line.py` 编码器串口行读取。
 
 ## 界面设计参考
 

@@ -387,6 +387,16 @@ main {
   opacity: 0.5;
   cursor: not-allowed;
 }
+.record-mode button {
+  margin-left: 6px;
+  padding: 2px 10px;
+  border-color: #3a5675;
+  font-weight: 600;
+}
+.record-mode button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
 .readiness {
   display: flex;
   gap: 8px;
@@ -3342,16 +3352,6 @@ body[data-label-mode="quick"] .label-segments {
 .label-mode {
   margin-right: 10px;
 }
-/* 设备: this host's devices or the RDK X5 board (profiles.py). */
-.device-profile {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.device-profile select {
-  padding: 3px 6px;
-  font-size: 12px;
-}
 /* 遥操作: poses come from the robot, so the UMI-only switches go; and a board
    setup has no robot next to it. */
 body[data-mode="capture"][data-capture-mode="teleop"] .umi-only,
@@ -3361,7 +3361,7 @@ body[data-edge="1"] [data-capture-mode="teleop"] {
 /* The live-capture settings belong to 实时采集; the other pages keep only the
    hand colours (with the board / stereo controls the row no longer fits
    between the two drawers). */
-body:not([data-mode="capture"]) .legend > :is(.device-profile, .mode-toggle, .sample-rate, .vio-toggle, #tableCalibrate) {
+body:not([data-mode="capture"]) .legend > :is(.mode-toggle, .sample-rate, .vio-toggle, #tableCalibrate) {
   display: none;
 }
 .legend {
