@@ -1,4 +1,20 @@
-"""Uniform-grid QC and strict contiguous LeRobot v3 export."""
+"""Uniform-grid QC and strict contiguous LeRobot export (v3.0, or v2.1 per dataset folder).
+
+segments.json lists what was labelled; only frames inside a segment are ever
+exported. The review page's subtask keys (子任务标注: space at an episode's
+start, a digit at each next node) save one segment per episode, several per
+recording when it holds several takes, each also carrying its nodes,
+
+    {"start_s": 7.05, "end_s": 18.0, "task": "fold the towel", "hands": "both",
+     "subtasks": [{"end_s": 12.3, "index": 1, "text": "flatten it"},
+                  {"end_s": 18.0, "index": 2, "text": "fold the left side in"}]}
+
+and is exported as one episode (invalid frames inside it interpolated, see
+fill_invalid), each frame prompted with the text of the subtask it falls in: [previous node, its
+node), a node's own frame opening the next subtask (frame_spans). The
+segment's task goes to the episode's parent_task, its subtasks to
+subtask_spans. A segment without subtasks prompts every frame with its task.
+"""
 
 import fcntl
 import json
@@ -13,6 +29,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from scipy.spatial.transform import Rotation, Slerp
 
 from insight_capture.postprocess.datasets.lerobot import (
     ARM_STATE_NAMES,
@@ -26,6 +43,25 @@ from insight_capture.runtime.mapping.geometry import rotation_distance_deg
 from .capture import write_json
 from . import export_views, teleop
 from .pose_track import OFFLINE_DB, pose_settings, smooth_arm
+
+# LeRobot dataset formats export_to_dataset() writes; a dataset folder keeps
+# the one it was created with (meta/info.json codebase_version).
+LEROBOT_VERSIONS = ("v3.0", "v2.1")
+# LeRobot v2.1 file layout: one parquet and one mp4 per camera per episode.
+V21_CHUNKS_SIZE = 1000
+V21_DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
+V21_VIDEO_PATH = "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+# How exports treat invalid frames (export_runs, fill_invalid), as recorded
+# in meta/info.json and meta/manifest.json.
+ACTION_SEMANTICS = (
+    "next absolute TCP state; final observation omitted; invalid frames inside an "
+    "annotation are interpolated (valid.frame false); no action crosses an annotation boundary"
+)
+MISSING_VALUE_POLICY = "interpolate_inside_annotation_trim_invalid_edges"
+NOTHING_TO_EXPORT = (
+    "没有可导出片段：先标注任务，且每段标注范围内至少要有两帧视频、双臂位姿与开合度全部有效（相隔至少 2 帧），"
+    "中间的无效帧导出时会插值补上"
+)
 
 # Ported from the auto_pause episode splitter in
 # insight_capture/legacy/umi_zarr.py: a hand is "idle" once its linear,
@@ -175,15 +211,38 @@ def align(path, extras=None):
         by_stamp = {r[1]: k for k, r in enumerate(rows) if r[1]}
         indices = np.zeros(len(grid), int)
         fresh = np.zeros(len(grid), bool)
-        for i in np.flatnonzero(hf):
-            k = by_stamp.get(int(head_stamps[hi[i]]))
-            if k is not None:
-                indices[i], fresh[i] = k, True
-        if not by_stamp:
-            indices, fresh = nearest(
-                np.array([r[0] for r in rows]), reference, head_window, unique=True
-            )
-            fresh &= hf
+        # The option this session was recorded with (switchable on the page).
+        tracking = meta.get("tracking") or config.get("head", {}).get("tracking", "rgb")
+        stereo_live = (
+            track["source"] != "offline"
+            and tracking == "stereo"
+            and len(head_times) > 0
+        )
+        if stereo_live and by_stamp:
+            # Live stereo poses carry the infrared pair's stamp, not an RGB
+            # frame's (an offline recompute runs on the RGB frames and still
+            # pairs exactly). Both stamps come from the Insight9 clock, so each
+            # row's RGB frame takes the nearest pose by source stamp within the
+            # sync tolerance, and a pose is used for one row at most.
+            stamped = sorted(by_stamp.items())
+            pose_seconds = np.array([s for s, _ in stamped], float) / 1e9
+            pose_rows = np.array([k for _, k in stamped])
+            frame_seconds = head_stamps[hi].astype(float) / 1e9
+            frame_seconds[~hf] = np.nan
+            pi, pf = nearest(pose_seconds, frame_seconds, tolerance, unique=True)
+            pf &= hf
+            indices[pf] = pose_rows[pi[pf]]
+            fresh = pf
+        else:
+            for i in np.flatnonzero(hf):
+                k = by_stamp.get(int(head_stamps[hi[i]]))
+                if k is not None:
+                    indices[i], fresh[i] = k, True
+            if not by_stamp:
+                indices, fresh = nearest(
+                    np.array([r[0] for r in rows]), reference, head_window, unique=True
+                )
+                fresh &= hf
         poses = [json.loads(r[2]) for r in rows]
         reasons = {"left": [None] * len(grid), "right": [None] * len(grid)}
         robot = None
@@ -375,27 +434,131 @@ def intervals(mask, fps):
 
 
 def export_runs(grid, good, segments):
+    """One run of grid indices per labelled segment, never split: from its
+    first to its last frame where every stream is valid. Invalid frames in
+    between stay in the run and are interpolated on export (fill_invalid);
+    invalid frames at either edge have nothing on one side to interpolate
+    from, so the run starts / ends at the nearest valid frame. A run needs
+    at least 3 frames (2 training rows)."""
     runs = []
     for segment in segments:
         selected = np.flatnonzero(
             good & (grid >= segment["start_s"]) & (grid < segment["end_s"])
         )
-        for run in np.split(selected, np.flatnonzero(np.diff(selected) != 1) + 1):
-            if len(run) >= 3:
-                runs.append((run, segment_label(segment)))
+        if len(selected) and selected[-1] - selected[0] >= 2:
+            runs.append((np.arange(selected[0], selected[-1] + 1), segment_label(segment)))
     return runs
 
 
+def _invalid_masks(report, frames):
+    """Per-frame invalid masks of align()'s quality report (its missing
+    intervals are whole grid frames: [first / fps, end / fps])."""
+    fps = report["fps"]
+    masks = {}
+    for key, spans in report["missing_intervals"].items():
+        mask = np.zeros(frames, bool)
+        for a, b in spans:
+            mask[int(round(a * fps)) : int(round(b * fps))] = True
+        masks[key] = mask
+    return masks
+
+
+def _interpolate_arm(state, run, bad, offset):
+    """Fill one arm's pose (xyz + rotation rows 0-1) at run[bad] from its
+    valid frames: position linearly, rotation by slerp."""
+    ok, missing = run[~bad], run[bad]
+    for column in range(offset, offset + 3):
+        state[missing, column] = np.interp(missing, ok, state[ok, column])
+    rows = state[ok, offset + 3 : offset + 9].astype(np.float64).reshape(-1, 2, 3)
+    matrices = np.concatenate([rows, np.cross(rows[:, 0], rows[:, 1])[:, None]], 1)
+    rotation = Slerp(ok, Rotation.from_matrix(matrices))(missing).as_matrix()
+    state[missing, offset + 3 : offset + 9] = rotation[:, :2].reshape(-1, 6)
+
+
+def fill_invalid(grid, state, video, good, report, runs):
+    """Fill every invalid frame inside the export runs, so a labelled episode
+    is exported whole: each arm's position and gripper width are
+    interpolated linearly and its rotation by slerp, between that arm's
+    nearest valid frames before and after; a camera frame missing there
+    takes the nearest recorded frame of that camera (its `found` mask stays
+    as recorded, so goal frames are real ones). Both ends of a run are fully
+    valid (export_runs), so there is always something on each side.
+    Returns (state, video) copies with the frames filled; the frames that
+    were filled are ~good (exported as valid.frame false)."""
+    invalid = _invalid_masks(report, len(grid))
+    none = np.zeros(len(grid), bool)
+    state = state.copy()
+    video = {name: (rowids.copy(), found) for name, (rowids, found) in video.items()}
+    for run, _label in runs:
+        if good[run].all():
+            continue
+        for side, offset in (("left", 0), ("right", 10)):
+            pose = invalid.get(side + ".position", none)[run] | invalid.get(side + ".rotation", none)[run]
+            if pose.any():
+                _interpolate_arm(state, run, pose, offset)
+            gripper = invalid.get(side + ".gripper", none)[run]
+            if gripper.any():
+                state[run[gripper], offset + 9] = np.interp(
+                    run[gripper], run[~gripper], state[run[~gripper], offset + 9]
+                )
+        for rowids, found in video.values():
+            missing, have = run[~found[run]], run[found[run]]
+            if not len(missing):
+                continue
+            at = np.searchsorted(have, missing)
+            before, after = have[at - 1], have[np.minimum(at, len(have) - 1)]
+            rowids[missing] = rowids[np.where(missing - before <= after - missing, before, after)]
+    return state, video
+
+
 def segment_label(segment):
-    """Episode labels of a segment: free-form text plus optional action-table ids."""
+    """Episode labels of a segment: free-form text plus optional action-table
+    ids, and the subtask spans [{index, text, start_s, end_s}] of a segment
+    labelled with the subtask keys (empty otherwise)."""
+    start = float(segment["start_s"])
+    spans, previous = [], start
+    for mark in segment.get("subtasks") or []:
+        end = float(mark["end_s"])
+        spans.append(
+            {"index": int(mark.get("index", 0)), "text": str(mark["text"]).strip(), "start_s": previous, "end_s": end}
+        )
+        previous = end
     return {
         "task": segment["task"].strip(),
         "hands": segment.get("hands", "both"),
         "subtask": segment.get("subtask", "").strip(),
         "task_id": segment.get("task_id", "").strip(),
         "subtask_id": segment.get("subtask_id", "").strip(),
-        "start_s": float(segment["start_s"]),
+        "start_s": start,
         "end_s": float(segment["end_s"]),
+        "subtasks": spans,
+    }
+
+
+def frame_spans(label, times):
+    """The span each exported frame (its time in the recording) belongs to:
+    {index, text, start_s, end_s}. With subtasks, the one whose [start_s,
+    end_s) holds the frame (the frame on a node opens the next subtask);
+    otherwise the whole segment, prompted with its task."""
+    if not label["subtasks"]:
+        whole = {"index": 0, "text": label["task"], "start_s": label["start_s"], "end_s": label["end_s"]}
+        return [whole] * len(times)
+    ends = np.array([span["end_s"] for span in label["subtasks"]])
+    which = np.searchsorted(ends, np.asarray(times, float) + 1e-6, side="right")
+    return [label["subtasks"][k] for k in np.minimum(which, len(ends) - 1)]
+
+
+def _episode_labels(label, spans):
+    """(prompt per frame, episode row fields) of one exported run."""
+    texts = [span["text"] for span in spans]
+    used = list({id(span): span for span in spans}.values()) if label["subtasks"] else []
+    return texts, {
+        "tasks": list(dict.fromkeys(texts)),
+        "parent_task": label["task"],
+        "subtask_spans": json.dumps(
+            [{key: span[key] for key in ("index", "text", "start_s", "end_s")} for span in used],
+            ensure_ascii=False,
+        ),
     }
 
 
@@ -418,6 +581,23 @@ def validate_segments(segments, duration):
             raise ValueError("子任务须为文本，可留空")
         if not all(isinstance(item.get(k, ""), str) for k in ("task_id", "subtask_id")):
             raise ValueError("task_id / subtask_id 须为文本，可留空")
+        marks = item.get("subtasks")
+        if marks is not None:
+            if not isinstance(marks, list) or not marks:
+                raise ValueError("subtasks 须为非空列表")
+            last = start
+            for mark in marks:
+                if not isinstance(mark, dict) or not isinstance(mark.get("text"), str) or not mark["text"].strip():
+                    raise ValueError("每个子任务须有文本")
+                index = mark.get("index", 0)
+                if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+                    raise ValueError("子任务编号须为非负整数")
+                mark_end = float(mark.get("end_s", float("nan")))
+                if not (np.isfinite(mark_end) and last < mark_end <= end + 1e-6):
+                    raise ValueError("子任务节点须在片段内、按时间递增")
+                last = mark_end
+            if abs(last - end) > 1e-6:
+                raise ValueError("最后一个子任务节点须是片段终点")
         previous = end
 
 
@@ -563,7 +743,7 @@ def _capture_role(name):
     return name
 
 
-def _modality(video_names, views=None, joints=False):
+def _modality(video_names, views=None, tasks_file="meta/tasks.parquet", joints=False):
     """meta/modality.json for a fixed left+right session (offsets 0/10 into
     the 20-dim state, matching ARM_STATE_NAMES). Adapted from the merged
     UMI pipeline's ``_modality()`` in postprocess/datasets/lerobot.py, which
@@ -603,7 +783,7 @@ def _modality(video_names, views=None, joints=False):
             for name in video_names
         },
         "annotation": {
-            "task": {"original_key": "task_index", "metadata": "meta/tasks.parquet"}
+            "task": {"original_key": "task_index", "metadata": tasks_file}
         },
     }
 
@@ -699,13 +879,13 @@ def export(path):
     fps = report["fps"]
     runs = export_runs(grid, good, segments)
     if not runs:
-        raise ValueError(
-            "没有可导出片段：先标注任务，且每段至少连续 3 帧的视频、双臂位姿与开合度均有效"
-        )
+        raise ValueError(NOTHING_TO_EXPORT)
+    state, video = fill_invalid(grid, state, video, good, report, runs)
     destination = path / "lerobot"
     if destination.exists():
         raise ValueError("lerobot 已存在；请先移走旧导出目录后重试")
-    tasks = list(dict.fromkeys(label["task"] for _, label in runs))
+    run_spans = [frame_spans(label, grid[run[:-1]]) for run, label in runs]
+    tasks = list(dict.fromkeys(span["text"] for spans in run_spans for span in spans))
     features = {
         key: {
             "dtype": "float32",
@@ -731,6 +911,7 @@ def export(path):
             for episode, (run, label) in enumerate(runs):
                 indices, following = run[:-1], run[1:]
                 length = len(indices)
+                texts, labels = _episode_labels(label, run_spans[episode])
                 values = {
                     "observation.state": state[indices],
                     "action": state[following],
@@ -739,8 +920,8 @@ def export(path):
                     "frame_index": np.arange(length),
                     "episode_index": np.full(length, episode),
                     "index": np.arange(offset, offset + length),
-                    "task_index": np.full(length, tasks.index(label["task"])),
-                    "valid.frame": np.ones(length, dtype=bool),
+                    "task_index": np.array([tasks.index(text) for text in texts]),
+                    "valid.frame": good[indices],
                 }
                 (
                     values["observation.head_pose"],
@@ -752,7 +933,7 @@ def export(path):
                 row = {
                     "episode_index": episode,
                     "length": length,
-                    "tasks": [label["task"]],
+                    **labels,
                     "participating_hands": label["hands"],
                     "subtask": label["subtask"],
                     "task_id": label["task_id"],
@@ -830,7 +1011,7 @@ def export(path):
                 "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
                 "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
                 "features": features,
-                "action_semantics": "next absolute TCP state; final observation omitted; no action crosses a gap or annotation boundary",
+                "action_semantics": ACTION_SEMANTICS,
                 "coordinate_frame": "recording " + _coordinate_frame(meta),
                 "rotation_6d": "first two rotation matrix rows",
                 "gravity": {"frame": "head RGB camera", "units": "m/s^2", "reference_frame_gravity": GRAVITY_REFERENCE.tolist()},
@@ -873,7 +1054,7 @@ def export(path):
                 "action_semantics": "absolute_next_state",
                 "openpi_action_key": "action",
                 "lerobot_action_compatibility_key": "action",
-                "missing_value_policy": "strict_contiguous_valid_only",
+                "missing_value_policy": MISSING_VALUE_POLICY,
                 "final_action_policy": "final_frame_of_each_run_is_action_target_only_not_emitted_as_observation",
                 "gripper_semantics": "physical_jaw_width_m",
                 "pose_quality_gate": {
@@ -973,10 +1154,18 @@ def _merge_stats(base, addition):
     return merged
 
 
+def _info_version(folder):
+    """LeRobot format of a dataset folder (meta/info.json codebase_version)."""
+    try:
+        return json.loads((Path(folder) / "meta/info.json").read_text()).get("codebase_version", "v3.0")
+    except (OSError, ValueError):
+        return "v3.0"
+
+
 def list_datasets(root):
-    """List accumulating LeRobot v3 dataset folders under ``root`` (each one
-    a directory that export_to_dataset() has written a meta/manifest.json
-    into)."""
+    """List accumulating LeRobot dataset folders under ``root`` (each one a
+    directory that export_to_dataset() has written a meta/manifest.json
+    into), v3.0 and v2.1 alike."""
     root = Path(root)
     if not root.is_dir():
         return []
@@ -992,6 +1181,7 @@ def list_datasets(root):
         result.append(
             {
                 "name": folder.name,
+                "version": _info_version(folder),
                 "created_unix": created,
                 "episode_count": manifest["episode_count"],
                 "total_frames": manifest["total_frames"],
@@ -1031,6 +1221,7 @@ def dataset_detail(output_root):
     manifest = json.loads(manifest_path.read_text())
     return {
         "name": output_root.name,
+        "version": _info_version(output_root),
         "episode_count": manifest["episode_count"],
         "total_frames": manifest["total_frames"],
         "duration_s": manifest["duration_s"],
@@ -1067,13 +1258,15 @@ def delete_session_from_dataset(output_root, session_name):
     """Remove one previously-merged session's episodes, frames and private
     data/video files from an accumulating dataset folder, and renumber every
     later session's episode_index/frame index down so the dataset stays
-    contiguous (required for LeRobot v3 readers that assume no gaps).
+    contiguous (required for LeRobot readers that assume no gaps).
 
-    Each export_to_dataset() call writes its own private data.parquet and
-    per-camera mp4 files (never shared with another session), so those are
-    simply deleted outright. Only meta/episodes (a table shared across
+    v3.0: each export_to_dataset() call writes its own private data.parquet
+    and per-camera mp4 files (never shared with another session), so those
+    are simply deleted outright. Only meta/episodes (a table shared across
     sessions) and each later session's own data.parquet need their
-    episode_index/index columns shifted down by this session's counts."""
+    episode_index/index columns shifted down by this session's counts.
+    v2.1: every episode has its own files, named by episode index, so the
+    later episodes' files are also renamed (see _delete_session_v21)."""
     output_root = Path(output_root)
     lock = _dataset_lock(output_root)
     try:
@@ -1097,99 +1290,12 @@ def delete_session_from_dataset(output_root, session_name):
         info = json.loads(info_path.read_text())
         fps = info["fps"]
 
-        own_data_files, own_video_files, shifted_data_files = set(), set(), set()
-        for path in _episode_files(output_root):
-            table = pq.read_table(path)
-            rows = table.to_pylist()
-            kept = []
-            changed = False
-            for row in rows:
-                if row["source_session"] == session_name:
-                    own_data_files.add((row["data/chunk_index"], row["data/file_index"]))
-                    for field in row:
-                        if field.startswith("videos/") and field.endswith("/chunk_index"):
-                            key = field.split("/")[1]
-                            own_video_files.add(
-                                (key, row[field], row[f"videos/{key}/file_index"])
-                            )
-                    changed = True
-                    continue
-                if row["dataset_from_index"] >= boundary:
-                    row["episode_index"] -= deleted_episodes
-                    row["dataset_from_index"] -= deleted_frames
-                    row["dataset_to_index"] -= deleted_frames
-                    for field in row:
-                        if field.startswith("videos/") and (
-                            field.endswith("/from_timestamp")
-                            or field.endswith("/to_timestamp")
-                        ):
-                            row[field] -= deleted_frames / fps
-                    shifted_data_files.add(
-                        (row["data/chunk_index"], row["data/file_index"])
-                    )
-                    changed = True
-                kept.append(row)
-            if not changed:
-                continue
-            if kept:
-                pq.write_table(pa.Table.from_pylist(kept), path)
-            else:
-                path.unlink()
-
-        for chunk, file in shifted_data_files:
-            data_path = (
-                output_root / "data" / f"chunk-{chunk:03d}" / f"file-{file:03d}.parquet"
-            )
-            table = pq.read_table(data_path)
-            table = table.set_column(
-                table.schema.get_field_index("episode_index"),
-                "episode_index",
-                pc.subtract(table.column("episode_index"), deleted_episodes),
-            )
-            table = table.set_column(
-                table.schema.get_field_index("index"),
-                "index",
-                pc.subtract(table.column("index"), deleted_frames),
-            )
-            pq.write_table(table, data_path)
-
-        for chunk, file in own_data_files:
-            _remove_placed_file(
-                output_root / "data" / f"chunk-{chunk:03d}" / f"file-{file:03d}.parquet"
-            )
-        for key, chunk, file in own_video_files:
-            _remove_placed_file(
-                output_root
-                / "videos"
-                / key
-                / f"chunk-{chunk:03d}"
-                / f"file-{file:03d}.mp4"
-            )
-
-        info["total_episodes"] -= deleted_episodes
-        info["total_frames"] -= deleted_frames
-        info["splits"] = {"train": f"0:{info['total_episodes']}"}
-        write_json(info_path, info)
-
-        remaining = sorted((output_root / "data").glob("chunk-*/file-*.parquet"))
-        if remaining:
-            combined = pa.concat_tables(
-                [
-                    pq.read_table(
-                        p, columns=["observation.state", "action", "timestamp"]
-                    )
-                    for p in remaining
-                ]
-            )
-            write_json(
-                output_root / "meta/stats.json",
-                {
-                    key: _feature_stats(np.array(combined.column(key).to_pylist()))
-                    for key in ("observation.state", "action", "timestamp")
-                },
-            )
+        if info.get("codebase_version") == "v2.1":
+            _delete_session_v21(output_root, info, session_name)
         else:
-            write_json(output_root / "meta/stats.json", {})
+            _delete_session_v30(
+                output_root, info, session_name, deleted_episodes, deleted_frames, boundary
+            )
 
         del source_datasets[index]
         manifest["source_datasets"] = source_datasets
@@ -1209,22 +1315,446 @@ def delete_session_from_dataset(output_root, session_name):
     }
 
 
+def _delete_session_v30(output_root, info, session_name, deleted_episodes, deleted_frames, boundary):
+    fps = info["fps"]
+    own_data_files, own_video_files, shifted_data_files = set(), set(), set()
+    for path in _episode_files(output_root):
+        table = pq.read_table(path)
+        rows = table.to_pylist()
+        kept = []
+        changed = False
+        for row in rows:
+            if row["source_session"] == session_name:
+                own_data_files.add((row["data/chunk_index"], row["data/file_index"]))
+                for field in row:
+                    if field.startswith("videos/") and field.endswith("/chunk_index"):
+                        key = field.split("/")[1]
+                        own_video_files.add(
+                            (key, row[field], row[f"videos/{key}/file_index"])
+                        )
+                changed = True
+                continue
+            if row["dataset_from_index"] >= boundary:
+                row["episode_index"] -= deleted_episodes
+                row["dataset_from_index"] -= deleted_frames
+                row["dataset_to_index"] -= deleted_frames
+                for field in row:
+                    if field.startswith("videos/") and (
+                        field.endswith("/from_timestamp")
+                        or field.endswith("/to_timestamp")
+                    ):
+                        row[field] -= deleted_frames / fps
+                shifted_data_files.add(
+                    (row["data/chunk_index"], row["data/file_index"])
+                )
+                changed = True
+            kept.append(row)
+        if not changed:
+            continue
+        if kept:
+            pq.write_table(pa.Table.from_pylist(kept), path)
+        else:
+            path.unlink()
+
+    for chunk, file in shifted_data_files:
+        data_path = (
+            output_root / "data" / f"chunk-{chunk:03d}" / f"file-{file:03d}.parquet"
+        )
+        table = pq.read_table(data_path)
+        table = table.set_column(
+            table.schema.get_field_index("episode_index"),
+            "episode_index",
+            pc.subtract(table.column("episode_index"), deleted_episodes),
+        )
+        table = table.set_column(
+            table.schema.get_field_index("index"),
+            "index",
+            pc.subtract(table.column("index"), deleted_frames),
+        )
+        pq.write_table(table, data_path)
+
+    for chunk, file in own_data_files:
+        _remove_placed_file(
+            output_root / "data" / f"chunk-{chunk:03d}" / f"file-{file:03d}.parquet"
+        )
+    for key, chunk, file in own_video_files:
+        _remove_placed_file(
+            output_root
+            / "videos"
+            / key
+            / f"chunk-{chunk:03d}"
+            / f"file-{file:03d}.mp4"
+        )
+
+    info["total_episodes"] -= deleted_episodes
+    info["total_frames"] -= deleted_frames
+    info["splits"] = {"train": f"0:{info['total_episodes']}"}
+    write_json(output_root / "meta/info.json", info)
+
+    remaining = sorted((output_root / "data").glob("chunk-*/file-*.parquet"))
+    if remaining:
+        combined = pa.concat_tables(
+            [
+                pq.read_table(
+                    p, columns=["observation.state", "action", "timestamp"]
+                )
+                for p in remaining
+            ]
+        )
+        write_json(
+            output_root / "meta/stats.json",
+            {
+                key: _feature_stats(np.array(combined.column(key).to_pylist()))
+                for key in ("observation.state", "action", "timestamp")
+            },
+        )
+    else:
+        write_json(output_root / "meta/stats.json", {})
+
+
+def _v21_file(output_root, info, episode, video_key=None):
+    """Path of a v2.1 episode's data parquet, or of its mp4 for video_key."""
+    chunk = episode // info.get("chunks_size", V21_CHUNKS_SIZE)
+    if video_key is None:
+        return output_root / V21_DATA_PATH.format(episode_chunk=chunk, episode_index=episode)
+    return output_root / V21_VIDEO_PATH.format(
+        episode_chunk=chunk, video_key=video_key, episode_index=episode
+    )
+
+
+def _delete_session_v21(output_root, info, session_name):
+    """v2.1: delete the session's episode files, then move every later
+    episode down to its new index (files renamed, possibly into the previous
+    chunk-XXX; episode_index / index columns rewritten), lowest first so a
+    file only ever moves into a slot that is already free; episodes.jsonl
+    and episodes_stats.jsonl follow, stats.json is re-aggregated."""
+    meta_dir = output_root / "meta"
+    video_keys = [k for k, f in info["features"].items() if f.get("dtype") == "video"]
+    rows = sorted(_read_jsonl(meta_dir / "episodes.jsonl"), key=lambda r: r["episode_index"])
+    stats_of = {row["episode_index"]: row for row in _read_jsonl(meta_dir / "episodes_stats.jsonl")}
+    removed_episodes = removed_frames = 0
+    kept, kept_stats = [], []
+    for row in rows:
+        episode = row["episode_index"]
+        stats_row = stats_of.get(episode)
+        if row.get("source_session") == session_name:
+            _remove_placed_file(_v21_file(output_root, info, episode))
+            for key in video_keys:
+                _remove_placed_file(_v21_file(output_root, info, episode, key))
+            removed_episodes += 1
+            removed_frames += row["length"]
+            continue
+        if removed_episodes:
+            new = episode - removed_episodes
+            source = _v21_file(output_root, info, episode)
+            table = pq.read_table(source)
+            for column, shift in (("episode_index", removed_episodes), ("index", removed_frames)):
+                table = table.set_column(
+                    table.schema.get_field_index(column), column, pc.subtract(table.column(column), shift)
+                )
+            target = _v21_file(output_root, info, new)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(table, target)
+            _remove_placed_file(source)
+            for key in video_keys:
+                source = _v21_file(output_root, info, episode, key)
+                target = _v21_file(output_root, info, new, key)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(source), str(target))
+                _remove_empty_parents(source.parent, output_root)
+            row["episode_index"] = new
+            for field in ("dataset_from_index", "dataset_to_index"):
+                if field in row:
+                    row[field] -= removed_frames
+            if stats_row is not None:
+                stats_row["episode_index"] = new
+                for column, shift in (("episode_index", removed_episodes), ("index", removed_frames)):
+                    stat = stats_row["stats"].get(column)
+                    if stat:
+                        for name in ("min", "max", "mean"):
+                            stat[name] = (np.array(stat[name], np.float64) - shift).tolist()
+        kept.append(row)
+        if stats_row is not None:
+            kept_stats.append(stats_row)
+    if not removed_episodes:
+        raise ValueError(f"meta/episodes.jsonl 里找不到 {session_name} 的 episode")
+    # chunk-XXX (and per-camera) folders left empty
+    for base in (output_root / "data", output_root / "videos"):
+        folders = sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda d: len(d.parts), reverse=True)
+        for folder in folders:
+            if not any(folder.iterdir()):
+                folder.rmdir()
+    _write_jsonl(meta_dir / "episodes.jsonl", kept)
+    _write_jsonl(meta_dir / "episodes_stats.jsonl", kept_stats)
+    chunks_size = info.get("chunks_size", V21_CHUNKS_SIZE)
+    info["total_episodes"] -= removed_episodes
+    info["total_frames"] -= removed_frames
+    info["total_videos"] = info["total_episodes"] * len(video_keys)
+    info["total_chunks"] = -(-info["total_episodes"] // chunks_size)
+    info["splits"] = {"train": f"0:{info['total_episodes']}"}
+    write_json(meta_dir / "info.json", info)
+    write_json(meta_dir / "stats.json", _aggregate_stats([row["stats"] for row in kept_stats]))
+
+
 def _remove_placed_file(path):
     path.unlink(missing_ok=True)
     if path.parent.exists() and not any(path.parent.iterdir()):
         path.parent.rmdir()
 
 
-def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
-    """Append this session's episodes into a persistent, growing LeRobot v3
-    dataset at ``output_root`` (created on first use). Unlike export(),
-    which always makes a fresh throwaway ``<session>/lerobot/`` dir, this
-    can be called for many different sessions against the same
-    output_root over time — each call adds more data/video files and
-    episode rows, rolling to a new chunk-XXX directory once the previous
-    one exceeds the dataset's declared size caps. Raises if an existing
-    dataset at output_root has a different fps or state layout (can't be
-    accumulated together)."""
+def _remove_empty_parents(directory, stop):
+    """Remove directory and then its parents while they are empty, up to stop."""
+    directory, stop = Path(directory), Path(stop)
+    while directory != stop and stop in directory.parents and directory.is_dir() and not any(directory.iterdir()):
+        directory.rmdir()
+        directory = directory.parent
+
+
+def _read_jsonl(path):
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _write_jsonl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+# Frame columns of the data parquet, in order (both formats).
+FRAME_COLUMNS = (
+    "observation.state",
+    "action",
+    "timestamp",
+    "source_time_s",
+    "frame_index",
+    "episode_index",
+    "index",
+    "task_index",
+    "valid.frame",
+)
+
+
+def _data_table(columns):
+    """Frame columns (lists of values: FRAME_COLUMNS, then any head pose /
+    joint columns) as the parquet table."""
+    return pa.table({key: pa.array(values, type=_arrow_type(key)) for key, values in columns.items()})
+
+
+def _extra_columns(extra):
+    """The optional frame columns this export writes, in order."""
+    return [*(HEAD_FEATURES if extra["with_head"] else ()), *(JOINT_FEATURES if extra["teleop"] else ())]
+
+
+def _episode_frames(state, good, grid, fps, run, label, spans, episode, first_index, task_index_of, session,
+                    extra=None, head_pose=None):
+    """One exported run: its grid indices, its frame columns and its episode
+    row (the fields both formats share). valid.frame is false where the
+    frame was filled in (fill_invalid). ``extra`` (export_to_dataset) adds
+    the head RGB camera pose / gravity (``head_pose``: a HeadPose) and, for
+    遥操作, the measured joints and the ones commanded at the next frame."""
+    indices, following = run[:-1], run[1:]
+    length = len(indices)
+    texts, labels = _episode_labels(label, spans)
+    values = {
+        "observation.state": state[indices],
+        "action": state[following],
+        "timestamp": np.arange(length, dtype=np.float32) / fps,
+        "source_time_s": grid[indices].astype(np.float32),
+        "frame_index": np.arange(length),
+        "episode_index": np.full(length, episode),
+        "index": np.arange(first_index, first_index + length),
+        "task_index": np.array([task_index_of[text] for text in texts]),
+        "valid.frame": good[indices],
+    }
+    if head_pose is not None:
+        (
+            values["observation.head_pose"],
+            values["observation.gravity"],
+            values["valid.head_pose"],
+        ) = head_pose.columns(indices)
+    if extra is not None and extra["teleop"]:
+        # Measured joints at this frame; the joints commanded at the next
+        # one, like action = next state.
+        values["observation.joints"] = extra["joints"][indices]
+        values["action.joints"] = extra["joint_commands"][following]
+    row = {
+        "episode_index": episode,
+        "length": length,
+        **labels,
+        "participating_hands": label["hands"],
+        "subtask": label["subtask"],
+        "task_id": label["task_id"],
+        "subtask_id": label["subtask_id"],
+        "dataset_from_index": first_index,
+        "dataset_to_index": first_index + length,
+        "source_start_s": float(grid[run[0]]),
+        "source_end_s": float(grid[run[-1]]),
+        "source_session": session,
+    }
+    return indices, values, row
+
+
+def _dataset_features(existing_info, video_shapes, fps, extra=None):
+    features = dict(existing_info["features"]) if existing_info else {}
+    features.update(
+        {
+            key: {
+                "dtype": "float32",
+                "shape": [20],
+                "names": [
+                    f"{s}.{n}" for s in ("left", "right") for n in ARM_STATE_NAMES
+                ],
+            }
+            for key in ("observation.state", "action")
+        }
+    )
+    for key in ("timestamp", "source_time_s"):
+        features[key] = {"dtype": "float32", "shape": [1], "names": None}
+    for key in ("frame_index", "episode_index", "index", "task_index"):
+        features[key] = {"dtype": "int64", "shape": [1], "names": None}
+    features["valid.frame"] = {"dtype": "bool", "shape": [1], "names": None}
+    if extra is not None and extra["with_head"]:
+        features.update(HEAD_FEATURES)
+    if extra is not None and extra["teleop"]:
+        features.update(JOINT_FEATURES)
+    for name, shape in video_shapes.items():
+        features["observation.images." + name] = _video_feature(shape, fps)
+    return features
+
+
+def _dataset_manifest(
+    format_name, output_root, total_episodes, total_frames, fps, keys, selection,
+    meta, report, all_tasks, source_datasets, teleop_mode=False,
+):
+    marker_config = meta["config"]["cube_marker_relative_localization"]
+    quality_gate = (
+        {
+            "max_robot_sample_gap_s": meta["teleop"]["max_sample_gap_s"],
+            "max_gripper_sample_gap_s": meta["teleop"]["max_gripper_gap_s"],
+            "sync_tolerance_ms": report["sync_tolerance_ms"],
+        }
+        if teleop_mode
+        else {
+            "min_inlier_ratio": marker_config["min_inlier_ratio"],
+            "max_reprojection_error_px": marker_config["max_reprojection_error_px"],
+            "min_depth_m": marker_config["min_depth_m"],
+            "max_depth_m": marker_config["max_depth_m"],
+            "sync_tolerance_ms": report["sync_tolerance_ms"],
+        }
+    )
+    if teleop_mode:
+        format_name = format_name.replace("_aruco_", "_tj_teleop_")
+    return {
+        "format": format_name,
+        "capture_mode": "teleop" if teleop_mode else "umi",
+        "dataset_id": f"aruco/{output_root.name}",
+        "output_path": str(output_root),
+        "episode_count": total_episodes,
+        "total_frames": total_frames,
+        "duration_s": round(total_frames / fps, 3),
+        "fps": float(fps),
+        "camera_order": keys,
+        "video_keys": [f"observation.images.{name}" for name in keys],
+        "video_views": {item["key"]: {"view": item["id"], "source": item["source"]} for item in selection},
+        "state_dimension": 20,
+        "action_semantics": "absolute_next_state",
+        "openpi_action_key": "action",
+        "lerobot_action_compatibility_key": "action",
+        "missing_value_policy": MISSING_VALUE_POLICY,
+        "final_action_policy": "final_frame_of_each_run_is_action_target_only_not_emitted_as_observation",
+        "gripper_semantics": (
+            "jaw_width_m from the gripper motor angle (openpi: open ratio x 0.083 m)"
+            if teleop_mode else "physical_jaw_width_m"
+        ),
+        **({"joints": {"keys": list(JOINT_FEATURES), "unit": "deg",
+                       "action_joints": "joints commanded at the next frame (measured while none is sent)"}}
+           if teleop_mode else {}),
+        "pose_quality_gate": quality_gate,
+        "pose_trajectory": report["pose_trajectory"],
+        "tasks": all_tasks,
+        "source_datasets": source_datasets,
+        "size_bytes": _directory_size(output_root),
+    }
+
+
+class _ImageStats:
+    """Per-channel min / max / mean / std of one episode's frames of a video,
+    as LeRobot v2.1 keeps them in episodes_stats.jsonl: values in [0, 1],
+    shaped (3, 1, 1), count = frames. Frames over 300 px are subsampled to
+    about 150 px first, as LeRobot does."""
+
+    def __init__(self):
+        self.frames = self.pixels = 0
+        self.total = np.zeros(3)
+        self.squares = np.zeros(3)
+        self.low = np.full(3, 255.0)
+        self.high = np.zeros(3)
+
+    def add(self, rgb):
+        h, w = rgb.shape[:2]
+        step = 1 if max(h, w) < 300 else max(1, int(max(h, w) / 150))
+        x = rgb[::step, ::step].reshape(-1, 3).astype(np.float64)
+        self.total += x.sum(axis=0)
+        self.squares += (x * x).sum(axis=0)
+        self.low = np.minimum(self.low, x.min(axis=0))
+        self.high = np.maximum(self.high, x.max(axis=0))
+        self.pixels += len(x)
+        self.frames += 1
+
+    def result(self):
+        mean = self.total / self.pixels
+        std = np.sqrt(np.maximum(self.squares / self.pixels - mean**2, 0.0))
+        shaped = lambda v: (np.asarray(v) / 255.0).reshape(3, 1, 1).tolist()  # noqa: E731
+        return {
+            "min": shaped(self.low),
+            "max": shaped(self.high),
+            "mean": shaped(mean),
+            "std": shaped(std),
+            "count": [self.frames],
+        }
+
+
+def _aggregate_stats(stats_list):
+    """Combine per-episode statistics as LeRobot v2.1's aggregate_stats does
+    (count-weighted mean, pooled variance), for meta/stats.json."""
+    result = {}
+    for key in dict.fromkeys(key for stats in stats_list for key in stats):
+        items = [stats[key] for stats in stats_list if key in stats]
+        means = np.array([item["mean"] for item in items], np.float64)
+        variances = np.array([item["std"] for item in items], np.float64) ** 2
+        counts = np.array([item["count"] for item in items], np.float64)
+        total = counts.sum(axis=0)
+        while counts.ndim < means.ndim:
+            counts = counts[..., None]
+        mean = (means * counts).sum(axis=0) / total
+        variance = ((variances + (means - mean) ** 2) * counts).sum(axis=0) / total
+        result[key] = {
+            "min": np.min(np.array([item["min"] for item in items], np.float64), axis=0).tolist(),
+            "max": np.max(np.array([item["max"] for item in items], np.float64), axis=0).tolist(),
+            "mean": mean.tolist(),
+            "std": np.sqrt(variance).tolist(),
+            "count": total.astype(int).tolist(),
+        }
+    return result
+
+
+def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None):
+    """Append this session's episodes into a persistent, growing LeRobot
+    dataset at ``output_root``. A new folder is created in ``version``
+    (LEROBOT_VERSIONS: v3.0 by default, or v2.1); an existing one keeps the
+    format it was created with. Unlike export(), which always makes a fresh
+    throwaway ``<session>/lerobot/`` dir, this can be called for many
+    different sessions against the same output_root over time. Raises if an
+    existing dataset at output_root has a different format, videos, fps or
+    state layout (can't be accumulated together)."""
+    if version is not None and version not in LEROBOT_VERSIONS:
+        raise ValueError("LeRobot 格式只能是 v3.0 或 v2.1")
     extras = {}
     meta, grid, state, video, good, report, _reasons = align(path, extras)
     teleop_mode = is_teleop(meta)
@@ -1236,9 +1766,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
     fps = report["fps"]
     runs = export_runs(grid, good, segments)
     if not runs:
-        raise ValueError(
-            "没有可导出片段：先标注任务，且每段至少连续 3 帧的视频、双臂位姿与开合度均有效"
-        )
+        raise ValueError(NOTHING_TO_EXPORT)
+    state, video = fill_invalid(grid, state, video, good, report, runs)
     selection = (
         export_views.validate_selection(views, list(video))
         if views
@@ -1263,6 +1792,16 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
         if existing_info is not None and ("observation.joints" in existing_info["features"]) != teleop_mode:
             raise ValueError(
                 "目标数据集与本次录制的采集方式不一致（遥操作 / 手持 UMI），不能累加到同一目录；请导出到新文件夹"
+            )
+        lerobot_version = (
+            existing_info.get("codebase_version", "v3.0") if existing_info else version or "v3.0"
+        )
+        if lerobot_version not in LEROBOT_VERSIONS:
+            raise ValueError(f"目标文件夹是 LeRobot {lerobot_version} 格式，只能追加到 v3.0 或 v2.1 的数据集")
+        if existing_info is not None and version is not None and version != lerobot_version:
+            raise ValueError(
+                f"数据集文件夹 {output_root.name} 是 LeRobot {lerobot_version} 格式，不能按 {version} 追加；"
+                "请选同样的格式，或导出到新文件夹"
             )
         if existing_info is not None:
             existing_keys = sorted(
@@ -1295,12 +1834,6 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
                 "目标数据集与本次录制的位姿坐标系不一致（遥操作参数、重力对齐坐标系或旧的相机 IMU 坐标系不同），"
                 "不能累加到同一目录"
             )
-        chunks_size = existing_info["chunks_size"] if existing_info else 1000
-        data_cap_mb = existing_info["data_files_size_in_mb"] if existing_info else 100
-        video_cap_mb = (
-            existing_info["video_files_size_in_mb"] if existing_info else 500
-        )
-
         manifest_path = output_root / "meta/manifest.json"
         existing_manifest = (
             json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
@@ -1312,320 +1845,384 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None):
             raise ValueError(
                 f"{path.name} 已经导出到这个数据集文件夹过一次，不能重复累加（会导致数据重复计数）"
             )
-
-        tasks_path = output_root / "meta/tasks.parquet"
-        existing_tasks = (
-            pq.read_table(tasks_path).sort_by("task_index").column("task").to_pylist()
-            if tasks_path.is_file()
-            else []
-        )
-        session_tasks = list(dict.fromkeys(label["task"] for _, label in runs))
-        all_tasks = existing_tasks + [
-            task for task in session_tasks if task not in existing_tasks
-        ]
-        task_index_of = {task: index for index, task in enumerate(all_tasks)}
-
-        episode_offset = existing_info["total_episodes"] if existing_info else 0
-        frame_offset = existing_info["total_frames"] if existing_info else 0
-
-        columns = {
-            key: []
-            for key in (
-                "observation.state",
-                "action",
-                "timestamp",
-                "source_time_s",
-                "frame_index",
-                "episode_index",
-                "index",
-                "task_index",
-                "valid.frame",
-            )
+        extra = {
+            "teleop": teleop_mode,
+            "joints": extras.get("joints"),
+            "joint_commands": extras.get("joint_commands"),
+            # Head pose / gravity columns: always for a new dataset; for an
+            # existing one only if it already has them, so every data file
+            # of a dataset keeps the same columns.
+            "with_head": existing_info is None
+            or "observation.head_pose" in existing_info.get("features", {}),
         }
-        # Head pose / gravity columns: always for a new dataset; for an existing one only if it already has them,
-        # so every data file of a dataset keeps the same columns.
-        with_head = existing_info is None or "observation.head_pose" in existing_info.get("features", {})
-        if with_head:
-            columns.update({key: [] for key in HEAD_FEATURES})
-        if teleop_mode:
-            columns.update({key: [] for key in JOINT_FEATURES})
-        episodes, writers, video_shapes, offset = [], {}, {}, 0
-        with (
-            tempfile.TemporaryDirectory(prefix=".export-", dir=output_root) as temporary,
-            connect(path) as db,
-        ):
-            build_root = Path(temporary)
-            renderer = export_views.Renderer(
-                path, meta, db, video, grid, state,
-                **({"hand_crop_m": hand_crop_m} if hand_crop_m else {}),
-            )
-            head_pose = HeadPose(meta, db, video) if with_head else None
-            try:
-                for local_episode, (run, label) in enumerate(runs):
-                    indices, following = run[:-1], run[1:]
-                    length = len(indices)
-                    episode = episode_offset + local_episode
-                    values = {
-                        "observation.state": state[indices],
-                        "action": state[following],
-                        "timestamp": np.arange(length, dtype=np.float32) / fps,
-                        "source_time_s": grid[indices].astype(np.float32),
-                        "frame_index": np.arange(length),
-                        "episode_index": np.full(length, episode),
-                        "index": np.arange(
-                            frame_offset + offset, frame_offset + offset + length
-                        ),
-                        "task_index": np.full(length, task_index_of[label["task"]]),
-                        "valid.frame": np.ones(length, dtype=bool),
-                    }
-                    if head_pose is not None:
-                        (
-                            values["observation.head_pose"],
-                            values["observation.gravity"],
-                            values["valid.head_pose"],
-                        ) = head_pose.columns(indices)
-                    if teleop_mode:
-                        # Measured joints at this frame; the joints commanded
-                        # at the next one, like action = next state.
-                        values["observation.joints"] = extras["joints"][indices]
-                        values["action.joints"] = extras["joint_commands"][following]
-                    for key, value in values.items():
-                        columns[key].extend(value.tolist())
-                    row = {
-                        "episode_index": episode,
-                        "length": length,
-                        "tasks": [label["task"]],
-                        "participating_hands": label["hands"],
-                        "subtask": label["subtask"],
-                        "task_id": label["task_id"],
-                        "subtask_id": label["subtask_id"],
-                        "dataset_from_index": frame_offset + offset,
-                        "dataset_to_index": frame_offset + offset + length,
-                        "source_start_s": float(grid[run[0]]),
-                        "source_end_s": float(grid[run[-1]]),
-                        "source_session": path.name,
-                    }
-                    for key in ("observation.state", "action", *(JOINT_FEATURES if teleop_mode else ())):
-                        for stat, value in _feature_stats(values[key]).items():
-                            row["stats/" + key + "/" + stat] = value
-                    for item in selection:
-                        name = item["key"]
-                        key = "observation.images." + name
-                        for i in indices:
-                            rgb = renderer.frame(item["id"], i, label)
-                            if name not in writers:
-                                writers[name] = FfmpegVideoWriter(
-                                    build_root / f"{name}.mp4", rgb.shape[:2], fps
-                                )
-                                video_shapes[name] = rgb.shape[:2]
-                            writers[name].write(rgb)
-                        row[f"videos/{key}/from_timestamp"] = (
-                            frame_offset + offset
-                        ) / fps
-                        row[f"videos/{key}/to_timestamp"] = (
-                            frame_offset + offset + length
-                        ) / fps
-                    episodes.append(row)
-                    offset += length
-                for writer in writers.values():
-                    writer.close()
-            except BaseException:
-                for writer in writers.values():
-                    writer.abort()
-                raise
-
-            data_built = build_root / "data.parquet"
-            arrays = {key: pa.array(values, type=_arrow_type(key)) for key, values in columns.items()}
-            pq.write_table(pa.table(arrays), data_built)
-            data_chunk, data_file = _place_built_file(
-                output_root / "data", "parquet", data_cap_mb, data_built
-            )
-            for row in episodes:
-                row["data/chunk_index"] = data_chunk
-                row["data/file_index"] = data_file
-
-            for name in keys:
-                built = build_root / f"{name}.mp4"
-                if not built.is_file():
-                    continue
-                key = "observation.images." + name
-                video_chunk, video_file = _place_built_file(
-                    output_root / "videos" / key, "mp4", video_cap_mb, built
-                )
-                for row in episodes:
-                    row[f"videos/{key}/chunk_index"] = video_chunk
-                    row[f"videos/{key}/file_index"] = video_file
-
-        # meta/episodes stays one growing table under chunk-000, splitting
-        # into a new file only once row count would exceed chunks_size.
-        episodes_dir = output_root / "meta/episodes/chunk-000"
-        existing_files = (
-            sorted(episodes_dir.glob("file-*.parquet")) if episodes_dir.exists() else []
+        append = _append_v21 if lerobot_version == "v2.1" else _append_v30
+        result = append(
+            path, output_root, meta, grid, state, video, good, report, segments, fps, runs,
+            selection, existing_info, coordinate_frame, source_datasets, hand_crop_m, extra,
         )
-        previous_episodes, episodes_file = [], 0
-        if existing_files:
-            episodes_file = int(existing_files[-1].stem.split("-")[1])
-            previous_table = pq.read_table(existing_files[-1])
-            if previous_table.num_rows + len(episodes) > chunks_size:
-                episodes_file += 1
-            else:
-                previous_episodes = previous_table.to_pylist()
-        # from_pylist takes its columns from the first row, so episodes
-        # appended before subtask / action-table ids existed need them too.
-        for row in previous_episodes:
-            for key in ("subtask", "task_id", "subtask_id"):
-                row.setdefault(key, "")
-        for row in episodes:
-            row["meta/episodes/chunk_index"] = 0
-            row["meta/episodes/file_index"] = episodes_file
-        episodes_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(
-            pa.Table.from_pylist(previous_episodes + episodes),
-            episodes_dir / f"file-{episodes_file:03d}.parquet",
-        )
-
-        _write_tasks(tasks_path, all_tasks)
-
-        total_episodes = episode_offset + len(episodes)
-        total_frames = frame_offset + offset
-        features = dict(existing_info["features"]) if existing_info else {}
-        features.update(
-            {
-                key: {
-                    "dtype": "float32",
-                    "shape": [20],
-                    "names": [
-                        f"{s}.{n}" for s in ("left", "right") for n in ARM_STATE_NAMES
-                    ],
-                }
-                for key in ("observation.state", "action")
-            }
-        )
-        for key in ("timestamp", "source_time_s"):
-            features[key] = {"dtype": "float32", "shape": [1], "names": None}
-        for key in ("frame_index", "episode_index", "index", "task_index"):
-            features[key] = {"dtype": "int64", "shape": [1], "names": None}
-        features["valid.frame"] = {"dtype": "bool", "shape": [1], "names": None}
-        if with_head:
-            features.update(HEAD_FEATURES)
-        if teleop_mode:
-            features.update(JOINT_FEATURES)
-        for name, shape in video_shapes.items():
-            features["observation.images." + name] = _video_feature(shape, fps)
-
-        write_json(
-            info_path,
-            {
-                "codebase_version": "v3.0",
-                "robot_type": "tj_marvin_teleop" if teleop_mode else "insight_aruco",
-                "fps": fps,
-                "total_episodes": total_episodes,
-                "total_frames": total_frames,
-                "total_tasks": len(all_tasks),
-                "chunks_size": chunks_size,
-                "data_files_size_in_mb": data_cap_mb,
-                "video_files_size_in_mb": video_cap_mb,
-                "splits": {"train": f"0:{total_episodes}"},
-                "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
-                "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
-                "features": features,
-                "action_semantics": "next absolute TCP state; final observation omitted; no action crosses a gap or annotation boundary",
-                "coordinate_frame": coordinate_frame,
-                "rotation_6d": "first two rotation matrix rows",
-            },
-        )
-        stats_path = output_root / "meta/stats.json"
-        existing_stats = (
-            json.loads(stats_path.read_text()) if stats_path.is_file() else None
-        )
-        write_json(
-            stats_path,
-            _merge_stats(
-                existing_stats,
-                {
-                    **{
-                        key: _feature_stats(np.array(columns[key]))
-                        for key in ("observation.state", "action", "timestamp")
-                    },
-                    **(_head_stats(columns) if with_head else {}),
-                    **({key: _feature_stats(np.array(columns[key])) for key in JOINT_FEATURES} if teleop_mode else {}),
-                },
-            ),
-        )
-        write_json(
-            output_root / "meta/modality.json",
-            _modality(keys, {item["key"]: item for item in selection}, joints=teleop_mode),
-        )
-        source_datasets.append(
-            {
-                "source_session": path.name,
-                "episodes": len(episodes),
-                "pose_trajectory": report["pose_trajectory"],
-                "frames": offset,
-                "tasks": session_tasks,
-            }
-        )
-        marker_config = meta["config"]["cube_marker_relative_localization"]
-        quality_gate = (
-            {
-                "max_robot_sample_gap_s": meta["teleop"]["max_sample_gap_s"],
-                "max_gripper_sample_gap_s": meta["teleop"]["max_gripper_gap_s"],
-                "sync_tolerance_ms": report["sync_tolerance_ms"],
-            }
-            if teleop_mode
-            else {
-                "min_inlier_ratio": marker_config["min_inlier_ratio"],
-                "max_reprojection_error_px": marker_config["max_reprojection_error_px"],
-                "min_depth_m": marker_config["min_depth_m"],
-                "max_depth_m": marker_config["max_depth_m"],
-                "sync_tolerance_ms": report["sync_tolerance_ms"],
-            }
-        )
-        write_json(
-            manifest_path,
-            {
-                "format": "lerobot_v3_tj_teleop_absolute_ee_merged" if teleop_mode else "lerobot_v3_aruco_absolute_ee_merged",
-                "capture_mode": "teleop" if teleop_mode else "umi",
-                "dataset_id": f"aruco/{output_root.name}",
-                "output_path": str(output_root),
-                "episode_count": total_episodes,
-                "total_frames": total_frames,
-                "duration_s": round(total_frames / fps, 3),
-                "fps": float(fps),
-                "camera_order": keys,
-                "video_keys": [f"observation.images.{name}" for name in keys],
-                "video_views": {item["key"]: {"view": item["id"], "source": item["source"]} for item in selection},
-                "state_dimension": 20,
-                "action_semantics": "absolute_next_state",
-                "openpi_action_key": "action",
-                "lerobot_action_compatibility_key": "action",
-                "missing_value_policy": "strict_contiguous_valid_only",
-                "final_action_policy": "final_frame_of_each_run_is_action_target_only_not_emitted_as_observation",
-                "gripper_semantics": (
-                    "jaw_width_m from the gripper motor angle (openpi: open ratio x 0.083 m)"
-                    if teleop_mode else "physical_jaw_width_m"
-                ),
-                **({"joints": {"keys": list(JOINT_FEATURES), "unit": "deg",
-                               "action_joints": "joints commanded at the next frame (measured while none is sent)"}}
-                   if teleop_mode else {}),
-                "pose_quality_gate": quality_gate,
-                "pose_trajectory": report["pose_trajectory"],
-                "tasks": all_tasks,
-                "source_datasets": source_datasets,
-                "size_bytes": _directory_size(output_root),
-            },
-        )
-        (output_root / "meta/sessions").mkdir(parents=True, exist_ok=True)
-        write_json(
-            output_root / f"meta/sessions/{path.name}.json",
-            {"segments": segments, "qc": report},
-        )
+        result["interpolated_frames"] = int(sum((~good[run[:-1]]).sum() for run, _ in runs))
+        return result
     finally:
         lock.close()
+
+
+def _append_v30(
+    path, output_root, meta, grid, state, video, good, report, segments, fps, runs,
+    selection, existing_info, coordinate_frame, source_datasets, hand_crop_m, extra,
+):
+    """LeRobot v3.0: each export call adds one data parquet and one mp4 per
+    camera under chunk-XXX/file-YYY (rolled to a new chunk once the declared
+    size cap would be exceeded), and its rows to meta/episodes."""
+    keys = [item["key"] for item in selection]
+    info_path = output_root / "meta/info.json"
+    manifest_path = output_root / "meta/manifest.json"
+    chunks_size = existing_info["chunks_size"] if existing_info else 1000
+    data_cap_mb = existing_info["data_files_size_in_mb"] if existing_info else 100
+    video_cap_mb = (
+        existing_info["video_files_size_in_mb"] if existing_info else 500
+    )
+
+    tasks_path = output_root / "meta/tasks.parquet"
+    existing_tasks = (
+        pq.read_table(tasks_path).sort_by("task_index").column("task").to_pylist()
+        if tasks_path.is_file()
+        else []
+    )
+    run_spans = [frame_spans(label, grid[run[:-1]]) for run, label in runs]
+    session_tasks = list(dict.fromkeys(span["text"] for spans in run_spans for span in spans))
+    all_tasks = existing_tasks + [
+        task for task in session_tasks if task not in existing_tasks
+    ]
+    task_index_of = {task: index for index, task in enumerate(all_tasks)}
+
+    episode_offset = existing_info["total_episodes"] if existing_info else 0
+    frame_offset = existing_info["total_frames"] if existing_info else 0
+
+    columns = {key: [] for key in (*FRAME_COLUMNS, *_extra_columns(extra))}
+    episodes, writers, video_shapes, offset = [], {}, {}, 0
+    with (
+        tempfile.TemporaryDirectory(prefix=".export-", dir=output_root) as temporary,
+        connect(path) as db,
+    ):
+        build_root = Path(temporary)
+        renderer = export_views.Renderer(
+            path, meta, db, video, grid, state,
+            **({"hand_crop_m": hand_crop_m} if hand_crop_m else {}),
+        )
+        head_pose = HeadPose(meta, db, video) if extra["with_head"] else None
+        try:
+            for local_episode, (run, label) in enumerate(runs):
+                episode = episode_offset + local_episode
+                spans = run_spans[local_episode]
+                indices, values, row = _episode_frames(
+                    state, good, grid, fps, run, label, spans, episode,
+                    frame_offset + offset, task_index_of, path.name, extra, head_pose,
+                )
+                length = len(indices)
+                for key, value in values.items():
+                    columns[key].extend(value.tolist())
+                for key in ("observation.state", "action", *(JOINT_FEATURES if extra["teleop"] else ())):
+                    for stat, value in _feature_stats(values[key]).items():
+                        row["stats/" + key + "/" + stat] = value
+                for item in selection:
+                    name = item["key"]
+                    key = "observation.images." + name
+                    for i, span in zip(indices, spans):
+                        # the subtask's own start / end (the goal-image view)
+                        rgb = renderer.frame(item["id"], i, {**label, **span})
+                        if name not in writers:
+                            writers[name] = FfmpegVideoWriter(
+                                build_root / f"{name}.mp4", rgb.shape[:2], fps
+                            )
+                            video_shapes[name] = rgb.shape[:2]
+                        writers[name].write(rgb)
+                    row[f"videos/{key}/from_timestamp"] = (
+                        frame_offset + offset
+                    ) / fps
+                    row[f"videos/{key}/to_timestamp"] = (
+                        frame_offset + offset + length
+                    ) / fps
+                episodes.append(row)
+                offset += length
+            for writer in writers.values():
+                writer.close()
+        except BaseException:
+            for writer in writers.values():
+                writer.abort()
+            raise
+
+        data_built = build_root / "data.parquet"
+        pq.write_table(_data_table(columns), data_built)
+        data_chunk, data_file = _place_built_file(
+            output_root / "data", "parquet", data_cap_mb, data_built
+        )
+        for row in episodes:
+            row["data/chunk_index"] = data_chunk
+            row["data/file_index"] = data_file
+
+        for name in keys:
+            built = build_root / f"{name}.mp4"
+            if not built.is_file():
+                continue
+            key = "observation.images." + name
+            video_chunk, video_file = _place_built_file(
+                output_root / "videos" / key, "mp4", video_cap_mb, built
+            )
+            for row in episodes:
+                row[f"videos/{key}/chunk_index"] = video_chunk
+                row[f"videos/{key}/file_index"] = video_file
+
+    # meta/episodes stays one growing table under chunk-000, splitting
+    # into a new file only once row count would exceed chunks_size.
+    episodes_dir = output_root / "meta/episodes/chunk-000"
+    existing_files = (
+        sorted(episodes_dir.glob("file-*.parquet")) if episodes_dir.exists() else []
+    )
+    previous_episodes, episodes_file = [], 0
+    if existing_files:
+        episodes_file = int(existing_files[-1].stem.split("-")[1])
+        previous_table = pq.read_table(existing_files[-1])
+        if previous_table.num_rows + len(episodes) > chunks_size:
+            episodes_file += 1
+        else:
+            previous_episodes = previous_table.to_pylist()
+    # from_pylist takes its columns from the first row, so episodes
+    # appended before subtask / action-table ids existed need them too.
+    for row in previous_episodes:
+        for key in ("subtask", "task_id", "subtask_id", "parent_task"):
+            row.setdefault(key, "")
+        row.setdefault("subtask_spans", "[]")
+    for row in episodes:
+        row["meta/episodes/chunk_index"] = 0
+        row["meta/episodes/file_index"] = episodes_file
+    episodes_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.Table.from_pylist(previous_episodes + episodes),
+        episodes_dir / f"file-{episodes_file:03d}.parquet",
+    )
+
+    _write_tasks(tasks_path, all_tasks)
+
+    total_episodes = episode_offset + len(episodes)
+    total_frames = frame_offset + offset
+    write_json(
+        info_path,
+        {
+            "codebase_version": "v3.0",
+            "robot_type": "tj_marvin_teleop" if extra["teleop"] else "insight_aruco",
+            "fps": fps,
+            "total_episodes": total_episodes,
+            "total_frames": total_frames,
+            "total_tasks": len(all_tasks),
+            "chunks_size": chunks_size,
+            "data_files_size_in_mb": data_cap_mb,
+            "video_files_size_in_mb": video_cap_mb,
+            "splits": {"train": f"0:{total_episodes}"},
+            "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+            "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+            "features": _dataset_features(existing_info, video_shapes, fps, extra),
+            "action_semantics": ACTION_SEMANTICS,
+            "coordinate_frame": coordinate_frame,
+            "rotation_6d": "first two rotation matrix rows",
+        },
+    )
+    stats_path = output_root / "meta/stats.json"
+    existing_stats = (
+        json.loads(stats_path.read_text()) if stats_path.is_file() else None
+    )
+    write_json(
+        stats_path,
+        _merge_stats(
+            existing_stats,
+            {
+                **{
+                    key: _feature_stats(np.array(columns[key]))
+                    for key in ("observation.state", "action", "timestamp")
+                },
+                **(_head_stats(columns) if extra["with_head"] else {}),
+                **({key: _feature_stats(np.array(columns[key])) for key in JOINT_FEATURES} if extra["teleop"] else {}),
+            },
+        ),
+    )
+    write_json(
+        output_root / "meta/modality.json",
+        _modality(keys, {item["key"]: item for item in selection}, joints=extra["teleop"]),
+    )
+    source_datasets.append(
+        {
+            "source_session": path.name,
+            "episodes": len(episodes),
+            "pose_trajectory": report["pose_trajectory"],
+            "frames": offset,
+            "tasks": session_tasks,
+        }
+    )
+    write_json(
+        manifest_path,
+        _dataset_manifest(
+            "lerobot_v3_aruco_absolute_ee_merged", output_root, total_episodes, total_frames,
+            fps, keys, selection, meta, report, all_tasks, source_datasets, extra["teleop"],
+        ),
+    )
+    (output_root / "meta/sessions").mkdir(parents=True, exist_ok=True)
+    write_json(
+        output_root / f"meta/sessions/{path.name}.json",
+        {"segments": segments, "qc": report},
+    )
     return {
         "path": str(output_root),
         "episodes_added": len(episodes),
         "frames_added": offset,
-        "total_episodes": episode_offset + len(episodes),
-        "total_frames": frame_offset + offset,
+        "total_episodes": total_episodes,
+        "total_frames": total_frames,
+    }
+
+
+def _append_v21(
+    path, output_root, meta, grid, state, video, good, report, segments, fps, runs,
+    selection, existing_info, coordinate_frame, source_datasets, hand_crop_m, extra,
+):
+    """LeRobot v2.1: every episode gets its own data parquet and one mp4 per
+    camera, named by episode index, 1000 episodes per chunk-XXX
+    (V21_DATA_PATH / V21_VIDEO_PATH); meta/episodes.jsonl, tasks.jsonl and
+    episodes_stats.jsonl (per-episode statistics, images included, which
+    LeRobot v2.1 aggregates itself) grow by one line per episode / new task;
+    stats.json holds the aggregate for older readers."""
+    keys = [item["key"] for item in selection]
+    meta_dir = output_root / "meta"
+    tasks_path = meta_dir / "tasks.jsonl"
+    existing_tasks = [
+        row["task"] for row in sorted(_read_jsonl(tasks_path), key=lambda r: r["task_index"])
+    ]
+    run_spans = [frame_spans(label, grid[run[:-1]]) for run, label in runs]
+    session_tasks = list(dict.fromkeys(span["text"] for spans in run_spans for span in spans))
+    all_tasks = existing_tasks + [task for task in session_tasks if task not in existing_tasks]
+    task_index_of = {task: index for index, task in enumerate(all_tasks)}
+    info = {"chunks_size": existing_info.get("chunks_size", V21_CHUNKS_SIZE) if existing_info else V21_CHUNKS_SIZE}
+    episode_offset = existing_info["total_episodes"] if existing_info else 0
+    frame_offset = existing_info["total_frames"] if existing_info else 0
+
+    episodes, episode_stats, video_shapes, offset = [], [], {}, 0
+    with (
+        tempfile.TemporaryDirectory(prefix=".export-", dir=output_root) as temporary,
+        connect(path) as db,
+    ):
+        build_root = Path(temporary)
+        renderer = export_views.Renderer(
+            path, meta, db, video, grid, state,
+            **({"hand_crop_m": hand_crop_m} if hand_crop_m else {}),
+        )
+        head_pose = HeadPose(meta, db, video) if extra["with_head"] else None
+        for local_episode, (run, label) in enumerate(runs):
+            episode = episode_offset + local_episode
+            spans = run_spans[local_episode]
+            indices, values, row = _episode_frames(
+                state, good, grid, fps, run, label, spans, episode,
+                frame_offset + offset, task_index_of, path.name, extra, head_pose,
+            )
+            # jsonl holds the spans as a list (v3.0's parquet as JSON text)
+            row["subtask_spans"] = json.loads(row["subtask_spans"])
+            # Head pose / gravity are NaN on frames without a head pose: their
+            # statistics are over the valid frames only.
+            stats = {key: _feature_stats(value) for key, value in values.items() if key not in HEAD_FEATURES}
+            if head_pose is not None:
+                stats.update(_head_stats(values))
+            built = _v21_file(build_root, info, episode)
+            built.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(_data_table({key: value.tolist() for key, value in values.items()}), built)
+            for item in selection:
+                key = "observation.images." + item["key"]
+                image_stats, writer = _ImageStats(), None
+                try:
+                    for i, span in zip(indices, spans):
+                        # the subtask's own start / end (the goal-image view)
+                        rgb = renderer.frame(item["id"], i, {**label, **span})
+                        if writer is None:
+                            writer = FfmpegVideoWriter(
+                                _v21_file(build_root, info, episode, key), rgb.shape[:2], fps
+                            )
+                            video_shapes[item["key"]] = rgb.shape[:2]
+                        writer.write(rgb)
+                        image_stats.add(rgb)
+                    writer.close()
+                except BaseException:
+                    if writer is not None:
+                        writer.abort()
+                    raise
+                stats[key] = image_stats.result()
+            episodes.append(row)
+            episode_stats.append({"episode_index": episode, "stats": stats})
+            offset += len(indices)
+
+        for row in episodes:
+            built = [_v21_file(build_root, info, row["episode_index"])] + [
+                _v21_file(build_root, info, row["episode_index"], "observation.images." + name)
+                for name in keys
+            ]
+            for source in built:
+                target = output_root / source.relative_to(build_root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(source), str(target))
+
+    _write_jsonl(meta_dir / "episodes.jsonl", _read_jsonl(meta_dir / "episodes.jsonl") + episodes)
+    all_stats = _read_jsonl(meta_dir / "episodes_stats.jsonl") + episode_stats
+    _write_jsonl(meta_dir / "episodes_stats.jsonl", all_stats)
+    _write_jsonl(tasks_path, [{"task_index": i, "task": task} for i, task in enumerate(all_tasks)])
+
+    total_episodes = episode_offset + len(episodes)
+    total_frames = frame_offset + offset
+    chunks_size = info["chunks_size"]
+    write_json(
+        meta_dir / "info.json",
+        {
+            "codebase_version": "v2.1",
+            "robot_type": "tj_marvin_teleop" if extra["teleop"] else "insight_aruco",
+            "total_episodes": total_episodes,
+            "total_frames": total_frames,
+            "total_tasks": len(all_tasks),
+            "total_videos": total_episodes * len(keys),
+            "total_chunks": -(-total_episodes // chunks_size),
+            "chunks_size": chunks_size,
+            "fps": fps,
+            "splits": {"train": f"0:{total_episodes}"},
+            "data_path": V21_DATA_PATH,
+            "video_path": V21_VIDEO_PATH,
+            "features": _dataset_features(existing_info, video_shapes, fps, extra),
+            "action_semantics": ACTION_SEMANTICS,
+            "coordinate_frame": coordinate_frame,
+            "rotation_6d": "first two rotation matrix rows",
+        },
+    )
+    write_json(meta_dir / "stats.json", _aggregate_stats([row["stats"] for row in all_stats]))
+    write_json(
+        meta_dir / "modality.json",
+        _modality(keys, {item["key"]: item for item in selection}, "meta/tasks.jsonl", joints=extra["teleop"]),
+    )
+    source_datasets.append(
+        {
+            "source_session": path.name,
+            "episodes": len(episodes),
+            "pose_trajectory": report["pose_trajectory"],
+            "frames": offset,
+            "tasks": session_tasks,
+        }
+    )
+    write_json(
+        output_root / "meta/manifest.json",
+        _dataset_manifest(
+            "lerobot_v2.1_aruco_absolute_ee_merged", output_root, total_episodes, total_frames,
+            fps, keys, selection, meta, report, all_tasks, source_datasets, extra["teleop"],
+        ),
+    )
+    (meta_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    write_json(
+        meta_dir / f"sessions/{path.name}.json",
+        {"segments": segments, "qc": report},
+    )
+    return {
+        "path": str(output_root),
+        "episodes_added": len(episodes),
+        "frames_added": offset,
+        "total_episodes": total_episodes,
+        "total_frames": total_frames,
     }

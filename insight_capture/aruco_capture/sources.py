@@ -1,4 +1,10 @@
-"""ROS head input, optional USB/ROS RGB and line-based serial widths."""
+"""ROS head input, optional USB/ROS RGB and line-based serial widths.
+
+This is the local mode, with every device on this host. With "edge" in
+capture.json the devices sit on the RDK X5 board instead and edge.py feeds
+Capture; it shares the encoder line parser (handle_serial_line) and the
+binding checks (validate_bindings) from here.
+"""
 
 import json
 import copy
@@ -15,10 +21,15 @@ import numpy as np
 
 from insight_capture.runtime.mapping.geometry import PoseSample, matrix_from_transform
 from .devices import local_device, scan_devices, valid_device
-from .capture import write_json
+from .capture import RawImage, write_json
+from . import encoder_line, stereo_pose
 from .v4l2_reader import HEADER as FRAME_HEADER
+from .v4l2_reader import command_args as reader_args
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+# Started by file path: the reader needs only the standard library, so the
+# package (and whatever its __init__ imports) is not loaded per camera.
+READER = Path(__file__).resolve().with_name("v4l2_reader.py")
 
 
 def _create_ros_node(capture):
@@ -31,9 +42,15 @@ def _create_ros_node(capture):
     import rclpy
     from geometry_msgs.msg import PoseStamped
     from rclpy.node import Node
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import (
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+        qos_profile_sensor_data,
+    )
+    from rclpy.serialization import deserialize_message
     from rclpy.time import Time
-    from sensor_msgs.msg import CameraInfo, CompressedImage, Imu
+    from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu
     from tf2_ros import Buffer, TransformListener
 
     from rclpy.signals import SignalHandlerOptions
@@ -50,7 +67,7 @@ def _create_ros_node(capture):
 
     last_vio_received = None
 
-    def vio(message):
+    def vio_sample(message):
         nonlocal last_vio_received
         p, q = message.pose.position, message.pose.orientation
         position, quaternion = [p.x, p.y, p.z], [q.x, q.y, q.z, q.w]
@@ -76,7 +93,50 @@ def _create_ros_node(capture):
             {"position": position, "quaternion_xyzw": quaternion},
         )
 
-    def info(message):
+    def vio(message):
+        vio_sample(message)
+        # The spin thread takes one message per subscription per wait. When it
+        # falls behind (busy process: 25-66 VIO callbacks/s were seen against
+        # Insight9's 100 Hz), the rest pile up in the reader and get there late
+        # or not at all. Take whatever is already waiting now, so frames that
+        # wait for their VIO sample get it a spin cycle earlier.
+        subscription = bound.get(head["vio_topic"])
+        if subscription is not None:
+            try:
+                with subscription.handle:
+                    for _ in range(100):
+                        taken = subscription.handle.take_message(
+                            subscription.msg_type, subscription.raw
+                        )
+                        if taken is None:
+                            break
+                        vio_sample(taken[0])
+            except Exception:
+                pass  # e.g. destroyed by a rebind: the next callback carries on
+        capture.vio_added()  # wakes frames waiting for these samples
+
+    # CameraInfo comes with every frame (3 x 20 Hz with stereo tracking) and
+    # only its stamp changes. Its subscriptions are raw: a message whose bytes
+    # after the stamp (the 4-byte CDR encapsulation header, then sec and
+    # nanosec) equal the last one is skipped without being deserialised.
+    last_info = {}
+
+    def changed_info(key, data):
+        """The CameraInfo in `data` if it differs from the last one, else None."""
+        body = bytes(data[12:])
+        if last_info.get(key) == body:
+            return None
+        try:
+            message = deserialize_message(data, CameraInfo)
+        except Exception:
+            return None
+        last_info[key] = body
+        return message
+
+    def info(data):
+        message = changed_info("rgb", data)
+        if message is None:
+            return
         intrinsic = (
             np.array(message.p).reshape(3, 4)[:, :3]
             if head.get("rectified", True)
@@ -110,14 +170,36 @@ def _create_ros_node(capture):
             )
         except Exception:
             pass
+        if "left_frame" in head:
+            # Stereo tracking: IMU -> left infrared camera, from TF like the RGB
+            # one. Looked up in either mode, so a switch to stereo finds it ready.
+            try:
+                value = tf.lookup_transform(
+                    head["imu_frame"], head["left_frame"], Time()
+                ).transform
+                t, q = value.translation, value.rotation
+                capture.imu_from_left = matrix_from_transform(
+                    [t.x, t.y, t.z], [q.x, q.y, q.z, q.w]
+                )
+            except Exception:
+                pass
 
     node.create_timer(1, extrinsic)
 
     gravity = None
+    gravity_samples = 0
     imu_from_frame = {head["imu_frame"]: np.eye(3), "": np.eye(3)}
+    imu_topic = head.get("imu_topic", head["vio_topic"].rsplit("/", 1)[0] + "/imu")
+
+    def imu_wanted():
+        """The IMU (~340 Hz, by far the busiest topic for the spin thread) is
+        only needed for the gravity direction, which capture.start() requires
+        when VIO is off. With VIO on it is still taken for its first second, so
+        a gravity estimate exists either way, then unsubscribed."""
+        return not capture.config.get("vio_enabled", True) or gravity_samples < 300
 
     def imu(message):
-        nonlocal gravity
+        nonlocal gravity, gravity_samples
         a = message.linear_acceleration
         accel = np.array([a.x, a.y, a.z])
         # At rest the accelerometer reads +1 g pointing up; skip samples
@@ -135,6 +217,7 @@ def _create_ros_node(capture):
             )[:3, :3]
         accel = imu_from_frame[frame] @ accel
         gravity = accel if gravity is None else 0.98 * gravity + 0.02 * accel
+        gravity_samples += 1
         capture.pose.gravity_up = gravity / np.linalg.norm(gravity)
 
     def image_callback(name, compressed):
@@ -148,33 +231,142 @@ def _create_ros_node(capture):
 
         return receive
 
+    def head_raw(message):
+        """Uncompressed head image (head.image_topic without /compressed). Only
+        its fields go along: conversion, rotation and JPEG encoding run on the
+        capture's head pool, not on this spin thread."""
+        capture.submit(
+            "image",
+            "head",
+            stamp(message),
+            RawImage(
+                message.encoding,
+                message.height,
+                message.width,
+                message.step,
+                np.frombuffer(message.data, np.uint8),
+            ),
+        )
+
+    # ---- Stereo tracking (capture.tracking = "stereo"): the rectified infrared
+    # pair and its two CameraInfo, subscribed only while that option is chosen.
+    # Callbacks run on the single spin thread, and an exception escaping one
+    # would stop rclpy.spin(), so none may raise.
+    stereo_infos = {}
+
+    def stereo_info(side):
+        def receive(data):
+            message = changed_info(side, data)
+            if message is None:
+                return
+            stereo_infos[side] = (list(message.p), message.width, message.height)
+            if len(stereo_infos) == 2:
+                (left_p, width, height), (right_p, _, _) = (
+                    stereo_infos["left"],
+                    stereo_infos["right"],
+                )
+                capture.stereo = stereo_pose.calibration(left_p, right_p, width, height)
+
+        return receive
+
+    pending = {"left": None, "right": None}
+
+    def stereo_image(side):
+        """Pair left/right images by stamp (one exposure, within 2 ms) and
+        submit each pair once."""
+        other = "right" if side == "left" else "left"
+
+        def receive(message):
+            if capture.tracking != "stereo":
+                return  # switched back to RGB; unsubscribed at the next bind tick
+            if message.encoding not in ("mono8", "8UC1"):
+                capture.source_state(
+                    "stereo/head", "invalid", f"红外图须为 mono8，收到 {message.encoding}"
+                )
+                return
+            try:
+                image = (
+                    np.frombuffer(message.data, np.uint8)
+                    .reshape(message.height, message.step)[:, : message.width]
+                    .copy()
+                )
+            except (TypeError, ValueError):
+                capture.source_state("stereo/head", "invalid", "红外图尺寸与数据长度不符")
+                return
+            current = (stamp(message), image)
+            pending[side] = current
+            mate = pending[other]
+            if mate is not None and abs(mate[0] - current[0]) <= 2_000_000:
+                left, right = (current, mate) if side == "left" else (mate, current)
+                pending["left"] = pending["right"] = None
+                capture.submit("stereo", "head", left[0], (left[1], right[1]))
+
+        return receive
+
     # Only bind each head subscription once a live publisher is actually
     # visible on the ROS graph — creating it speculatively would sit there
     # silently matching nothing if Insight9 isn't really reachable yet.
+    # A compressed head topic (…/compressed) carries JPEG; any other topic is
+    # read as an uncompressed sensor_msgs/Image.
+    # (topic, type, callback, raw): raw subscriptions get the serialized bytes.
+    head_compressed = head["image_topic"].endswith("/compressed")
     head_subscriptions = (
-        (head["vio_topic"], PoseStamped, vio),
-        (head["info_topic"], CameraInfo, info),
-        (head["image_topic"], CompressedImage, image_callback("head", True)),
+        (head["vio_topic"], PoseStamped, vio, False),
+        (head["info_topic"], CameraInfo, info, True),
         (
-            head.get("imu_topic", head["vio_topic"].rsplit("/", 1)[0] + "/imu"),
-            Imu,
-            imu,
+            head["image_topic"],
+            CompressedImage if head_compressed else Image,
+            image_callback("head", True) if head_compressed else head_raw,
+            False,
         ),
+        (imu_topic, Imu, imu, False),
     )
-    bound = set()
+    stereo_subscriptions = ()
+    if not capture.stereo_missing():
+        stereo_subscriptions = (
+            (head["left_info_topic"], CameraInfo, stereo_info("left"), True),
+            (head["right_info_topic"], CameraInfo, stereo_info("right"), True),
+            (head["left_topic"], Image, stereo_image("left"), False),
+            (head["right_topic"], Image, stereo_image("right"), False),
+        )
+    bound = {}  # topic -> subscription
+    # VIO keeps 50 samples (0.5 s at 100 Hz) instead of the sensor-data 5, so a
+    # spin thread held up by the busy process catches up instead of losing the
+    # samples frames are later looked up against.
+    vio_qos = QoSProfile(
+        history=HistoryPolicy.KEEP_LAST, depth=50, reliability=ReliabilityPolicy.BEST_EFFORT
+    )
 
     def bind_head_subscriptions():
-        for topic, msg_type, callback in head_subscriptions:
+        stereo_mode = capture.tracking == "stereo"
+        wanted = [
+            entry for entry in head_subscriptions if entry[0] != imu_topic or imu_wanted()
+        ]
+        if stereo_mode:
+            wanted += stereo_subscriptions
+        else:
+            # RGB tracking (also right after switching back from the page): the
+            # infrared pair is ~14 MB/s at 20 Hz, so it is not received at all.
+            pending["left"] = pending["right"] = None
+        # Drop what is no longer wanted: the infrared pair after a switch to RGB
+        # tracking, the IMU once VIO provides the head pose.
+        keep = {entry[0] for entry in wanted}
+        for topic in [topic for topic in bound if topic not in keep]:
+            node.destroy_subscription(bound.pop(topic))
+        for topic, msg_type, callback, raw in wanted:
             if topic in bound:
                 # Once bound, DDS re-matches a publisher that comes and
                 # goes on its own; only a missing network interface needs
                 # the outer restart, which rebuilds this from scratch.
                 continue
             if node.get_publishers_info_by_topic(topic):
-                node.create_subscription(
-                    msg_type, topic, callback, qos_profile_sensor_data
+                bound[topic] = node.create_subscription(
+                    msg_type,
+                    topic,
+                    callback,
+                    vio_qos if topic == head["vio_topic"] else qos_profile_sensor_data,
+                    raw=raw,
                 )
-                bound.add(topic)
 
     node.create_timer(1, bind_head_subscriptions)
 
@@ -336,6 +528,10 @@ class SourceManager:
         self.capture, self.node, self.image_callback = capture, node, image_callback
         self.handles = []
 
+    def scan(self):
+        """The page's device list (edge.py asks the board instead)."""
+        return scan_devices()
+
     def _bind_topic(self, item):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CompressedImage, Image
@@ -425,11 +621,11 @@ class SourceManager:
             with capture.lock:
                 capture.config.update(settings)
                 for key in list(capture.source_states):
-                    if key not in ("image/head", "vio/head", "calibration"):
+                    if key not in ("image/head", "vio/head", "stereo/head", "calibration"):
                         capture.source_states.pop(key, None)
                 capture.grippers.clear()
                 for key in list(capture.latest):
-                    if key != "image/head" and key != "vio/head":
+                    if key not in ("image/head", "vio/head", "stereo/head"):
                         capture.latest.pop(key, None)
                         capture.arrivals.pop(key, None)
                 for key in list(capture.preview):
@@ -437,10 +633,8 @@ class SourceManager:
                         capture.preview.pop(key, None)
             try:
                 self.start()
-                write_json(
-                    capture.root / "_devices.json",
-                    {**settings, "fps": capture.config.get("fps", 20)},
-                )
+                # With fps, VIO and tracking too, so a device change keeps them.
+                capture.save_devices()
                 _sync_device_template(capture, settings)
             except Exception:
                 self.close()
@@ -470,7 +664,16 @@ def _sync_device_template(capture, settings):
         print(f"[devices] 无法同步设备绑定到 {capture.config_path}: {exc}")
 
 
-def validate_bindings(value, current):
+def local_identity(device, kind):
+    """What makes two bindings the same device on this host: the node the
+    path resolves to."""
+    return os.path.realpath(local_device(device))
+
+
+def validate_bindings(value, current, available=None, identity=local_identity):
+    """Check the page's rgb / serial bindings against `available` (a device
+    scan: this host's by default, the board's in edge mode). identity(device,
+    kind) tells which bindings name the same device."""
     if not isinstance(value, dict) or set(value) != {"rgb", "serial"}:
         raise ValueError("设备配置须包含 rgb 和 serial")
     if not isinstance(value["rgb"], list) or not isinstance(value["serial"], list):
@@ -486,7 +689,8 @@ def validate_bindings(value, current):
     result = copy.deepcopy(value)
     used = set()
     assigned_hands = set()
-    available = scan_devices()
+    if available is None:
+        available = scan_devices()
     for kind, items in (("video", result["rgb"]), ("serial", result["serial"])):
         for item in items:
             if not isinstance(item, dict):
@@ -502,10 +706,10 @@ def validate_bindings(value, current):
                     ),
                     item["device"],
                 )
-                identity = os.path.realpath(local_device(item["device"]))
-                if identity in used:
+                same = identity(item["device"], kind)
+                if same in used:
                     raise ValueError("同一个设备不能重复绑定")
-                used.add(identity)
+                used.add(same)
                 if kind == "video":
                     item.pop("topic", None)
                     item.pop("compressed", None)
@@ -539,6 +743,19 @@ def validate_bindings(value, current):
                     120 if key == "fps" else 8192
                 ):
                     raise ValueError("相机分辨率或帧率超出范围")
+            if kind == "video":
+                if "auto_exposure" in item and not isinstance(item["auto_exposure"], bool):
+                    raise ValueError("自动曝光须为 true 或 false")
+                if "exposure_time_absolute" in item:
+                    value = item["exposure_time_absolute"]
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or value != int(value)
+                        or not 1 <= value <= 10000
+                    ):
+                        raise ValueError(f"{item.get('name', '相机')} 的曝光须为 1–10000 的整数（单位 0.1 ms）")
+                    item["exposure_time_absolute"] = int(value)
     return result
 
 
@@ -571,43 +788,16 @@ def usb_worker(capture, item, stop=None):
             path = local_device(device) # 转换到docker容器内的设备路径
             if not os.path.exists(path):
                 raise OSError("相机未连接")
-            if item.get("auto_exposure") is False:
-                # exposure_dynamic_framerate=0 keeps the configured fps: when it is
-                # on, the camera may stretch frame intervals to fit the exposure.
-                # Set on its own: v4l2-ctl applies one -c list atomically, so a
-                # camera without this control would also reject the others.
-                subprocess.run(
-                    ["v4l2-ctl", "-d", path, "-c", "exposure_dynamic_framerate=0"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-                ctrl_args = ["v4l2-ctl", "-d", path, "-c", "auto_exposure=1"]
-                if "exposure_time_absolute" in item:
-                    ctrl_args += [
-                        "-c",
-                        f"exposure_time_absolute={item['exposure_time_absolute']}",
-                    ]
-                subprocess.run(
-                    ctrl_args,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
             # A child process bounds V4L2 driver stalls as well as unplug
             # failures. It passes the camera's own JPEG through untouched and
             # stamps each frame with the V4L2 kernel capture time, so the
             # recorded time no longer includes decode/re-encode/pipe delays.
+            # It also sets the frame rate and, with auto_exposure false, the
+            # manual exposure (exposure_dynamic_framerate=0 keeps the
+            # configured fps: when it is on, the camera may stretch frame
+            # intervals to fit the exposure).
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "insight_capture.aruco_capture.v4l2_reader",
-                    path,
-                    str(item.get("width", 0)),
-                    str(item.get("height", 0)),
-                    str(item.get("fps", 0)),
-                ],
+                [sys.executable, str(READER), path, *reader_args(item)],
                 stdout=subprocess.PIPE,
                 stderr=errors,
                 cwd=PACKAGE_ROOT,
@@ -666,6 +856,44 @@ def usb_worker(capture, item, stop=None):
         stop.wait(1)
 
 
+def handle_serial_line(capture, item, index, line, device, stop=None, received=None):
+    """One line from encoder serial port `index` (configured as `item`), parsed
+    by encoder_line (the board's recorder parses it the same way): info / error
+    lines go to the page's serial log, calibration-mode angle readings to
+    capture.serial_angle, widths to capture.submit("gripper", ...). Used by
+    serial_worker below and by edge.py for the lines the RDK X5 board forwards
+    (`received`: when the board read the line, on this host's clock; None
+    means now)."""
+    key = f"serial/{index}"
+    try:
+        kind, value = encoder_line.parse(item, line)
+    except encoder_line.ERRORS as exc:
+        capture.source_state(key, "invalid", "串口格式错误: " + str(exc), device)
+        return
+    if kind == "info":
+        capture.log_serial(index, value)
+    elif kind == "error":
+        if value["error"] != "read error":
+            capture.log_serial(index, value)
+        capture.source_state(
+            key, "invalid", "编码器上报: " + str(value["error"]), device
+        )
+    elif kind == "angle":
+        capture.serial_angle[index] = {**value, "t": time.monotonic()}
+        capture.source_state(key, "invalid", "标定模式：等待记录标定点", device)
+    else:
+        if not capture.stop_event.is_set() and not (stop and stop.is_set()):
+            for arm, sample in value:
+                capture.submit("gripper", arm, 0, sample, received)
+        valid = all(sample["valid"] for _, sample in value)
+        capture.source_state(
+            key,
+            "ready" if valid else "invalid",
+            "" if valid else "开合度超出标定范围",
+            device,
+        )
+
+
 def serial_worker(capture, item, stop=None, index=0):
     import serial
 
@@ -705,89 +933,8 @@ def serial_worker(capture, item, stop=None, index=0):
                             line, _, rest = data.partition(b"\n")
                             data = bytearray(rest)
                             line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                values = json.loads(line)
-                                if not isinstance(values, dict):
-                                    raise ValueError("串口须输出 JSON 对象")
-                                if "info" in values:
-                                    capture.log_serial(index, values)
-                                    continue
-                                if "error" in values:
-                                    if values["error"] != "read error":
-                                        capture.log_serial(index, values)
-                                    capture.source_state(
-                                        key, "invalid", "编码器上报: " + str(values["error"]), device
-                                    )
-                                    continue
-                                if "angle_degree" in values and "opening_mm" not in values:
-                                    capture.serial_angle[index] = {
-                                        "angle_degree": values["angle_degree"],
-                                        "raw": values.get("raw"),
-                                        "t": time.monotonic(),
-                                    }
-                                    capture.source_state(
-                                        key, "invalid", "标定模式：等待记录标定点", device
-                                    )
-                                    continue
-                                hands_cfg = item.get("hands", "both")
-                                if "left" in values or "right" in values:
-                                    readings = {
-                                        arm: float(values[arm])
-                                        for arm in ("left", "right")
-                                        if arm in values and hands_cfg in (arm, "both")
-                                    }
-                                elif "opening_mm" in values:
-                                    if hands_cfg not in ("left", "right"):
-                                        raise ValueError(
-                                            "单通道编码器须在 hands 中指定 left 或 right"
-                                        )
-                                    readings = {
-                                        hands_cfg: float(values["opening_mm"]) / 1000.0
-                                    }
-                                else:
-                                    raise ValueError("缺少 left/right 或 opening_mm 字段")
-                                count = 0
-                                valid_all = True
-                                for arm, raw_value in readings.items():
-                                    calibration = item.get(arm, {})
-                                    width = raw_value * calibration.get(
-                                        "scale_m", 1
-                                    ) + calibration.get("offset_m", 0)
-                                    valid = bool(
-                                        np.isfinite(width)
-                                        and 0
-                                        <= width
-                                        <= calibration.get("max_width_m", 0.1)
-                                    )
-                                    valid_all &= valid
-                                    count += 1
-                                    if not stopped(capture, stop):
-                                        capture.submit(
-                                            "gripper",
-                                            arm,
-                                            0,
-                                            {
-                                                "raw": raw_value
-                                                if np.isfinite(raw_value)
-                                                else None,
-                                                "width_m": width if valid else None,
-                                                "valid": valid,
-                                            },
-                                        )
-                                if not count:
-                                    raise ValueError("未收到所选 left/right 编码器通道")
-                                capture.source_state(
-                                    key,
-                                    "ready" if valid_all else "invalid",
-                                    "" if valid_all else "开合度超出标定范围",
-                                    device,
-                                )
-                            except (ValueError, TypeError, AttributeError) as exc:
-                                capture.source_state(
-                                    key, "invalid", "串口格式错误: " + str(exc), device
-                                )
+                            if line:
+                                handle_serial_line(capture, item, index, line, device, stop)
                 finally:
                     with capture.serial_lock:
                         capture.serial_ports.pop(index, None)

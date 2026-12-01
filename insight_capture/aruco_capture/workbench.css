@@ -1878,6 +1878,24 @@ dialog p {
   font-size: 10px;
   color: var(--muted);
 }
+.exposure-options {
+  flex-wrap: wrap;
+}
+.rgb-options input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.exposure-options button {
+  margin-left: auto;
+  padding: 3px 10px;
+  font-size: 11px;
+}
+.exposure-all {
+  grid-column: 1 / -1;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
 .serial-options label {
   font-size: 10px;
   white-space: nowrap;
@@ -3092,4 +3110,261 @@ body[data-mode="quality"] .topbar {
 body[data-capture-mode="teleop"] .serial-row,
 body[data-mode="capture"][data-capture-mode="teleop"] [data-view="camera"] {
   display: none;
+}
+/* Subtask labelling (子任务标注): the recording's episodes on the left, the
+   shared subtask list on the right. Subtask n wears colour --span of .span-n
+   on the timeline, in the episodes' span lists and in the shared list. */
+.span-1 { --span: #69cde4; }
+.span-2 { --span: #ffb77d; }
+.span-3 { --span: #7cd8b2; }
+.span-4 { --span: #c9a2ff; }
+.span-5 { --span: #f3c46b; }
+.span-6 { --span: #ff9b9b; }
+.span-7 { --span: #83abff; }
+.span-8 { --span: #dfe58a; }
+.span-9 { --span: #f29fd8; }
+.subtask-panel {
+  display: grid;
+  grid-template-columns: minmax(320px, 1.25fr) minmax(260px, 0.75fr);
+  border-top: 1px solid var(--line);
+}
+.subtask-labels,
+.subtask-table {
+  padding: 20px;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  min-width: 0;
+}
+.subtask-labels {
+  border-right: 1px solid var(--line);
+}
+.subtask-labels .section-title,
+.subtask-table .section-title {
+  margin-bottom: 0;
+}
+.key-help {
+  list-style: none;
+  margin: 0;
+  padding: 10px 12px;
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #14243a;
+}
+kbd {
+  display: inline-block;
+  min-width: 20px;
+  padding: 0 5px;
+  margin-right: 4px;
+  border: 1px solid #4a5f7b;
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: #22344d;
+  color: var(--text);
+  font: 11px/17px ui-monospace, "DejaVu Sans Mono", monospace;
+  text-align: center;
+}
+.chain-summary {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.span-list,
+.subtask-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.span-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #14243a;
+  cursor: pointer;
+}
+.span-list li:hover {
+  background: #1a2d46;
+}
+.span-list li.current {
+  background: #1f3550;
+  box-shadow: inset 3px 0 0 var(--span, var(--cyan));
+}
+.span-list small {
+  color: var(--muted);
+}
+.subtask-table > label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.subtask-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.subtask-list input {
+  min-width: 0;
+}
+#addSubtask {
+  justify-self: start;
+  margin-left: 0;
+}
+.tag {
+  display: inline-flex;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f1a28;
+  background: var(--span, #69cde4);
+}
+.segment-track button.span {
+  background: #24405a;
+  background: color-mix(in srgb, var(--span) 32%, #122035);
+  border-color: var(--span);
+  color: var(--text);
+}
+.segment-track button.span.current {
+  filter: none;
+  background: color-mix(in srgb, var(--span) 55%, #122035);
+}
+.segment-track .node {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #ffffff;
+  opacity: 0.9;
+  pointer-events: none;
+  z-index: 2;
+}
+.segment-track .pending {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border: 1px dashed var(--amber);
+  border-radius: 3px;
+  background: rgba(243, 196, 107, 0.08);
+  pointer-events: none;
+}
+.node-dot {
+  display: inline-block;
+  width: 2px;
+  height: 10px;
+  margin: 0 4px 0 2px;
+  background: #ffffff;
+  vertical-align: -1px;
+}
+/* An episode's start node: wider, amber, drawn from the start rightwards. */
+.segment-track .node.start {
+  width: 4px;
+  margin-left: 0;
+  background: var(--amber);
+  opacity: 1;
+}
+.node-dot.start {
+  width: 4px;
+  background: var(--amber);
+}
+.pending-dot {
+  display: inline-block;
+  width: 14px;
+  height: 9px;
+  margin: 0 4px 0 2px;
+  border: 1px dashed var(--amber);
+  border-radius: 2px;
+  vertical-align: -1px;
+}
+.episode-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+.episode {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.episode.current {
+  border-color: var(--amber);
+}
+.episode-head {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: center;
+}
+.episode-head small {
+  color: var(--muted);
+}
+.episode-head .episode-title {
+  margin-left: 0;
+  padding: 3px 8px;
+  font-weight: 600;
+  text-align: left;
+}
+.episode-head .delete-action {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+@media (max-width: 960px) {
+  .subtask-panel {
+    grid-template-columns: 1fr;
+  }
+  .subtask-labels {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+/* 标注方式 on the review page: 片段编辑 or 快速子任务 (body data-label-mode). */
+body:not([data-label-mode="quick"]) .label-quick,
+body[data-label-mode="quick"] .label-segments {
+  display: none !important;
+}
+.label-mode {
+  margin-right: 10px;
+}
+/* 设备: this host's devices or the RDK X5 board (profiles.py). */
+.device-profile {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.device-profile select {
+  padding: 3px 6px;
+  font-size: 12px;
+}
+/* 遥操作: poses come from the robot, so the UMI-only switches go; and a board
+   setup has no robot next to it. */
+body[data-mode="capture"][data-capture-mode="teleop"] .umi-only,
+body[data-edge="1"] [data-capture-mode="teleop"] {
+  display: none;
+}
+/* The live-capture settings belong to 实时采集; the other pages keep only the
+   hand colours (with the board / stereo controls the row no longer fits
+   between the two drawers). */
+body:not([data-mode="capture"]) .legend > :is(.device-profile, .mode-toggle, .sample-rate, .vio-toggle, #tableCalibrate) {
+  display: none;
+}
+.legend {
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }

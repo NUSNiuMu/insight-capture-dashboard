@@ -28,7 +28,7 @@ docker compose version
 
 ```bash
 # 首次构建
-docker compose -f deploy/aruco/compose.yml build
+docker compose -f deploy/aruco/compose.yml build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 docker compose -f deploy/aruco/compose.yml up -d
 
 # 重新构建
@@ -42,10 +42,10 @@ docker compose -f deploy/aruco/compose.yml logs --tail=100
 docker compose -f deploy/aruco/compose.yml down
 ```
 
-没有 Compose 插件时，也可直接运行（需 BuildKit，Dockerfile 使用了 cache mount）：
+没有 Compose/Buildx 插件时，也可直接运行：
 
 ```bash
-docker build -f deploy/aruco/Dockerfile -t insight-aruco-capture:local .
+DOCKER_BUILDKIT=0 docker build --network host -f deploy/aruco/Dockerfile -t insight-aruco-capture:local .
 mkdir -p outputs/aruco-capture outputs/lerobot_datasets
 docker run -d --name insight-aruco-capture --network host --init \
   --restart unless-stopped --stop-signal SIGINT \
@@ -55,12 +55,12 @@ docker run -d --name insight-aruco-capture --network host --init \
   --device-cgroup-rule='c 188:* rw' \
   --device-cgroup-rule='c 166:* rw' \
   -v /dev:/host-dev:ro \
-  -v "$PWD/config/devices/x86-aruco/capture.json:/app/config/devices/x86-aruco/capture.json" \
+  -v "$PWD/config/devices/x86-aruco/capture.json:/app/config/devices/x86-aruco/capture.json:ro" \
   -v "$PWD/outputs:/app/outputs" \
   insight-aruco-capture:local
 ```
 
-镜像默认使用腾讯云 pip 源、Aliyun apt 源和 USTC ROS 2 apt 源，x86（amd64）和 Jetson（arm64）都适用。如需更换，可在构建命令中添加 `--build-arg PIP_INDEX_URL=...`、`--build-arg APT_MIRROR=...`（只写主机，如 `http://archive.ubuntu.com`，路径自动保留）或 `--build-arg ROS_MIRROR=...`，仅影响镜像构建，不修改主机全局配置。不要把 pip 源设为 Aliyun：它对 HTTP/1.1 限速约 160 KB/s，而 pip 只使用 HTTP/1.1。也不要用 USTC：它把大文件重定向到清华，部分网络（如 Jetson 所在网络）会被返回 403。
+下载较慢时可在构建命令中添加 `--build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/`，仅影响镜像构建，不修改主机全局 pip 配置。
 
 停止用 `docker stop insight-aruco-capture`，再次启动用 `docker start insight-aruco-capture`，日志用 `docker logs --tail=100 insight-aruco-capture`。代码修改后重新构建镜像并重建容器，录制数据保留在宿主机目录；配置修改只需停录后重启容器。
 
@@ -73,25 +73,55 @@ python3 -m insight_capture.aruco_capture.app --config config/devices/x86-aruco/c
 
 依赖见 `deploy/aruco/Dockerfile`。镜像使用 ROS Humble/Ubuntu 22.04 的多架构基础镜像，不包含 Jetson、TensorRT、模型权重或浏览器。相机发现使用 host 网络；设备须与主机网络互通，`ros_domain_id` 须与 Insight9 一致。
 
-使用方式参考如下视频：
+## 设备切换（本机直连 / RDK X5 采集板）
 
-<video src="./source/二指UMI数采指南.mp4" controls width="360"></video>
+“实时采集”页右上的“设备”下拉框在两套设备之间切换（`profiles.py`）：
 
-（GitHub 网页预览支持直接播放内嵌视频；若在不支持 `<video>` 标签的 Markdown 查看器里看不到播放器，可点击 [二指UMI数采指南.mp4](./source/二指UMI数采指南.mp4) 下载后用本地播放器打开。）
+- **本机直连**：`config/devices/x86-aruco/capture.json` 本身，Insight9、USB 相机和编码器接在运行工作台的这台电脑上（229 现在的接法），经 ROS / V4L2 读取，本机录制；遥操作采集只在这一套下可用。
+- **RDK X5 采集板**：`config/devices/x86-aruco/profiles/rdk_x5.json` 叠加在 `capture.json` 上（只写和本机不同的键：`edge` 板子地址、`/c1` 的 Insight9 话题、帧率、鱼眼相机与曝光、`table_marker` 等，对象逐键合并，其余整体替换；cube 几何等共用）。设备接在板子上，由板子录制（见下一节）。
+
+切换时先检查没有在录制、导出或离线重算，记下选择（`outputs/aruco-capture/_profile.json`），然后服务正常关闭（释放相机、编码器和 ROS）并用新配置原地重启，约 10 秒，页面自动重连。两套设备的端口绑定和页面设置分开存（本机 `_devices.json`，板子 `_devices.rdk_x5.json`），来回切换不会互相覆盖。在 `profiles/` 下再放一个 JSON（带 `_label`）就多一个选项。接口：`GET /api/profiles`（可选设备与当前设备）、`POST /api/profiles {"profile": "rdk_x5"}`。
+
+## RDK X5 采集板模式（edge）
+
+Insight9、4 路鱼眼和 2 个编码器都接在 RDK X5 上。**板子负责采集和录制**（存在板子的 TF 卡上，有没有笔记本都能录）；**笔记本负责检测、解算和可视化**：实时画面与轨迹、开始/停止录制、把录好的数据拷过来做离线解算、回放、标注和导出。
+
+- 板子：`edge_agent.py`（systemd 服务 `insight-edge`）订阅 Insight9 的 ROS2 话题，用 `v4l2_reader.py` 读鱼眼（相机原始 JPEG 直通，带内核采集时间戳），读编码器串口。录制存到板子的 `~/aruco-capture/<名称>_<时间>/`，格式和工作台本机录制相同（`capture.sqlite3` + `session.json` + `segments.json`）：头部图像在板子上转成 JPEG（顺时针转 90°，同本机录制），鱼眼存相机原始 JPEG，VIO 和编码器开合度存 JSON；**不存位姿**，位姿在笔记本上离线解算。页面「定位」选「红外双目」时，板子还录 Insight9 的两路红外图（灰度 JPEG，质量 90，不旋转；`kind` 是 `infrared`、`name` 是 `left` / `right`，回放和导出不把它们当相机画面）和两路红外 CameraInfo、IMU→左红外外参（`session.json` 的 `stereo_infos`、`imu_from_left`，`tracking` 为 `stereo`），离线重算就在这对红外图上解算，和实时画面一样；选「RGB 彩色」时只录头部 RGB，离线重算只能在 RGB 上解算。双目离线重算和 RGB 一样用整幅 AprilTag 检测（实测 544×640 红外图里 cube 标记约 30 px，一条 19 秒的录制两只手 385/385 对都解出来；实时画面的 contour 检测也全部解出，但双目重投影误差大一些，0.28–0.42 px 对 0.16–0.24 px）。解出的位姿再挪到头部 RGB 画面帧上写（红外和彩色是 Insight9 各自的曝光，同一个时钟）：每个头部帧取前后两对红外，两边都有效就按时间插值（位置线性、姿态 slerp），否则取 10 ms 内的有效一对，否则记无效；结果和 RGB 重算一样一个头部帧一行。按红外帧写的旧结果回放里一帧也对不上，整条显示无效。板子上更早的录制只录了 RGB，离线只能在 RGB 上算，要选「红外双目」重新录。查一条双目录制的离线结果为什么不好：`docker compose -f deploy/aruco/compose.yml exec -T aruco-capture python3 - [录制名] < deploy/rdk_x5/stereo_diag.py`（标定、左右配对、VIO、两种检测各自的检出率、标记像素大小、整条链路的有效率和原因，示例图存到 `outputs/stereo_diag/`；不改动录制）。板子记住的是最后一次连接时笔记本的「定位」选择，学生单独录制也按它录。`t` 是板子单调时钟（录制开始为 0，鱼眼为内核采集时刻，其余为板子收到的时刻），Insight9 的源时间戳原样保留。
+- 板子上的进程：`edge_agent.py` 是一个 Python 进程，所有线程共用一把 GIL，而板子是 Cortex-A55，单核慢。一次实测（录制时）GIL 被占着 89% 的时间，ROS 线程把 VIO 推迟约 0.5 秒、丢了三分之一，笔记本的双目定位等不到 VIO，框全部变橙色（`no VIO pose`）。所以能单独成进程的都单独跑：每路鱼眼一个 `v4l2_reader.py` 进程；Insight9 的 IMU（400 Hz）和三路 CameraInfo（各 20 Hz）由 `ros_side.py` 读，每 0.1 秒把 IMU 的平均值、内参变化（否则每秒一次）交给 `edge_agent.py`，这两类话题原来每秒约 460 次回调，每次约 1 ms。`edge_agent.py` 自己只订阅图像和 VIO；编码器串口直接用 `os.read` 读，不走 pyserial 的 `read()`。
+- 板子保存最后连接的笔记本下发的配置（`~/insight_edge/board.json`：话题、cube 几何、采样率等，以及这块板子自己的设备绑定），重启后不接笔记本也能录。设备绑定以板子为准：笔记本连上时改用板子上保存的绑定；在页面里重新扫描、应用后存回板子。
+- 板子上直接控制录制（不需要笔记本）：`python3 ~/insight_edge/edge_ctl.py status | start [名称] | stop | list | prune`。`status` 显示能否开始录制（等哪路数据）、剩余空间和还能录多久。
+- 笔记本：`capture.json` 有 `"edge": {"host": "192.168.127.10", "port": 8765, "sync_port": 8766}` 时，`app.py` 不启动 ROS，由 `edge.py` 连接板子：实时数据按 `sources.py` 原来的逻辑交给 `Capture` 做检测和显示（笔记本自己不再录制）；页面上的开始/停止录制、设备扫描和夹爪标定命令都转给板子。去掉 `edge` 即回到设备直连本机、本机录制的模式。
+- 拷贝：每次停止录制后、板子接上笔记本时，以及连接期间每 30 秒，笔记本把板子上还没拷过的录制拷到 `outputs/aruco-capture/`（逐个文件 SHA-256 校验，整条拷完才出现在列表里），在板子上标记“已同步”（其他笔记本不会再拷），随后自动离线重算（板子录制没有实时位姿；参考系在第一次离线重算时按板子记下的重力方向建立并写入 `session.json`）和静止检测草稿。录制列表里这一条依次显示「重算中」「已重算」「有草稿」，不用手动刷新；正打开着这条录制时，重算完自动换成离线轨迹并载入草稿（有未保存的修改时只提示，不覆盖）。不同板子的录制重名时，拷来的加 `_<板子 id>` 后缀。板子上的原件保留，清理用 `edge_ctl.py prune`（只删已同步的）。板子停止录制时，先把内存缓冲里的数据全部写到卡上、关好数据库，才把这条标成已停止（`session.json` 的 `stop_flush` 记着停止时缓冲了多少 MB、写完用了几秒），这之前列表里是 `stopping`，不会被拷走；拷贝时文件被改动就拒绝、稍后重拷，没写完的事务（`-journal`）先回滚。以前缓冲 120 秒没写完也照样标成已停止，拷走的是写了一半的文件，笔记本上就报 database disk image is malformed。板子上的原件是好的、只是笔记本上那份坏了时，删掉笔记本上那份，再删板子上这条的 `.synced`（`ssh sunrise@192.168.127.10 rm ~/aruco-capture/<名称>/.synced`），30 秒内会重新拷。拷之前检查笔记本 `outputs/aruco-capture/` 所在的盘：剩余空间要大于这条录制的大小再加 1 GB，不够就在页面上提示并每 30 秒重试；板子断开期间不重试，这条提示也随之清掉，板子连上后立刻再拷。
+- 板子存储：剩余不足 2 GB 不能开始录制，录制中不足 0.5 GB 自动停止。4 路鱼眼（30 fps）加头部约 15 MB/s，每小时约 55 GB；定位选红外双目时再加两路红外，约 2–4 MB/s（视画面内容）。一张实测的 TF 卡：顺序写 33 MB/s，按录制的方式写 SQLite 约 25 MB/s，单次提交最长卡了 4.2 秒。所以要写的行先放在内存里（最多 256 MB，15 MB/s 时约 17 秒），写入线程一条 SQL 插入最多 64 行（一批只让出一次 GIL）。缓冲满了才丢，丢了多少记在 `session.json` 的 `queue_drops`；录制中「RDK 板子」一项会显示「录制丢了 N 条」并变黄，缓冲超过 64 MB 时显示「录制缓冲 … MB」。断电或程序退出时正在录的那条，在下次启动时自动结束（保留到最后一秒提交的数据，`session.json` 的 `error` 里有说明）。
+- 页面：就绪面板多一项「RDK 板子」（链路延迟、板子收到和发出的 MB/s、板子 CPU 和温度、剩余空间和可录分钟数、拷贝进度；板子网口不到千兆全双工时显示「网口只有 … Mb/s」，正在丢帧时显示「正在丢帧 N 帧/秒」；延迟超过 1 秒、网口不足或正在丢帧时这一项变黄）；断线和拷贝失败的原因在告警行。板子正在录制时（无论谁开始的）页面显示录制中，可在页面上停止。
+- 板子怎么把数据发给笔记本：状态、心跳和请求的回复（扫描设备、开始/停止录制等）总是先于样本发出；排队的消息成批发出，一批（最多 256 KB）一次写入。`edge_agent.py` 是多线程 Python，每次读写网口、管道、串口都要让出 GIL，而 ROS 回调线程忙的时候，抢回 GIL 要等上一个切换间隔（Python 默认 5 ms）。以前每条消息写一次，板子每秒只能发约 200 条，而它每秒要发 400 多条（约 220 帧图像、VIO 100 条、两个编码器）：样本越积越多，图像全部超时丢掉，千兆网线上页面也一帧画面都没有。现在一次写入带走上次之后攒下的全部消息，切换间隔也设成 1 ms（相机管道、串口的读取等得也少）；笔记本那边用 4 MB 缓冲读，一次读进很多条消息。图像排队超过 0.5 秒、其他样本超过 5 秒就丢掉不发（板子上照样每帧都录），所以链路跟不上时页面只是帧率变低，不会越积越延迟。录制拷贝也走这根线：笔记本和板子之间要千兆全双工，USB 转网口要插在 USB3 口上。查网线：`bash deploy/rdk_x5/link_check.sh`（网口速率/双工、错误计数、实测带宽）；查各路数据：`bash deploy/rdk_x5/edge_check.sh`（每路在板子上收到、发出和页面收到的帧率，以及在板子上录 10 秒测试、检查每路有没有丢帧）。丢帧按源时间戳的间隔算：间隔达到典型间隔 1.75 倍才算丢（66.7 ms 算丢 1 帧，100 ms 算 2 帧）；鱼眼 60→30 fps 隔帧取时偶尔隔两帧（约 50 ms），不算丢。
+- 板子同一时间只服务一台电脑，工作台连着时其他连接会被拒绝。
+- Insight9 不出话题时板子自己处理（`edge_agent.py` 的 `InsightGuard`）：Insight9 的 USB 网络和自带网页（`http://169.254.10.1/`）可能一直在、能 ping 通，相机程序却停了（它网页上的「Device Sleep」就是这个状态），这时任何 ROS_DOMAIN_ID 上都没有它的话题。板子要的 Insight9 数据断了 15 秒，就用它网页的那套接口去问：域号和板子不同就改用它的；在休眠就唤醒（`POST /api/insight-start`）；醒着却 60 秒都看不到它的话题，先重启它的相机程序（`insight-stop` + `insight-start`），再不行让它整机重启（`POST /api/reboot`，每 15 分钟最多一次），还不行就提示把 Insight9 的 USB 线和外接电源都拔掉重插。每一步都显示在页面头部相机的提示（`板子：…`）、`edge_ctl.py status` 和板子日志里。页面上的「Insight9 头部相机」面板显示它自己报告的状态（相机程序开/关、ROS 域号、话题前缀、版本、温度、运行时长）、板子每秒收到多少头部画面（和页面收到的对比）以及板子做过的处理，可以唤醒、休眠、重启相机程序、整机重启（录制中只能唤醒）；在页面上让它休眠后，板子不会自动唤醒它，要在面板上点「唤醒」。只唤醒、不让它重启：`insight-edge` 服务的启动命令加 `--insight-guard wake`；完全不管：`--insight-guard off`。Insight9 的网段由它网卡 MAC 的倒数第二个字节决定（`02:00:00:00:0a:01` → `169.254.10.x`），和板子网卡不在同一网段时也会在提示里说明。
+
+部署：
+
+1. 网线直连，工作台主机配固定 IP（板子是 `192.168.127.10`）：`bash deploy/rdk_x5/setup_rdk_link.sh`，确认链路是 1000 Mb/s。刷系统：TF 卡插读卡器接 Ubuntu 电脑，`sudo python3 deploy/rdk_x5/flash_tf_card.py <镜像.img.xz>`（不用解压；先校验镜像，写完把整张卡读回来逐字节比对，出错时打印出错的位置和内核日志，分得清是镜像、卡还是读卡器的问题）。板子刚刷完系统时：先 `ssh-keygen -R 192.168.127.10` 删掉旧系统的 SSH 指纹，再 `scp deploy/rdk_x5/after_flash.sh sunrise@192.168.127.10:/tmp/ && ssh -t sunrise@192.168.127.10 bash /tmp/after_flash.sh`：检查系统版本、ROS 2（tros）和 OpenCV，Insight9 的 USB 网卡没有地址时按它的 MAC 配上（`ego-insight-usb` 连接，板子用 169.254.10.2）。
+2. 部署板子采集端：`bash deploy/rdk_x5/deploy_edge.sh`。它把 `edge_agent.py`、`v4l2_reader.py`、`devices.py`、`encoder_line.py`、`edge_ctl.py` 拷到板子的 `~/insight_edge/`，装成开机自启的 `insight-edge` 服务，检查 OpenCV（头部图像编码要用），设置 uvcvideo `limitsize=3`（4 路鱼眼共用一个 USB2.0 口），并关掉会探测编码器串口的 ModemManager 和不用的 EgoHalo。这些文件改动后重新执行；板子上的录制不受影响。
+3. 工作台照常启动（见上一节）。新板子第一次接上时会拿到工作台的配置；在「设备连接与端口」里点「扫描设备」，为 4 路鱼眼和 2 个编码器选板子上的端口并应用，绑定存到板子上。
+
+板子上的鱼眼默认 720p MJPEG 30 fps（USB2.0 带宽所限）。DECXIN 鱼眼在 1280×720 MJPEG 下只有 60 fps 一档，要 30 fps 时相机照样出 60：`v4l2_reader.py` 按内核时间戳均匀地隔一帧丢一帧，交出来的就是 30 fps（间隔 33.3 ms）。要录 60 fps 就把帧率设成 60，但录制约 28 MB/s，超过上面那张卡 25 MB/s 的写入能力。排查：板子 ping 不通（比如换了板子）时在笔记本上 `sudo python3 deploy/rdk_x5/find_board.py`，开始后给板子断电再上电，它列出网口链路、笔记本这头的地址和到板子的路由，以及板子开机时发出来的包（用的哪个 IP、是不是在要 DHCP，还是一个包都没有）；一个包都没有、板子上平时会闪的那盏灯也不闪，就是系统没从 TF 卡起来：板子断电、TF 卡插读卡器接笔记本，`sudo python3 deploy/rdk_x5/check_tf_card.py` 检查文件系统、看卡里的系统版本和还没拷到笔记本的录制，加 `--copy-to outputs/aruco-capture` 把它们拷出来（拷来的录制没有离线位姿，要在页面上离线重算）；看板子开机卡在哪：板子的调试串口接到笔记本，`sudo python3 deploy/rdk_x5/serial_log.py` 抓开机日志；录制拷到笔记本后报数据库损坏：`scp deploy/rdk_x5/check_board_card.py sunrise@192.168.127.10:/tmp/ && ssh -t sunrise@192.168.127.10 sudo python3 /tmp/check_board_card.py`，查 TF 卡（型号、内核和文件系统报过的读写错误、写入 / 读回测试的速度和数据是否一致）、板子上每条录制自己的数据库是否完好、停止录制和写入出错的日志，加 `--fill` 把剩余空间写满再读回（查扩容卡）；板子日志 `ssh -t sunrise@192.168.127.10 sudo journalctl -u insight-edge -f`；工作台开着时 `bash deploy/rdk_x5/edge_check.sh`（各路帧率、10 秒测试录制）和 `bash deploy/rdk_x5/board_diag.sh`（鱼眼帧率、Insight9 实际频率、TF 卡速度、录制时谁占着 GIL、双目找 VIO 的结果）；不开工作台时，`python3 deploy/rdk_x5/edge_probe.py` 单独检查链路（各路帧率、带宽、延迟、板子负载、ROS 话题和 TF）。看 Insight9 自己的管理页面（相机程序开关、ROS 域号、话题前缀、网段）：笔记本上 `ssh -N -L 8080:169.254.10.1:80 sunrise@192.168.127.10`，浏览器打开 `http://localhost:8080`。
 
 ## 配置输入
 
 唯一入口为 `config/devices/x86-aruco/capture.json`：
 
+- `edge`：设备接在 RDK X5 上、由板子录制时板子的地址和端口，见 [RDK X5 采集板模式](#rdk-x5-采集板模式edge)；没有这一项时设备直连本机、本机录制。
 - `ros_domain_id`：须与 Insight9 实际广播使用的 ROS domain 一致，不能照抄模板默认值——不同设备/网络需要用 `ros2 topic list`（配合 `ROS_DOMAIN_ID=<N>` 逐个试）实测确认。
 - `head`：Insight9 已校正 RGB、CameraInfo、原始 VIO 话题（`image_topic`/`info_topic`/`vio_topic`），以及 IMU/RGB TF frame。三个话题各自独立订阅——只有确认对应话题真的存在发布者时才会绑定，不会对着空话题空等；没有内参、外参或新鲜 VIO 时不能起录。头部相机物理安装方向是横的，`capture.py` 会把每一帧顺时针旋转 90° 后再写入实时预览、录制的 `capture.sqlite3` 和最终导出的视频；这个旋转不是配置项，只影响人眼看到/导出的画面字节，ArUco 位姿检测继续用旋转前的原始帧和未变的相机内参，互不影响。
 - `arms`、`tcp`、`cube_marker_relative_localization.targets`：左右手标记编号、几何及既有硬件外参，`camera` 字段用 `gripper_left`/`gripper_right` 命名（对应主 Dashboard 里的 `insight3_b`/`insight3_a`）。沿用当前硬件，无须夹爪相机上报 VIO；cube 标记具体布局和坐标系见 [Cube Marker 布局](#cube-marker-布局)。
 - `rgb`：附加相机列表，当前实际部署为 4 路 UVC（左右手各上/下两路），**每次更换主机都需要使用 `ls -l /dev/v4l/by-path` 命令确认相机输出的路径**。除 `name`/`device`/`width`/`height`/`fps` 外，还支持：
-  - `auto_exposure: false`：关闭自动曝光（不写这个字段则维持相机驱动默认的自动曝光）
-  - `exposure_time_absolute`：配合 `auto_exposure: false` 固定曝光时间，取值范围因相机而异，用 `v4l2-ctl -d <device> --list-ctrls-menus` 查具体相机支持的区间；不填则冻结在切换到手动模式那一刻的自动曝光值上，不会再变
+  - `auto_exposure: false`：关闭自动曝光；`true`：明确切回相机自动曝光（UVC 相机会记住上次设的模式，所以要明确设回去）；不写这个字段则不动相机当前的设置
+  - `exposure_time_absolute`：配合 `auto_exposure: false` 固定曝光时间，单位 0.1 ms（156 = 15.6 ms，30 fps 时最长约 333），数值越小画面越暗；取值范围因相机而异，用 `v4l2-ctl -d <device> --list-ctrls-menus` 查具体相机支持的区间；不填则冻结在切换到手动模式那一刻的自动曝光值上，不会再变
+  - 这两项在页面「设备连接与端口」里每路相机都能改，上面还有一行「RGB 相机曝光（一起设）」，填好点「填到 N 路相机」再「应用设备选择」：只重开设置变了的相机，接板子时由板子重开。换场地、灯光变了画面发白（过曝）就把数值调小，发暗就调大。在 50 Hz 交流电的灯下画面若出现横纹或一闪一闪，把曝光设成 100（10 ms）的整数倍。选「自动」要板子上的 `v4l2_reader.py` 是新的（重新执行一次 `bash deploy/rdk_x5/deploy_edge.sh`）；只改手动曝光值不用重新部署板子。相机刚上电时，有的 UVC 相机开始出图后会把曝光改回自己的默认值，打开相机时设的就丢了：`v4l2_reader.py` 在出图后第 1、30、90 帧把相机实际的曝光读回来，不对就再设一次。查相机此刻实际的曝光和配置是否一致：`ssh sunrise@192.168.127.10 python3 - < deploy/rdk_x5/check_exposure.py`
   无对应设备时显示缺失并降低有效率。
 - `serial`：编码器输入列表，`hands` 字段取 `"left"`/`"right"`（一个串口只对应一只手的单通道编码器）或 `"both"`（同一个串口输出双手数据）。
-- `fps`：导出与 QC 的统一采样率，同时也是实时页视频预览与状态轮询的节奏（页面右上角可直接改，改完立即生效；仅影响下次开始录制起的导出网格，不影响已录数据）。原始输入按实际收到的数据保存。当前配置为 `30`（等于 Insight9 实际帧率，每一行对应一帧头部图像）；不能超过 Insight9 帧率，否则必然有行找不到头部帧。对齐以 Insight9 帧为主时钟，取其他不超过帧率的值也不会再产生节拍性缺失，原理见 [位姿与有效性](#位姿与有效性)。页面上改采样率时，连续按上下键会在停顿约 0.6 秒后才提交一次，回车或移开焦点立即提交，超出 1–120 会提示并恢复原值。
+- `fps`：导出与 QC 的统一采样率，同时也是实时页视频预览与状态轮询的节奏（页面右上角可直接改，改完立即生效；仅影响下次开始录制起的导出网格，不影响已录数据）。原始输入按实际收到的数据保存。
+- `fps` 和 `sync_tolerance_ms` 要和最慢的必需数据源相配。对齐时每个源样本最多对上一个网格帧，且只取离网格时刻不超过容差的样本。Insight9 的彩色和红外（也就是 cube 位姿）现在是 20 fps：在 30 Hz 网格上它们最多占 2/3 的帧，而且相邻两帧不可能都有，回放的红绿条就整条红、3D 轨迹一段也画不出来（按实测帧率模拟：30 Hz、10 ms 时全部有效 1.4%）。容差小于半个网格间隔时，各自运行的相机能不能对上网格取决于相位，也会成段缺失。所以接 RDK 板子时用 `fps` 20、`sync_tolerance_ms` 25（同一模拟 98–99%）。板子开始录制时自己再核一遍（`edge_agent.py` 的 `fit_grid`）：页面「采样」高于最慢的必需数据源（按 Insight9 时间戳实测的帧率、各路鱼眼配置的帧率）时降到它，容差不小于它帧间隔的一半，结果写进这条录制 `session.json` 的 `config` 和 `grid`（配置值、Insight9 实测帧率、实际用的值），板子日志里有一行「录制网格按 Insight9 实际 … fps 定为 … Hz、容差 … ms」；所以页面上「采样」忘了改，录出来也对得上。更早录的录制保留录制时的网格，改它用 `deploy/rdk_x5/set_grid.py`（在容器里运行：`docker compose -f deploy/aruco/compose.yml exec -T aruco-capture python3 -u - < deploy/rdk_x5/set_grid.py`；只改 `session.json` 里这两项，原文件留作 `session.json.grid-backup`，`--undo` 恢复；双目录制的离线结果若还是按红外帧写的旧格式，先就地重算；打印改前改后的有效率和 Insight9 帧到板子的额外延迟，延迟的 p90 超过 10 ms 左右就会丢网格帧）。
 
 USB RGB 示例，替换 `rgb` 中对应项：
 
@@ -126,16 +156,14 @@ USB RGB 示例，替换 `rgb` 中对应项：
 
 实时采集页展开“设备连接与端口”，点击“扫描设备”，为各路 RGB 选择 USB 视频端口，或保留原 ROS 话题；编码器可选一个双手串口，或两个分别对应左右手的串口，并填写波特率。点击“应用设备选择”后立即重连，无需重启服务。录制期间允许扫描，停止录制后才能换绑。
 
-- USB 相机和串口在启动时可以缺席；断线、读取失败或持续 4 秒无数据后关闭旧连接，每秒重试一次。每路 USB 相机由一个可终止的读取子进程（`v4l2_reader.py`，OpenCV 直接读 V4L2）负责，避免驱动阻塞拖住工作台：它原样透传相机输出的 MJPEG（不解码、不重新编码），并给每帧附上 V4L2 内核采集时间戳，经管道交给主进程。实测拔线（读取进程退出）约 1.5 秒恢复，驱动卡死约 4 秒后被看门狗杀掉并在约 6.5 秒恢复。
+- USB 相机和串口在启动时可以缺席；断线、读取失败或持续 4 秒无数据后关闭旧连接，每秒重试一次。USB 读取在可终止的子进程 `v4l2_reader.py` 里进行（相机原始 JPEG 直通，带 V4L2 内核采集时间戳），避免驱动阻塞拖住工作台。
 - 成功收到图像或有效编码器数据后，自动清除对应设备的故障；其他设备故障和 VIO 重置等录制错误保留。原始采集缺失时间仍进入 QC，重连不会补造数据。
 - 扫描只枚举视频采集节点，过滤元数据节点。优先绑定 `/dev/v4l/by-id/`、`/dev/serial/by-id/` 的设备标识；没有设备标识时使用 `by-path` 的 USB 插口标识。编号改变后会重新解析链接；既没有稳定标识又更换了编号时，请重新扫描选择，不能自动猜测左右设备。
   - **已知坑**：同型号 UVC 相机（本机用的 DECXIN）经常上报**完全相同**的 `by-id` 厂商字符串，多台同型号相机接上后 `/dev/v4l/by-id/` 只解析得出一组符号链接，没法用它区分具体是哪一台——这种情况必须改用 `by-path`（USB 物理插口）绑定，重插到别的口才需要重新扫描，不能指望 by-id 兜底。
-- 页面选择保存到 `outputs/aruco-capture/_devices.json`，下次启动自动加载。要调整串口数值到米的标定，可修改该文件对应 `left`/`right` 标定字段后重启，或清除覆盖文件后使用模板配置。
-- 应用设备选择成功后，RGB/串口绑定还会**顺带同步写回** `config/devices/x86-aruco/capture.json`（Compose 把它挂载为宿主机可写，不再是 `:ro`），这样换了主机、换了 USB 口重新扫描绑定一次之后，模板文件本身就是最新的 by-path/by-id，不用再手动编辑 JSON；这一步是尽力而为，写失败（比如还没用新版 compose 重建、挂载仍是只读）只会在容器日志里打一行提示，不影响本次设备切换本身。
-- 每路 RGB 的采集帧率（`fps`）可以在设备面板里改，和选设备端口用的是同一个"应用设备选择"流程，提交后会重启对应的读取子进程。注意这只是向相机**请求**的帧率：当前 DECXIN 相机在 MJPEG 1280×720 下只支持 60 fps（`v4l2-ctl --list-formats-ext` 只列出一个 60 fps 档位，30 fps 只有 640×480 YUYV），所以配置写 30 也会以 60 fps 运行；页面显示的是实测帧率。
-- UVC 采集固定请求 MJPEG（读取进程里设置 `MJPG` 格式），否则可能协商到 YUYV 模式——同分辨率下 YUYV 明显更慢（720p 下 YUYV 只有 10fps，MJPG 60fps）。某路 RGB 实测帧率明显低于预期时，先用 `v4l2-ctl -d <device> --list-formats-ext` 确认该分辨率下各格式的帧率上限。
+- 页面选择保存到 `outputs/aruco-capture/_devices.json`，下次启动自动加载，仅覆盖 RGB/串口输入，不修改 Git 中的配置模板。要调整串口数值到米的标定，可修改该文件对应 `left`/`right` 标定字段后重启，或清除覆盖文件后使用模板配置。
+- UVC 采集固定请求 MJPEG（`v4l2_reader.py`，相机不支持时报错），不会协商到相机的 YUYV 模式——同分辨率下 YUYV 常明显慢于 MJPG（比如 720p 下 YUYV 只有 10fps，MJPG 能到 60fps）。某路 RGB 实测帧率明显低于配置的 `fps` 时，先用 `v4l2-ctl -d <device> --list-formats-ext` 确认该分辨率下两种格式各自的帧率上限，不要只怀疑软件层。
 - Insight9 图像、CameraInfo、TF 和 VIO 继续使用原 ROS 配置；扫描 USB 相机不会替代 Insight9 的 ROS/VIO 驱动。VIO 接收中断超过 2 秒后恢复，会更换轨迹参考系代次；正在录制的后续位姿无效，需要停止后新建录制，避免拼接未知坐标系。
-- **Insight9 掉线自动重连**：ROS2 的中间件（`rmw_fastrtps_cpp`/`rmw_cyclonedds_cpp`，从 ROS2 Foxy 起）是"一个进程一个 DDS Participant"，不是"一个 Node 一个 Participant"——网络接口扫描只在进程启动那一刻做一次。如果 Insight9 的 USB 网卡（ROS Native 模式下表现为一张 `169.254.x.x` link-local 接口）是在容器**启动之后**才插上的，光等待或重新订阅是发现不了的，必须重建整个 rclpy 参与者才能重新扫描接口。工作台内置了一个后台看门狗（`sources.py` 的 `watch_head_interface`，每 1 秒检查一次）：Insight9 图像/VIO 数据不新鲜时，只要**已分配 IPv4 地址的网卡集合**发生变化并稳定 3 秒，就自动重建一次 ROS 层——**只重建订阅 Insight9 的那部分**，UVC 相机和串口线程全程不受影响。之所以看"网卡+地址"而不是网卡名：Insight9 的 USB 网卡插上后会先出现、几秒后才拿到 `169.254.x.x` 地址，旧版一看到网卡名就立刻重建，DDS 参与者扫描时这张网卡还没地址、用不了，之后又不会再重试，于是一直卡在"正在重新连接"。重建后若 15 秒内仍无数据会再试，间隔 15/30/60 秒，三次都失败则提示检查 USB 网线、`ROS_DOMAIN_ID` 和话题配置，重新插拔后会自动重新开始。页面状态会显示"检测到网络变化/仍未收到 Insight9 数据，正在重建 ROS 连接（第 N 次）"。日常仍建议先插好 Insight9 再启动容器；顺序反了也不需要手动重启，插好后约 3–5 秒会自动恢复。
+- **Insight9 掉线自动重连**：ROS2 的中间件（`rmw_fastrtps_cpp`/`rmw_cyclonedds_cpp`，从 ROS2 Foxy 起）是"一个进程一个 DDS Participant"，不是"一个 Node 一个 Participant"——网络接口扫描只在进程启动那一刻做一次。如果 Insight9 的 USB 网卡（ROS Native 模式下表现为一张 `169.254.x.x` link-local 接口）是在容器**启动之后**才插上的，光等待或重新订阅是发现不了的，必须重建整个 rclpy 参与者才能重新扫描接口。工作台内置了一个后台看门狗（`sources.py` 的 `watch_head_interface`，每 1 秒检查一次）：一旦发现"Insight9 图像/VIO 数据不新鲜 且 出现了之前没见过的网络接口"，就自动重建一次 ROS 层——**只重建订阅 Insight9 的那部分**，UVC 相机和串口线程全程不受影响，不会跟着一起断线重连。日常仍建议先插好 Insight9 再启动容器；顺序反了也不需要手动重启，等 1-2 秒看门狗会自己处理。
 
 Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、USB 串口（188）、ACM 串口（166）访问，以支持启动后新增设备；不需要静态 `--device` 节点。参见 [Docker 动态设备说明](https://docs.docker.com/engine/containers/run/#using-dynamically-created-devices)。
 
@@ -152,9 +180,7 @@ Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、
 
 **页面操作**（实时采集页"设备连接与端口"→对应编码器行下方的"夹爪标定"子面板）：
 1. 点"开始标定"（同一个按钮，标定中会变成"退出标定并保存"）
-2. 把夹爪开到一个已知宽度，用卡尺量出毫米数或使用标定尺测量（示例见下图），填进"开合度 (mm)"输入框（步长 10），点"记录点"；至少两个不同角度重复这一步
-
-   <img src="./source/标定示例.jpg" alt="标定尺测量开合度示例" width="320">
+2. 把夹爪开到一个已知宽度，用卡尺量出毫米数，填进"开合度 (mm)"输入框（步长 10），点"记录点"；至少两个不同角度重复这一步
 3. 点"退出标定并保存"提交；面板下方日志区会实时显示固件的角度遥测、每次记录确认（"第 N 点：角度 X° → 开合度 Ymm"）和最终"标定已保存，共 N 点"或具体报错
 4. 发现某个点录错了：点"重新标定"（对应 `start_cal`，固件端标定点计数清零，工作台侧也清空当页已显示的记录列表），从头补录——固件没有单点覆盖/删除命令，录错了只能整段重录，不能只改一个点
 
@@ -164,6 +190,8 @@ Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、
 
 1. 确认头部标定、图像和 VIO 就绪，检查左右 cube 位姿；顶部“录制名称”输入框可自定义本次录制的名称（默认 `My_Capture`，只能含字母、数字、下划线、短横线），开始录制后目录名为 `<名称>_<时间戳>`，同名同秒冲突会自动加序号后缀。
 2. 停录后进入“回放与标注”。录制记录下拉列表按时间倒序排列，尚未标注的录制会带“· 未标注”后缀；列表右侧“刷新列表”按钮之后另有“上一项/下一项”按钮，可在已停止的录制之间快速切换。播放、暂停、逐帧、倍速和拖动时间轴都会同步各路视频、3D TCP 与开合度。按空格播放/暂停，左右方向键逐帧，I/O 设置片段起止点；[ / ] 把当前片段的起点 / 终点移到播放头（播放头不动），B 把播放头之后最近的分隔点前移到播放头，Shift+B 把之前最近的分隔点后移到播放头。
+   **标注方式**：回放页控制栏右侧可在「片段编辑」和「快速子任务」之间切换，两种方式都存到同一个 `segments.json`、照常导出。打开一条录制时自动用它已有的标注方式（带子任务节点的是快速子任务，旧方式的片段是片段编辑），还没标注的录制用上次选的方式（浏览器记住）。快速子任务标的录制不能直接切到片段编辑（片段编辑器不会同步子任务节点），要先「清空本条标注」；片段编辑有未保存的修改时也不能切到快速子任务。下面第 3 条是片段编辑，第 3b 条是快速子任务。
+
 3. 设置片段起止时间、任务文本 task、子任务文本 subtask（可留空）和参与手臂（左手、右手、双手），添加或编辑片段后保存全部标注。片段不允许重叠；切换录制或关闭页面前提示未保存修改。“静止分段”按钮切出 task 级的动作片段（任务文本为空），供人工填写或作为预标注的输入；点击后会覆盖当前未保存的片段列表，保存前可点击“撤销静止分段”撤回。逻辑（`dataset.py` 的 `suggest_pause_segments`，静止检测移植自 main 分支 `auto_pause`）：
 
    | 参数 | 值 | 含义 |
@@ -260,9 +288,16 @@ Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、
    - “全部预标注”：推理服务可用时，为录制排队生成预标注草稿；默认“只标尚未标注的”（跳过已有标注或草稿的录制）。完成后逐条打开录制即会自动载入草稿，人工核对后保存。
    - 编辑区底部的“静止分段参数”可修改最短停顿时长、静止线速度 / 角速度 / 开合速度上限、停顿内允许的短暂运动和最短片段时长（各有取值范围，“恢复默认”还原），保存在 `outputs/aruco-capture/_segment_settings.json`，所有录制共用；“静止分段”按钮和预标注都按这里的参数切分。接口：`GET/POST /api/segment-settings`、`GET/POST /api/pose/recompute-all`（请求体 `{"only_missing", "fast"}`）、`POST /api/drafts/run-all`（`{"only_missing"}`）、`GET /api/drafts`。
 
+3b. 快速子任务（「标注方式」选「快速子任务」）：
+   - 「子任务表」所有录制共用（存在 `outputs/aruco-capture/_subtask_table.json`）：一个任务名，加最多 9 个子任务，「新建子任务」依次编号 1、2、3…；删掉一个，后面的编号往前挪。改名、删除只影响之后的标注，已经标好的录制保存的是当时的名字。
+   - 一条录制里可以连着录好几遍，标成好几个 episode，每个 episode 是一串子任务，导出时各自是一个 episode。
+   - 按键（拖完进度条直接按，焦点留在进度条上也行；在名字输入框里打字不算）：**空格**在当前位置开始一个新 episode，已经标好的 episode 都保留（起点不能落在已标的 episode 里面；刚按的起点还没标子任务时再按空格，就是把起点挪到这里）；**1–9** 作用于当前位置之前最近的那个 episode：把它最后一个节点到当前位置记为这个编号的子任务，当前位置成为它的新节点，和上一段同号就是把上一段延长（不能跨进别的 episode）；**Backspace** 或 **Ctrl+Z** 回退一步，可以一直退，删除、清空也能退回来（每条录制各自一份，页面不关就一直在）；**P** 播放/暂停；← → 逐帧。节点按录制的采样网格取整。
+   - 每按一次自动保存到这条录制的 `segments.json`（右上角显示「保存中…/已保存/保存失败」），只有起点、还没标子任务的 episode 不保存；切换录制前会先等保存完。时间轴上每段子任务一个色块，色块上是编号和名字，琥珀色粗线是 episode 起点，白线是节点，虚线框是现在按数字会标上的那一段；点色块或列表里的一行跳到它的起点。列表按 episode 分组，每组可以单独「删除」，「清空本条标注」删掉这条录制的全部 episode。
+   - 以前用「动作片段」方式标的录制照常显示、照常导出；在这样的录制上按空格会先确认，清掉后也能按 Backspace 撤回。快速子任务模式下不显示片段编辑、静止分段和预标注草稿，草稿也不自动载入；切回「片段编辑」照常可用。
+
 工作台使用深色布局，左手蓝色、右手橙色。实时页显示输入接收频率、相机/VIO/内外参状态、cube 标记与重投影误差、TCP 坐标和串口开合度。无数据时明确显示等待或无效，不填充演示数值。
 
-3D 轨迹使用仓库已有 Babylon.js，在本地提供资源，网页无需访问 CDN。默认使用相机视角（沿头部相机光轴、从相机后方 0.6 m 处看，原点即相机位置保持在画面中央；视场角按内参计算，z 轴朝上），也支持旋转、平移、缩放、适配（从后上方透视，框住全部轨迹与原点）、俯视/正视/侧视（正交投影：俯视 Y 朝上、正视从后方沿 Y 看、侧视从右侧看）和全屏；坐标单位米，网格间距 0.1 m；重力对齐的录制里网格水平铺在轨迹最低点下方（按 0.1 m 取整，标注其 z 高度），原点有虚线垂直连到网格，TCP 附带 XYZ 朝向轴。无效帧和超过 0.3 秒的间隔会断开轨迹。实时轨迹保留约 4 分钟、最多 2400 次观测，开始新录制或 VIO 重置时清空旧参考系轨迹；离线回放显示整次录制轨迹，长录制只抽稀绘制点，不改变原始数据和 QC。
+3D 轨迹使用仓库已有 Babylon.js，在本地提供资源，网页无需访问 CDN。支持旋转、平移、缩放、适配、俯视/正视/侧视和全屏；坐标单位米，网格间距 0.1 m，TCP 附带 XYZ 朝向轴。无效帧和超过 0.3 秒的间隔会断开轨迹。实时轨迹保留约 4 分钟、最多 2400 次观测，开始新录制或 VIO 重置时清空旧参考系轨迹；离线回放显示整次录制轨迹，长录制只抽稀绘制点，不改变原始数据和 QC。
 
 视频预览为按需 JPEG，实时界面最高约 5 次更新/秒；回放拖动时间轴时，3D 轨迹光标和左右手 TCP/开合度会**立即**按拖动位置更新（`review.rows` 已整个加载在浏览器内存里，纯本地数组查找，不受视频影响）；视频画面仍按浏览器实际请求与解码速度显示，快速拖动时可能滞后于当前光标位置几帧，不能把网页视频显示速率当作输入帧率。采集和导出使用原始输入与配置采样率。
 
@@ -270,31 +305,28 @@ Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、
 
 - `capture.sqlite3`：图像载荷、头部 VIO、左右 TCP 检测及串口原始数值。ROS 回调只排队，写盘和检测在一个独立线程。
 - `session.json`：配置、标定、参考变换、时长及错误记录。
-- `segments.json`：人工确认的时间范围、`task` 任务文本、`subtask` 子任务文本（可为空，旧标注视为空）、`task_id` / `subtask_id` 动作表 id（可为空，表示表外动作）及 `hands` 参与手臂（旧标注默认 `both`）。
+- `segments.json`：人工确认的时间范围、任务文本及 `hands` 参与手臂；旧标注默认 `both`。子任务标注每个 episode 一段，多一个 `subtasks`（各节点的 `end_s`、编号 `index`、名字 `text`，最后一个节点就是这段的 `end_s`），各段按时间排列、互不重叠（可以首尾相接）：
+
+  ```json
+  [{"start_s": 7.05, "end_s": 18.0, "task": "叠毛巾", "hands": "both", "subtask": "", "task_id": "", "subtask_id": "",
+    "subtasks": [{"end_s": 12.3, "index": 1, "text": "铺平"}, {"end_s": 18.0, "index": 2, "text": "左边折到中间"}]},
+   {"start_s": 25.0, "end_s": 33.5, "task": "叠毛巾", "hands": "both", "subtask": "", "task_id": "", "subtask_id": "",
+    "subtasks": [{"end_s": 29.0, "index": 1, "text": "铺平"}, {"end_s": 33.5, "index": 2, "text": "左边折到中间"}]}]
+  ```
 - `quality.json`：全录制预期时间轴上的有效帧占比。
-- `segments_draft.json`：自动预标注草稿（配置了推理服务才有），只用于前端预填。
-- `pose.json`：这条录制选用的轨迹来源（实时/离线）、低通截止频率和离线重算信息；没有此文件时按默认值（实时轨迹、`pose_filter_hz`）。
-- `pose_offline.sqlite3`：离线重算得到的位姿（点过“离线重算”才有），与 `capture.sqlite3` 中的实时位姿格式相同；原始录制不会被修改。
 
 导出统一走“累加导出到统一数据集”（见下一节），不再单独导出到每次录制自己的子目录。
 
-删除录制：“回放与标注”页录制列表右侧的“删除录制”删除当前选中的一条；“处理与导出”页勾选若干条后点“删除选中录制”批量删除。两者都会弹窗二次确认，确认后整个录制目录（原始 SQLite、`session.json`、`segments.json`、`quality.json`）被永久删除、不可恢复；已经导出到数据集文件夹的副本不受影响。正在录制或正在导出的那条录制会被拒绝删除。对应接口为 `DELETE /api/sessions/<录制名>`。
-
 停录会排空已入队的数据并提交数据库。异常中断的会话保留原始 SQLite，首版不自动恢复或导出未正常结束的录制。
+
+页面报「录制 … 的数据库文件损坏（database disk image is malformed）」：这条录制的 `capture.sqlite3`（或离线重算结果 `pose_offline.sqlite3`）坏了，常见原因是录制时断电、TF 卡出错，或文件没拷完整。在仓库根目录 `sudo python3 deploy/aruco/check_recordings.py` 检查全部录制（后面写名称只查那几条），`sudo python3 deploy/aruco/check_recordings.py --repair 名称` 修复：不经过已坏的索引结构，逐页读出每一行完好的数据（行号、时间、内容都不变）写成新文件，校验通过后换上，原文件改名 `capture.sqlite3.malformed` 留作备份；结果列出每路数据剩多少行、最大断档在哪，坏掉的页上的行救不回来。坏卡会把写丢的块读成卡上以前的旧数据，文件里就混进别的录制的页：每路数据的源时间戳减录制时间在一条录制里几乎不变，对不上的整页丢掉（没有带时间戳的行要和前后的行时间接得上）；行都是追加写的，一行的溢出页必定连号，不连号的行也丢掉；JPEG 要以结束标记收尾。图像帧最后 4 KB 正好被旧数据里同样位置的一页换掉的，文件结构上分辨不出来，可能有少量帧底部花屏。写入中断留下的 `-journal` / `-wal` 先交给 SQLite 自己处理，处理完就好的不再逐页救。坏的是 `pose_offline.sqlite3` 时把它移开，在页面上重新离线重算。修复要有和原文件差不多大的空余空间；修的时候这条录制不要在页面上导出或离线重算。
 
 ## 位姿与有效性
 
-每次录制以**第一帧能够与头部 VIO 同步的 RGB 所对应的 IMU 位姿**为原点，建立**重力对齐**的固定参考系。双臂共用该参考系；不同录制的原点和朝前方向独立：
-
-- `z` 轴：重力的反方向（竖直朝上）；
-- `y` 轴：头部相机光轴在水平面上的投影（朝前）；
-- `x` 轴：`y × z`（朝右）。
-
-重力方向取自 Insight9：使用 VIO 时取 VIO 世界坐标系的 z 轴（Insight9 VIO 世界系本身与重力对齐、z 朝上）；关闭 VIO 时取 `imu_topic`（默认 `/base_insight9/camera/imu`）加速度计的低通结果，按消息 `frame_id` 经 TF 转到 `imu_frame`，未收到 IMU 前不能起录。光轴接近竖直（与水平面夹角超过约 84°）时无法确定朝前方向，会报错。`session.json` 记录 `reference_frame` 与参考时刻的相机位姿 `reference_from_rgb`；LeRobot 导出的 `coordinate_frame` 写明所用坐标系。此前的录制没有 `reference_frame`，仍是旧的相机 IMU 坐标系，离线重算沿用录制时的参考系不变；累积数据集拒绝混入坐标系不同的录制。开启 VIO 录制的旧数据可用 `python3 -m insight_capture.aruco_capture.frame_migration <录制目录>...` 转换为重力对齐坐标系（`--revert` 还原）：只改 `session.json`，`capture.sqlite3` 不动——实时位姿在读取时乘上记录的 `live_pose_correction`，离线重算直接得到新坐标系；已有旧坐标系 `pose_offline.sqlite3` 的录制须先删除它。
+每次录制以**第一帧能够与头部 VIO 同步的 RGB 所对应的 IMU 位姿**建立固定参考系。双臂共用该参考系；不同录制的原点独立。
 
 ```text
-T_reference_TCP = R_gravity(start)
-                × inverse(T_world_IMU_start)
+T_reference_TCP = inverse(T_world_IMU_start)
                 × T_world_IMU_at_image
                 × T_IMU_RGB
                 × T_RGB_cube
@@ -306,9 +338,20 @@ T_reference_TCP = R_gravity(start)
 
 **固定相机模式（不使用 VIO）**：实时采集页顶部"使用 VIO"开关默认启用；头部相机刚性固定、不会移动时可以关闭（录制中不可修改，停止后才能切换，下次开始录制起生效，设置写入 `_devices.json` 持久化）。关闭后：
 - 开始录制不再要求 Insight9 发布 VIO 话题或 VIO 数据新鲜，只要求 RGB、CameraInfo 和 IMU→RGB 外参就绪。
-- 位姿计算把 IMU 坐标系当作与世界坐标系重合（固定不变），上面公式里的 `T_world_IMU_start`/`T_world_IMU_at_image` 都退化成单位阵，cube 位姿完全相对这个固定相机计算，不再有 VIO 漂移或外推误差；重力方向改由 IMU 加速度计提供，开始录制还要求已收到 IMU 数据。
+- 位姿计算把 IMU 坐标系当作与世界坐标系重合（固定不变），上面公式里的 `T_world_IMU_start`/`T_world_IMU_at_image` 都退化成单位阵，cube 位姿完全相对这个固定相机计算，不再有 VIO 漂移或外推误差。
 - 即使 VIO 话题实际仍有数据（只是没被使用），其跳变/重置也不会触发"VIO 重置，请停止后重新录制"——这个判断只在开关开启时生效。
 - 热插拔看门狗（见下一节）判断"是否失联"时也会跳过 VIO 新鲜度，只看图像话题，避免固定相机场景下因为 VIO 永远不新鲜而误判。
+
+**桌面坐标系（桌面码）**：capture.json 的 `"table_marker": {"enabled": true, "id": 0, "size_m": 0.15}`，用和 cube 同一本字典（`DICT_4X4_50`）里不和 cube 重复的一个码，平放在桌上。打开后参考系换成桌面坐标系：原点在码的黑色方块中心，z 沿重力朝上，x 是码的上边（角点 0→1）投到水平面上的方向，y = z × x。码不动，不同录制就是同一个坐标系，不管头部相机放在哪。打印用 `docs/table_marker_id0_150mm.pdf`（ID 0、黑色方块 150 mm，打印选实际大小，打印后量一下页面上的 100 mm 刻度；`size_m` 是黑色方块的边长）。
+
+```text
+T_table_TCP = inverse(T_world_table) × T_world_IMU_at_image × … （其余同上）
+T_world_table：原点 = 码中心，z = 世界 z（重力朝上），x = 码 +x 边的水平投影
+```
+
+- 每一帧看到码时得到它在 VIO 世界里的一个样本（`table_marker.py`）：红外双目时中心由左右图四个角点三角化（深度来自视差，不受检测角点整体往里缩的影响），方向由左图 PnP（IPPE_SQUARE）；RGB 时中心和方向都由 PnP。双目的中心和方向都不用 `size_m`，三角化顺便量出码的实际边长（`side_mm`），和 `size_m` 差得多说明设置或打印比例不对（只影响 RGB 定位）。四个角点不像一个正方形的投影（IPPE_SQUARE 拟合后的重投影 RMS 超过 0.4 px，双目时左右图任一张）的帧跳过不用：通常是码被挡住一角，角点被拉偏。样本取中位数中心（先丢掉离中位数超过 5 mm 或 3 倍稳健标准差的），x 方向取各帧水平投影的平均。渲染测试（码在 0.76 m 外、斜看 36°）：80 帧里有 19 帧右图被 cube 的边挡住一角（重投影 0.49–2.3 px，这些帧的中心偏 2–8 mm），跳过后原点误差 1.2 mm，朝向误差 0.05°，两手 TCP 相对真实桌面坐标系的误差中位 0.3–0.5 mm。
+- 实时：页面「桌面坐标系」勾上后，画面里看到码约 1 秒（20 个可用帧）自动标定，就绪面板「桌面码」显示离相机距离、散布和双目量出的边长；标定中有帧被跳过时显示「跳过 n 帧：角点偏离正方形 … px > 0.40，可能被挡住一角」，把挡住码的东西拿开即可；标定好之后实时轨迹和 TCP 卡片改用桌面坐标系（轨迹清空重来）。VIO 重置后标定作废，自动重新标定；码挪过或相机动过点「标定桌面码」。本机录制开始时如果当前 VIO 已标定，这条录制就用桌面坐标系（`session.json` 的 `reference_frame`、`table_marker`）。录制中不能切换或重新标定。
+- 离线重算：开着桌面坐标系录的录制（`session.json` 的 `config.table_marker`），重算时用整条录制里所有看到码的帧重新求一次桌面坐标系（板子录的录制都靠这一步），结果写进 `session.json`（`reference_frame`、`reference_from_vio_world`、`table_marker`：用了多少帧、散布、离相机距离、码的倾斜），并在回放页「离线结果」后面显示；本机录制的实时参考系另存为 `live_reference_from_vio_world`，用作补帧的实时位姿也换算到桌面坐标系。整条录制都没有可用的帧就保持原来的参考系，页面上显示「桌面码 ID … 没用上（原因），仍用重力参考系」。回放页 3D 视图左下角显示「桌面坐标系」或「录制参考系」。
 
 单面标记允许定位：IPPE 候选先通过深度及重投影检查，误差接近时参考近期全局 cube 位姿选择，再检查运动跳变。没有时间先验的首帧和遮挡后重现仍有平面多解风险；不把低重投影误差当作精度证明。标记不可见不保持上一帧作为有效位姿。
 
@@ -330,57 +373,11 @@ T_reference_TCP = R_gravity(start)
 
 前 8 个来自 `cube_markers.py`/`pose.py` 的 `_solve_target()`（`MultiCubeMarkerEstimator.last_reasons`，跟主 Dashboard 共用同一套检测代码，纯附加字段，不影响主 Dashboard 现有调用），后 3 个是 `pose.py` `observe()` 里已有的录制级判断。
 
-`pose.py` 的 `DirectPose` 初始化时用 `dataclasses.replace(...)` 把 `apply_corrections` 强制设为 `False`、`min_markers` 强制设为 `1`，**不管 `capture.json` 的 `cube_marker_relative_localization.apply_corrections`/`min_markers`填的是什么都会被覆盖**——当前模板里这两个字段分别是 `true`/`1`，其中 `apply_corrections: true` 对这个独立工作台完全不生效（只有主 Dashboard 走的另一套代码路径会用到），不要指望改它能打开多面校正。真正生效、影响单标记 IPPE 候选筛选和多标记 RANSAC 的是 `min_inlier_ratio`（当前 `0.6`）、`max_reprojection_error_px`（当前 `2.5` px）、`min_depth_m`/`max_depth_m`（当前 `0.1`–`3.0` m），这几个阈值改了立即生效，不需要重新构建镜像。
+RGB/串口跨设备同步首版使用**主机接收时间**最近邻，默认容差 40 ms；保留 ROS 源时间戳供检查。它不是硬件同步，USB 缓冲、串口延迟及链路抖动要等具体设备到位后实测。队列溢出有计数，所有缺失时间段仍计入 QC 分母。同一张源图像最多对应一个有效输出帧，不把重复补帧计作新的有效采样。
 
-### 轨迹来源、离线重算与平滑
+状态为 `[left_10d, right_10d]`，每臂 `xyz + rotation_6d（旋转矩阵前两行）+ width_m`。导出只要人工标注范围内的帧，每个标注的 episode（或旧方式的一个片段）导出成一个 episode，不会被切开：从范围内第一帧到最后一帧「全部配置视频、双臂位姿、开合度同时有效」的帧为止，开头和结尾的无效帧去掉（只有一边有数据，没法插值）；中间的无效帧插值补上——每只手的位置和开合度在这只手前后最近的有效帧之间线性插值，姿态用球面插值（slerp），缺的相机画面用这路相机时间上最近的一帧——这些帧的 `valid.frame` 记为 false（原来全是 true）。子任务标注的录制每个 episode 只导出它的起点到最后一个节点之间，没被 episode 覆盖的部分不导出，每一帧的 `task_index` 指向它所在子任务的名字（节点那一帧算下一个子任务），episode 的 `tasks` 是用到的子任务名，`parent_task` 是任务名，`subtask_spans` 是各子任务的编号、名字和在原录制里的起止时间（JSON 文本）；导出图像「子任务结束帧」取当前子任务结束时刻的画面。没有子任务的旧片段：每帧提示词是片段的任务文本，`parent_task` 同任务文本，`subtask_spans` 为 `[]`。`action` 是下一采样时刻的绝对状态；区间最后一帧只作为动作目标，不单独输出训练行。每个 episode 至少三帧（两行训练数据）。回放页质量区的「可导出帧」显示按已保存标注会导出几个 episode、其中几帧要插值。
 
-高频抖动的来源（用 `My_Capture3-3`、`My_Capture2-2` 实测）：只看到 cube 一个面时，平面 PnP 绕面内两轴的转角约束很弱、且有两个相近解，单面帧旋转抖动 2–4°，约 25% 的单面帧与上一帧相差超过 6°（解在两支之间翻转），多面帧只有 0.6–0.8°；TCP 离 cube 中心约 14.3 cm，1° 旋转误差就是 2.5 mm 末端位移，所以 cube 中心只抖 1.5–2.3 mm，TCP 却抖 5–7.5 mm、尖峰 17 mm。另外旧版检测器用 OpenCV 默认参数，角点不做亚像素精化，约 100 px 的标记上 1 px 量化就是可观的角度误差。头部 VIO 的贡献可以忽略（0.1–0.2 mm）。
-
-改进分三层，回放、静止分段、质量报告与导出都通过同一个 `align()` 读取轨迹，所以**回放页看到的轨迹就是导出的轨迹**：
-
-1. **实时角点精化**：`cube_marker_relative_localization.corner_refinement` 取 `none`（旧行为）/ `subpix` / `contour` / `roi_apriltag` / `apriltag`，模板为 `contour`（不增加耗时，旋转抖动约降 40%）。`apriltag` 最准但整帧约 49 ms，超出 30 Hz 的预算；`roi_apriltag` 先快速检测再只在标记周围小块里做 AprilTag 精化，约多 7–10 ms，处理线程余量足够时可以改用。实时循环现在只解码一次头部 JPEG（旋转预览和检测共用），省出约 4 ms。只对之后的新录制生效。
-2. **离线重算**（回放页 3D 轨迹面板“离线重算”按钮）：用多进程对整条录制的每一帧 Insight9 画面做全帧 AprilTag 精化检测，再按原时间顺序、原参考系、原 VIO 插值重新求解，结果写入 `pose_offline.sqlite3`，完成后自动切到离线轨迹；“轨迹来源”下拉框可随时在“实时录制/离线重算”之间切换并保存在 `pose.json`，导出使用当前选择。重算可以和录制同时进行：重算的工作进程以最低调度优先级（nice 19）运行，录制进行中自动收缩到四分之一的 CPU，录制停止后恢复；同一时间只重算一条，其余排队；正在导出的录制不能重算，重算中的录制不能导出、删除或切换轨迹。工作进程池在服务启动后的第一次重算时创建并一直复用，不再每次重启（每次省去数秒到十几秒的进程启动）；并行数默认为逻辑核数的 3/4（实测本机 32 逻辑核 / 约 16 物理核时 16–24 个进程最快，再多反而变慢），可用环境变量 `ARUCO_RECOMPUTE_WORKERS` 覆盖。
-
-   **实时结果补帧**：离线没能解算的帧（某只手 `valid: false`），若同一帧（同一头部时间戳）的实时位姿有效，就采用实时结果并标记 `"source": "live"`；每只手补了多少帧记在 `pose.json` 的 `offline.filled_from_live`（`atom_action_set_1-1` 左 4 帧、右 2 帧）。
-
-   **快速模式**（可选）：只在粗检出的标记附近做 AprilTag 精化（`roi_apriltag`），单帧耗时约为全帧的 1/4（本机 45 → 12 ms，216 上 80 → 38 ms）；但在 `atom_action_set_1-1` 上漏掉了约 14% 的全帧版能找到的标记、少数角点差 3 px 以上，所以默认关闭。另试过 AprilTag 四边形降采样（`aprilTagQuadDecimate`），1.5 倍时快 42% 但角点平均偏 0.4 px 并漏检，没有采用。离线检测几乎全部时间花在 AprilTag 精化上（逐帧位姿解算整条录制只占约 1.3 s），所以不降精度时只能靠多核加速。用相同检测器离线重放可与实时位姿逐帧一致（中位差 0.00 mm），说明重算链路与实时一致。本机约 165–180 帧/秒（98 秒录制约 17 s）；216（16 逻辑核）以往约 50–65 帧/秒。
-3. **轨迹平滑**（“低通”输入框，默认取 `capture.json` 的 `pose_filter_hz`，模板 6 Hz，`0` 表示不平滑、显示原始位姿）：对每段连续有效帧分别处理，不跨缺失插值。先用 Hampel 滤波（7 帧窗口、3 倍稳健标准差）把单面翻转这类孤立离群帧替换为窗口中值，再对位置和（符号连续化的）四元数做 2 阶 Butterworth 前后双向滤波（零相位，不引入延迟）。截止频率须小于采样率的一半。
-
-实测（右手，采样 30 Hz，高频抖动 = 相对 9 帧二次拟合的残差 RMS）：
-
-| 录制 | 实时 · 不平滑 | 实时 · 6 Hz | 离线 · 不平滑 | 离线 · 6 Hz |
-| --- | --- | --- | --- | --- |
-| `My_Capture3-3` | 4.84 mm / 2.61° | 1.33 mm / 0.62° | 1.89 mm / 1.07° | 0.81 mm / 0.45° |
-| `My_Capture2-2` | 3.38 mm / 1.76° | 0.74 mm / 0.38° | 0.86 mm / 0.49° | 0.30 mm / 0.17° |
-
-平滑后静止检测也更可靠：`My_Capture2-2` 的静止分段从 1 段（抖动让双手始终"在动"）变为 8 段（实时 6 Hz）/ 18 段（离线 6 Hz）。这个指标会把滤波本身的效果算进去，真实精度建议把夹爪静置桌面录 10 秒看标准差。硬件上加大标记（仓库有 50/60 mm 打印模板）、让 cube 斜对头部相机露出两个面，是减少单面帧最直接的办法。
-
-QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来源、角点精化方式和滤波参数。接口：`GET/POST /api/sessions/<录制名>/pose`（`{"source": "live"|"offline", "filter_hz": 数值}`）、`POST /api/sessions/<录制名>/pose/recompute`（后台运行，进度见 `GET .../pose` 的 `job`）。
-
-**跨设备对齐以 Insight9 图像帧为主时钟**（`dataset.py` 的 `align()`）：
-
-1. Insight9 图像用 ROS 源时间戳（header.stamp，间隔极稳定），整体平移到主机时间轴（偏移取"接收时间 − 源时间戳"的 1% 分位数，即最小传输延迟）。
-2. QC/导出的每一行先绑定到离它最近、且在半个帧周期内的那一帧头部图像（同一帧只绑定一行），这一行的**参考时间就是这帧图像的时间**，不再是名义上的网格刻度。
-3. 双臂位姿与产生它的那帧头部图像共用同一个源时间戳，直接一一配对，不再按接收时间就近匹配。
-4. 4 路 RGB 和编码器按主机接收时间，找离**这帧头部图像时间**最近的样本，容差 `sync_tolerance_ms`（当前 `10` ms），所以容差就是真实的跨设备时间差。QC 报告新增 `sync_offsets_ms`（每路的 p50/p95/max 偏差）和 `head_period_ms`（实测头部帧周期）。
-
-这样改的原因是踩过的坑：旧版网格以录制开始时刻为原点、按主机时钟每 `1/fps` 打点，Insight9 的实际帧周期是 `33.313 ms`（30.02 Hz）而不是精确的 `33.333 ms`，相位会慢慢漂过整个周期，漂到半周期附近时两行抢同一帧，就出现成串的规律性缺失；再叠加主机接收时间约 ±9 ms 的抖动更容易发生。用 `My_Capture_20261021_072854` 这段真实录制（`fps: 30`）对比：
-
-| `sync_tolerance_ms` | 对齐方式 | Insight9 | 左/右手位姿 | 4 路 RGB | 编码器 | 全部必需 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 10 | 旧（主机时钟网格） | 64.4% | 61% / 62% | 95–96% | 99.9% | 51.2% |
-| 10 | 新（Insight9 帧为主时钟） | 99.8% | 92.4% / 96.7% | 95.7–96.4% | 99.9% | 77.8% |
-| 20 | 新 | 99.8% | 92.4% / 96.7% | 100% | 100% | 90.1% |
-
-剩余的位姿缺失是 cube 未检测到等真实原因；Insight9 剩下的 0.2% 是一帧真实丢帧。同一段录制实测的跨设备时间差（相对头部帧）：编码器（约 91 Hz）p50 2.8 ms、p95 5.2 ms、最大 5.8 ms，完全在 10 ms 内；4 路 RGB（实际 60 fps）p50 约 4 ms、p95 约 9 ms、最大约 13–16 ms，约 4% 的帧超过 10 ms，四路合计让"全部必需"只剩 84–87%。
-
-这部分 RGB 缺失**不是相机丢帧**（帧数正好 60×时长），而是旧采集链路记录的时间戳不准：旧版用 ffmpeg 读相机、解码后再重新编码 JPEG、经管道交给 Python，时间戳取的是 Python 拼出一整帧的时刻，比真实采集晚 0–27 ms 且呈锯齿抖动（约 15 ms 间隔连出 5–8 帧再出一个 25 ms 间隔），四路同步抖动、与 Insight9 路径无关。只开两路相机、无其他负载也能复现，说明来自 ffmpeg 重新编码/管道这一段，而不是 CPU 或 USB 带宽。现在改为在读取进程里直接拿 V4L2 内核采集时间戳（uvcvideo 在一帧开始传输时打的时间，和主进程 `time.monotonic()` 同一时钟），并把它作为这一帧的采样时间 `t`（同时存进 `stamp_ns`）：实测抖动从 p95 22.5 ms / 最大 27 ms 降到 p95 3.8 ms / 最大 4.0 ms（剩下的 4 ms 是主机侧按 16/20 ms 交付帧的固有粒度）。各相机仍互不同步，60 fps 时与 Insight9 帧的最大相位差为半帧 8.3 ms，加上约 4 ms 粒度，绝大多数帧可落在 10 ms 容差内；把旧录制的 RGB 时间按相机固定节拍重建后做过同样的匹配，四路同时在 10 ms 内的比例从 84–87% 提到 99.9–100%。这一改动只影响改动后的新录制，旧录制里存的仍是接收时间。
-
-队列溢出有计数，所有缺失时间段仍计入 QC 分母。同一张源图像最多对应一个有效输出帧，不把重复补帧计作新的有效采样。
-
-状态为 `[left_10d, right_10d]`，每臂 `xyz + rotation_6d（旋转矩阵前两行）+ width_m`。导出仅保留人工标注范围内、所有配置视频与双臂状态同时有效的连续区间，不连接缺失帧前后的轨迹。`action` 是下一采样时刻的绝对状态；区间最后一帧只作为动作目标，不单独输出训练行。每段至少连续三帧观测，产生至少两行训练数据。
-
-按单次录制导出，只导出人工保存的 `segments.json`（预标注草稿须经前端确认保存才会进入导出），不包含训练任务、多用户权限、云服务和发布升级。参与手臂、子任务和动作表 id 仅作为语义元数据写入 episode 的 `participating_hands`、`subtask`、`task_id`、`subtask_id`（`meta/tasks.parquet` 只收 task 文本，同一动作的不同表达各占一条；追加到旧数据集时，旧 episode 缺少的这些列补为空串），仍要求全部配置视频和双臂状态有效。质量报告、3D 轨迹和回放使用同一套对齐数据。
+按单次录制导出，不包含自动语义标注、自动任务切分、训练任务、多用户权限、云服务和发布升级。参与手臂仅作为语义元数据写入 episode 的 `participating_hands`，两只手照样都要有数据（无效的部分按上面的规则插值）。质量报告、3D 轨迹和回放使用同一套对齐数据。
 
 ## 遥操作采集
 
@@ -441,37 +438,23 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 ## 累加导出到统一数据集
 
-“处理与导出”页面（原“质量与导出”，采集质量已移到“回放与标注”页）是统一的“录制记录 · 导出到 LeRobot v3”区块：用可滚动列表展示全部已停止的录制，按录制时间倒序（页面上所有列表——录制下拉框、导出列表、数据集文件夹、文件夹内的录制——都按添加时间倒序，最新的在最上面），每行注明是否已离线重算、是否有预标注草稿、已导出到哪些文件夹；点整行或行首复选框勾选，“勾选全部尚未导出”一键勾选尚未导出且已标注的录制（未标注的会提示跳过多少条），另有“全选”“清空勾选”和勾选计数。
-
-**导出内容**：列表下方“导出内容”可多选要导出的图像，并直接修改每路的视频名称（LeRobot 视频键 `observation.images.<名称>`，只能用字母、数字和 `_ . -`，不能重名）。可选图像（✓ 为默认勾选）：
-
-| 图像 | 默认名称 | 默认 | 说明 |
-|---|---|---|---|
-| 头部 · 补黑边 448×448 | `head_view` | ✓ | Insight9 画面上下补黑边成正方形，等比缩放到 448 |
-| 头部 · 补黑边 224×224 | `head_view_224` | | 同上，224 |
-| 子任务结束帧 · 补黑边 224×224 | `subtask_end_head_view` | ✓ | 当前片段结束时刻（最后一个有头部画面的帧）的头部画面，整段片段内不变，作目标图像 |
-| 头部 · 原始分辨率 | `head` | | 1920×1088 原图（旧版导出格式） |
-| 左 / 右手高清裁剪 224×224 | `head_left_hand_crop` / `head_right_hand_crop` | （候选） | 按位姿、VIO 与相机内外参把夹爪投影到头部画面，裁出“手部裁剪范围”（默认 0.25 m）见方的区域后缩放；裁剪框像素大小随夹爪离相机的距离自动换算，位姿无效时沿用上一位置 |
-| 各手腕 RGB · 中心裁剪 224×224 | 相机名（如 `rgb_left_up`） | ✓ | 1280×720 中心裁出 720×720 后缩放，不填充 |
-| 各手腕 RGB · 原始分辨率 | `<相机名>_raw` | | 原图（旧版导出格式） |
-
-手部裁剪的中心取在夹爪 cube 与夹指之间（cube 中心向夹爪中线方向移 TCP 横向偏移的一半），而不是配置里的 TCP：按当前 `tcp` 配置（cube 坐标系下 z = −0.10475 m）投影出来的 TCP 落在 cube 后方约 10 cm 的手柄/手上，而本文“Cube Marker 布局”一节写的是 +Z 指向夹指，两者方向相反，**`tcp` 的 z 符号需要核实**（它也决定导出状态里的末端位置）。
-
-“每次都会导出的数据”列出与图像无关、总会写入的内容（状态、动作、时间戳、各类索引、有效帧标记、片段标注元数据和 meta 文件）。追加到已有数据集时，所选图像与名称必须与该数据集已有的视频完全一致，否则拒绝导出；在“导出到文件夹”里选中已有文件夹时会自动套用它的图像组合（旧数据集按原名识别为原始分辨率）。`meta/modality.json` 的每路视频记录来源相机与变换（`view`），`meta/manifest.json` 增加 `video_views`。接口 `GET /api/export/catalog` 返回可选图像与固定字段，`POST /api/datasets/<名>/export` 的请求体增加 `views: [{"id", "key"}]` 与 `hand_crop_m`；不传 `views` 时保持旧行为（全部原始分辨率、按相机名）。
-
-选好目标后，从“导出到文件夹”下拉框里选一个已有数据集文件夹，或选“+ 新建文件夹…”并填写文件夹名（只能含字母、数字、下划线、短横线），点“导出选中记录”会把勾选的每条录制依次追加进 `outputs/lerobot_datasets/<文件夹名>/`——同一个文件夹名可以反复导出，累积成一个越来越大的数据集，不会覆盖旧数据；同一条录制对同一个数据集文件夹只能累加一次，重复选会被服务端拒绝（避免同一批数据被算两遍）。批量导出中途若某一条失败，之前已成功的部分不会回滚，错误信息会说明已经成功导出了几条。
+"质量与导出"页面把采集质量、各维度有效率放在最上方；下方是统一的“录制记录 · 导出到 LeRobot”区块，用可滚动列表（不是下拉框）展示全部已停止的录制，点击一行会在上方加载该录制的质量报告，行首复选框决定是否加入本次导出——支持一次勾选多条录制。选好目标后，从“导出到文件夹”下拉框里选一个已有数据集文件夹，或选“+ 新建文件夹…”并填写文件夹名（只能含字母、数字、下划线、短横线），新建文件夹时在“格式”里选 LeRobot v3.0（默认）或 v2.1，选已有文件夹时格式固定为它创建时的格式（服务端也会拒绝按另一种格式追加）。点“导出选中记录”会把勾选的每条录制依次追加进 `outputs/lerobot_datasets/<文件夹名>/`——同一个文件夹名可以反复导出，累积成一个越来越大的数据集，不会覆盖旧数据；同一条录制对同一个数据集文件夹只能累加一次，重复选会被服务端拒绝（避免同一批数据被算两遍）。批量导出中途若某一条失败，之前已成功的部分不会回滚，错误信息会说明已经成功导出了几条。
 
 底层按 LeRobot v3 的 `chunk-XXX/file-YYY` 惯例组织：`data/`、`videos/<camera>/` 各自按累计文件大小是否超过 `data_files_size_in_mb`/`video_files_size_in_mb`（默认 100MB/500MB，取自 `meta/info.json`，首次导出时写入，之后跟着数据集走）决定要不要滚动到下一个 `chunk` 目录；`meta/episodes/` 保持一张持续增长的表，行数超过 `chunks_size`（默认 1000）才会分文件。`meta/tasks.parquet`、`meta/stats.json`（均值/方差用 Welford 并行合并算法精确累加，不需要重新读原始帧）、`meta/manifest.json` 的 `source_datasets` 列表都会在每次追加时更新。跨会话的 `episode_index`/`index`（全局帧号）按已有数据集的累计值做偏移，不会跟新录制的本地编号冲突。
 
-导出的每个录制对应 `data/`/`videos/<camera>/` 各一个新文件（不是按大小切分单次录制内部），这跟同一生态里另一个独立工具 `~/Workspace/Datasets/tools/merge_lerobot_v3_datasets.py`（把多个独立导出的单会话数据集合并到一起）的实际落盘方式一致——不同的是那个工具的 chunk 阈值字段从来没被真正用来触发过滚动（哪怕单个 chunk 目录实测撑到了 9GB+ 也没分过 chunk），这里是真的按阈值滚动的。
+**v2.1 格式**按 LeRobot v2.1（lerobot 0.3.x 及更早的 v2.1 读取器）的布局：每个 episode 一个 `data/chunk-XXX/episode_NNNNNN.parquet`，每路相机一个 `videos/chunk-XXX/observation.images.<名称>/episode_NNNNNN.mp4`（每个 chunk 1000 个 episode，`timestamp` 和视频都从 episode 开头的 0 算起）；`meta/info.json`（`codebase_version: v2.1`，`data_path`/`video_path` 模板、`total_videos`、`total_chunks`）、`meta/episodes.jsonl`（每行一个 episode：`episode_index`、`tasks`、`length`，加上和 v3.0 相同的来源与标注字段，`subtask_spans` 在这里是列表而不是 JSON 文本）、`meta/tasks.jsonl`、`meta/episodes_stats.jsonl`（每个 episode 各列的 min/max/mean/std/count，图像按 LeRobot 的约定是 0–1 范围、形状 (3,1,1) 的每通道统计）；`meta/stats.json` 是全部 episode 的合并统计，给只读 stats.json 的旧读取器用。数据列与 v3.0 完全相同。用 lerobot 0.3.3 的 `LeRobotDataset` 实测能直接加载：逐帧任务文本、视频解码、`delta_timestamps` 取动作块都正常。
 
-**明确不做的部分**：不生成 `meta/segments.parquet`/`meta/semantic_review.parquet`（多级语义子任务标注）和 `review/*.jpg` 缩略图——这套机制在参考数据集里由一个仓库外部的标注/审核工具产出，这个仓库里找不到对应实现，跟这里"每段一句任务文本"的简单标注模型也不匹配，没有必要照搬。
+v3.0 导出的每个录制对应 `data/`/`videos/<camera>/` 各一个新文件（不是按大小切分单次录制内部），这跟同一生态里另一个独立工具 `~/Workspace/Datasets/tools/merge_lerobot_v3_datasets.py`（把多个独立导出的单会话数据集合并到一起）的实际落盘方式一致——不同的是那个工具的 chunk 阈值字段从来没被真正用来触发过滚动（哪怕单个 chunk 目录实测撑到了 9GB+ 也没分过 chunk），这里是真的按阈值滚动的。
+
+**明确不做的部分**：不生成 `meta/segments.parquet`/`meta/semantic_review.parquet`（多级语义子任务标注）和 `review/*.jpg` 缩略图——这套机制在参考数据集里由一个仓库外部的标注/审核工具产出，这个仓库里找不到对应实现，跟这里的标注模型（每段一句任务文本，或一串子任务、每帧一个子任务提示词）也不匹配，没有必要照搬。
 
 ### 数据集文件夹管理
 
-“处理与导出”页面导出区块下方是“数据集文件夹管理”：列出 `outputs/lerobot_datasets/` 下已有的文件夹（片段数、帧数、录制条数、占用空间），点“查看”展开该文件夹里各条录制贡献的片段/帧数，可以对某一条录制点“删除此录制”，或直接对整个文件夹点“删除文件夹”；两者都会弹窗二次确认，确认后立即生效、不可撤销。
+"质量与导出"页面导出区块下方是“数据集文件夹管理”：列出 `outputs/lerobot_datasets/` 下已有的文件夹（片段数、帧数、录制条数、占用空间），点“查看”展开该文件夹里各条录制贡献的片段/帧数，可以对某一条录制点“删除此录制”，或直接对整个文件夹点“删除文件夹”；两者都会弹窗二次确认，确认后立即生效、不可撤销。
 
 删除整个文件夹就是删掉这个目录，没有特殊逻辑。删除文件夹里的某一条录制更复杂：每次“导出选中记录”都会为这条录制单独生成一份 `data/chunk-XXX/file-YYY.parquet` 和每路相机各一份 mp4（不与其它录制共用），所以这些文件直接整个删掉；但 `meta/episodes/` 是多条录制共用的一张表，而且每一帧的全局 `episode_index`/`index`（帧号）在写入时已经按“此前累计了多少条录制”算成绝对值烧进了 parquet 内容里。因此删除某条录制时，除了从 `meta/episodes/` 里摘掉它的行、删掉它独占的文件之外，还会把**排在它之后**的每条录制在 `meta/episodes/` 和它们各自 `data.parquet` 里的 `episode_index`/`index`（以及 `meta/episodes/` 里记录的视频起止时间戳）统一减去被删记录的片段数/帧数，原地重写这些 parquet 列——不需要重新读原始 SQLite、不需要重新编码视频。`meta/stats.json` 会用剩余全部 `data.parquet` 里的 `observation.state`/`action`/`timestamp` 列重新算一遍（而不是从 Welford 合并结果里反推），避免数值误差累积。`meta/tasks.parquet` 里可能残留不再被引用的任务条目，不影响正确性，不做清理。
+
+v2.1 的文件名就是 episode 编号，所以删除某条录制时除了删掉它自己的 episode 文件，还要把排在后面的每个 episode 按编号从小到大挪到新编号（可能跨到前一个 `chunk-XXX`，视频直接改名，parquet 改写 `episode_index`/`index` 两列），`episodes.jsonl`、`episodes_stats.jsonl` 跟着改编号，`stats.json` 由剩下的 episode 统计重新合并，`info.json` 的总数、`total_videos`、`total_chunks` 一起更新。删完的结果与只导出剩下那些录制得到的数据集逐字节相同。`meta/tasks.jsonl` 同样可能残留不再被引用的任务。
 
 ### LeRobot 数据集回放
 
@@ -479,25 +462,23 @@ QC 报告与导出 manifest 的 `pose_trajectory` 字段记录本次使用的来
 
 ## Cube Marker 布局
 
-每只手臂的定位 cube 贴 **5 个** ArUco 标记（字典 `DICT_4X4_50`），左手 ID 用 `1-5`，右手 ID 用 `7-11`，配置在 `config/devices/x86-aruco/capture.json` 的 `cube_marker_relative_localization.targets[].markers` 里（`gripper_left`/`gripper_right` 各一份）。
+每只手臂的定位 cube 贴 **5 个** ArUco 标记（字典 `DICT_4X4_50`），左手 ID 用 `1-5`，右手 ID 用 `7-11`，配置在 `config/devices/x86-aruco/capture.json` 的 `cube_marker_relative_localization.targets[].markers` 里（`gripper_left`/`gripper_right` 各一份）。四个面的几何延续了主 Dashboard `insight3_a`/`insight3_b` 的既有标定（详见 `docs/UMI_CUBE_MARKER_LOCALIZATION.md`），顶面额外多贴了一枚 ID，两个 ID 对应同一物理面：
 
-**坐标系**延续 `docs/UMI_CUBE_MARKER_LOCALIZATION.md` 里的约定：原点在 cube 几何中心，方向与夹爪相机 `camera_center` 光学坐标一致——`+X` 从相机画面看向右，`+Y` 看向下，`+Z` 从 cube 指向夹爪相机/指尖方向。当前这套 cube 比主 Dashboard 的 70 mm 款小一号：半边长 `25 mm`（外边长 `50 mm`），标记黑框半宽 `21.4 mm`（印刷边长约 `42.8 mm`，四周留边约 `3.6 mm`）；`cube_from_camera_center` 在这份配置里是单位变换（平移为零），即这里直接把 cube 几何中心当作 `camera_center` 参考点，夹爪相机光心到指尖的真实偏移全部放在 `tcp` 字段里（右手 `[0.0925, -0.031, -0.10475]` m，左手 `[-0.0925, -0.031, -0.10475]` m，旋转均为单位阵）。
-
-五个面覆盖除底面（`+Y`，贴夹爪机构、基本不可见）外的全部朝向，每个面只贴一枚标记，不再有同一面重复贴两个 ID 的情况：
-
-| 面 | Cube 坐标 | 左手 ID | 右手 ID |
+| 面 | 左手 ID | 右手 ID | Cube 坐标 |
 | --- | --- | --- | --- |
-| 顶面 | `Y = -25 mm` | 1 | 7 |
-| 左面 | `X = -25 mm` | 2 | 10 |
-| 后面 | `Z = -25 mm` | 3 | 9 |
-| 右面 | `X = +25 mm` | 4 | 8 |
-| 正面（朝夹爪相机/指尖一侧） | `Z = +25 mm` | 5 | 11 |
+| 顶面（主） | 2 | 8 | `Y = -35 mm` |
+| 顶面（副，同一面另一枚标记） | 1 | 7 | `Y = -35 mm` |
+| 后面 | 3 | 9 | `Z = -35 mm` |
+| 左面 | 4 | 10 | `X = -35 mm` |
+| 右面 | 5 | 11 | `X = +35 mm` |
 
-“正面”这枚是相对主 Dashboard 4 面方案新增的第 5 面——主 Dashboard 的 `insight3_a`/`insight3_b` 只贴顶/后/左/右 4 面（`+Z` 朝向夹爪自己的相机，通常被遮挡，没必要贴），这里额外贴出来是为了在头部相机（视角和夹爪自带相机不同）从更多角度都能看到至少一枚标记。跟主 Dashboard 一样，每个 `corners_cube_m` 必须严格按 OpenCV ArUco 返回的 `top-left, top-right, bottom-right, bottom-left` 顺序填写，顺序错了 `solvePnP` 不会报错但位姿会解错——每个面在 JSON 里的 4 个角点请直接对照上面的坐标表和面朝向核对，不要凭感觉改。
+顶面贴两枚不同 ID 的标记（1/2、7/8）是因为头部相机俯视时最常看到的就是这一面，多一枚标记提高遮挡/角度变化下的识别覆盖率；其余三面（后/左/右）各一枚。跟主 Dashboard 一样，每个 `corners_cube_m` 必须严格按 OpenCV ArUco 返回的 `top-left, top-right, bottom-right, bottom-left` 顺序填写，顺序错了 `solvePnP` 不会报错但位姿会解错。
 
 ## 代码位置
 
 `insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`marvin.py` 旁路直读 Marvin 控制器（关节、夹爪、指尖正解），`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
+
+另有（RDK X5 采集板与双目，合并自 lsm/StereoCapture）：`profiles.py` 设备配置切换，`edge.py` / `edge_agent.py` / `edge_ctl.py` / `ros_side.py` 采集板模式，`stereo_pose.py` 红外双目定位，`table_marker.py` 桌面坐标系，`subtask_table.py` 快速子任务表，`encoder_line.py` 编码器串口行读取。
 
 ## 界面设计参考
 

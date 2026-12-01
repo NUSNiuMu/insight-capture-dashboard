@@ -1,0 +1,23 @@
+# RDK X5 capture agent (insight_capture/aruco_capture/edge_agent.py).
+# Installed by install_on_board.sh, which fills in @USER@ / @HOME@.
+#   status:  systemctl status insight-edge
+#   logs:    journalctl -u insight-edge -f
+[Unit]
+Description=Insight capture edge agent (Insight9 + fisheye + encoders -> capture host)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+SupplementaryGroups=video dialout
+WorkingDirectory=@HOME@/insight_edge
+ExecStart=/bin/bash -c 'source /opt/tros/humble/setup.bash && exec python3 -u @HOME@/insight_edge/edge_agent.py'
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=20
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

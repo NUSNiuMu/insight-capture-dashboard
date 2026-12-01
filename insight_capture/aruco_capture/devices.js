@@ -18,6 +18,14 @@ function describeCalEntry(e) {
     return `使用默认标定（${e.points} 点）`;
   return e.info || JSON.stringify(e);
 }
+// How a capture.status() source_states key is named in the alerts line.
+function sourceLabel(key) {
+  if (key === "edge") return "RDK 板子";
+  if (key === "sync") return "板子录制拷贝";
+  if (key.startsWith("serial/"))
+    return "编码器串口 " + (Number(key.split("/")[1]) + 1);
+  return key.replace("image/", "").replace("vio/head", "Insight9 VIO");
+}
 export class DevicePanel {
   constructor(api) {
     this.api = api;
@@ -66,8 +74,9 @@ export class DevicePanel {
       if (draft) this.data.bindings = draft;
       this.render();
       const a = this.data.available;
+      // Edge mode: the devices are the RDK X5 board's, scanned there.
       $("deviceMessage").textContent =
-        `找到 ${a.video.length} 个视频端口、${a.serial.length} 个串口${draft ? "；保留未应用选择" : ""}`;
+        `${this.status?.edge ? "板子上" : ""}找到 ${a.video.length} 个视频端口、${a.serial.length} 个串口${draft ? "；保留未应用选择" : ""}`;
     } catch (e) {
       $("deviceMessage").textContent = e.message;
     } finally {
@@ -102,9 +111,73 @@ export class DevicePanel {
     d.append(l, select);
     return d;
   }
+  // Exposure of one camera (name) or of all of them ("all"): automatic, or
+  // fixed at exposure_time_absolute, which UVC counts in 0.1 ms.
+  exposureRow(item, name) {
+    const row = make("div", undefined, "rgb-options exposure-options"),
+      label = make("label", "曝光"),
+      value = make("input"),
+      ms = make("span"),
+      auto = make("input"),
+      autoLabel = make("label", "自动");
+    value.type = "number";
+    value.min = 1;
+    value.max = 10000;
+    value.step = 1;
+    value.id = "exposure-" + name;
+    value.dataset.exposure = name;
+    value.value = item.exposure_time_absolute ?? 156;
+    value.title = "单位 0.1 ms：156 = 15.6 ms，数值越小画面越暗";
+    label.htmlFor = value.id;
+    auto.type = "checkbox";
+    auto.id = "auto-exposure-" + name;
+    auto.dataset.autoExposure = name;
+    // Without the field the driver keeps its own setting, normally automatic.
+    auto.checked = item.auto_exposure !== false;
+    autoLabel.htmlFor = auto.id;
+    const show = () => {
+      value.disabled = auto.checked || this.locked();
+      ms.textContent = auto.checked ? "× 0.1 ms（自动时不用）" : `× 0.1 ms = ${(Number(value.value) / 10).toFixed(1)} ms`;
+    };
+    auto.addEventListener("change", show);
+    value.addEventListener("input", show);
+    show();
+    row.append(label, value, ms, auto, autoLabel);
+    return row;
+  }
+  locked() {
+    return this.busy || !!this.status?.recording || !this.status;
+  }
   render() {
     if (!this.data) return;
     $("deviceFields").replaceChildren();
+    const cameras = this.data.bindings.rgb.filter((item) => item.device);
+    if (cameras.length > 1) {
+      // The same light reaches every camera: set them all at once.
+      const all = make("div", undefined, "device-row exposure-all"),
+        fill = make("button", `填到 ${cameras.length} 路相机`),
+        row = this.exposureRow(cameras[0], "all");
+      fill.type = "button";
+      fill.dataset.fillExposure = "";
+      fill.onclick = () => {
+        for (const item of cameras) {
+          const auto = $("auto-exposure-" + item.name),
+            value = $("exposure-" + item.name);
+          if (!auto || !value) continue;
+          auto.checked = $("auto-exposure-all").checked;
+          value.value = $("exposure-all").value;
+          auto.dispatchEvent(new Event("change", { bubbles: true }));
+          value.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      };
+      row.append(fill);
+      all.append(
+        make("label", "RGB 相机曝光（一起设）"),
+        row,
+        make("small", "换了场地或灯光后在这里调：画面发白就把数值调小；填到每一路后点「应用设备选择」，相机会重新打开一下。"),
+      );
+      $("deviceFields").append(all);
+    }
     for (const item of this.data.bindings.rgb) {
       const select = this.select("video", item.device);
       select.dataset.name = item.name;
@@ -139,7 +212,7 @@ export class DevicePanel {
       fps.id = "fps-" + item.name;
       fpsLabel.htmlFor = fps.id;
       extra.append(fpsLabel, fps, make("span", "Hz"));
-      d.append(extra);
+      d.append(extra, this.exposureRow(item, item.name));
       $("deviceFields").append(d);
     }
     for (let i = 0; i < 2; i++) {
@@ -320,6 +393,12 @@ export class DevicePanel {
           `input[data-fps="${item.name}"]`,
         );
         if (fps) next.fps = Number(fps.value);
+        const auto = $("auto-exposure-" + item.name),
+          exposure = $("exposure-" + item.name);
+        if (auto && exposure) {
+          next.auto_exposure = auto.checked;
+          next.exposure_time_absolute = Math.round(Number(exposure.value));
+        }
       }
       result.rgb.push(next);
     }
@@ -346,8 +425,11 @@ export class DevicePanel {
       !!status.recording ||
       status.reconfiguring ||
       !this.data;
-    for (const e of $("deviceFields").querySelectorAll("input,select"))
+    for (const e of $("deviceFields").querySelectorAll("input,select,button[data-fill-exposure]"))
       e.disabled = this.busy || !!status?.recording || !status;
+    // A fixed exposure value only counts while automatic is off.
+    for (const e of $("deviceFields").querySelectorAll("input[data-exposure]"))
+      e.disabled ||= !!$("auto-exposure-" + e.dataset.exposure)?.checked;
     this.renderCalibrationState(0);
     this.renderCalibrationState(1);
     $("deviceHint").textContent = status?.recording
@@ -361,10 +443,7 @@ export class DevicePanel {
       : "扫描相机与编码器，重新选择输入";
     const faults = Object.entries(status?.source_states || {})
       .filter(([key, s]) => s.state !== "ready" && !(teleop && /^(serial|vio)\//.test(key)))
-      .map(
-        ([key, s]) =>
-          `${key.startsWith("serial/") ? "编码器串口 " + (Number(key.split("/")[1]) + 1) : key.replace("image/", "").replace("vio/head", "Insight9 VIO")}：${s.message}`,
-      );
+      .map(([key, s]) => `${sourceLabel(key)}：${s.message}`);
     const text = faults.join("；");
     if ($("sourceAlerts").textContent !== text)
       $("sourceAlerts").textContent = text;

@@ -33,7 +33,7 @@
         <div class="connection">
           <i id="connectionDot"></i><span id="connection">连接中…</span>
         </div>
-        <p id="poseSource">ArUco cube 定位<br />Insight9 VIO 参考系</p>
+        <p id="poseSourceNote">ArUco cube 定位<br />Insight9 VIO 参考系</p>
         <span class="version">x86 工作台</span>
       </div>
     </aside>
@@ -65,7 +65,7 @@
             ><input id="recomputeFast" type="checkbox" />快速模式</label
           ><span id="recomputeAllStatus" class="muted"></span>
         </div>
-        <div class="batch-group">
+        <div class="batch-group label-segments">
           <button
             id="draftAll"
             class="quiet"
@@ -120,6 +120,10 @@
           <p id="contextHint">检查视频、定位和开合度，准备一次完整采集。</p>
           <div class="legend">
             <span
+              class="device-profile"
+              title="用哪一套设备：本机直连（Insight9、相机和编码器接在这台电脑上）或 RDK X5 采集板（设备接在板子上，由板子录制）。切换会重启采集服务，约 10 秒；录制中不能切换"
+              ><label for="deviceProfile">设备</label><select id="deviceProfile"></select></span
+            ><span
               class="mode-toggle"
               role="group"
               aria-label="采集方式"
@@ -136,7 +140,28 @@
                 title="关闭后相机位姿按固定安装计算，不再依赖 Insight9 VIO；适用于头部相机固定不动的场景"
               ><label for="vioEnabled">使用 VIO</label
               ><input id="vioEnabled" type="checkbox" checked
-            /></span>
+            /></span
+            ><span
+                class="vio-toggle umi-only"
+                title="ArUco 定位用哪路图像：RGB 彩色图，或 Insight9 左右红外图（双目）。选红外双目时 RGB 彩色图照常录制、导出，只是不再用来定位；接 RDK 板子时板子还录两路红外图，拷来后离线重算也用双目。录制中不能切换"
+              ><label for="tracking">定位</label
+              ><select id="tracking">
+                <option value="rgb">RGB 彩色</option>
+                <option value="stereo">红外双目</option>
+              </select></span
+            ><span
+                class="vio-toggle umi-only"
+                title="勾选后坐标原点放在桌面上的 ArUco 码中心（capture.json 的 table_marker，默认 ID 0、边长 15 cm）：z 朝上，x 沿码的上边。实时画面看到码约 1 秒后自动标定；板子录的录制在离线重算时从录制里找码。录制中不能切换"
+              ><label for="tableMarker">桌面坐标系</label
+              ><input id="tableMarker" type="checkbox" /></span
+            ><button
+                id="tableCalibrate"
+                type="button"
+                class="quiet umi-only"
+                title="码挪过位置或相机动过之后点它：用接下来约 1 秒的画面重新标定"
+              >
+                标定桌面码</button
+            >
           </div>
         </div>
         <div id="readiness" class="readiness"></div>
@@ -157,6 +182,25 @@
               ><span id="deviceMessage" role="status" aria-live="polite"></span>
             </div>
           </form>
+        </details>
+        <details id="insightPanel" class="panel device-panel" hidden>
+          <summary>
+            Insight9 头部相机 <span id="insightSummary">相机程序状态、唤醒与重启</span>
+          </summary>
+          <div class="device-toolbar">
+            <p id="insightHint">
+              板子通过 Insight9 自带网页的接口读取和控制它；Insight9 的数据断了，板子会自动唤醒或重启它。
+            </p>
+            <button id="insightRefresh" type="button">刷新</button>
+          </div>
+          <div id="insightFacts" class="readiness"></div>
+          <div class="device-actions">
+            <button id="insightWake" type="button" class="primary">唤醒</button
+            ><button id="insightRestart" type="button">重启相机程序</button
+            ><button id="insightReboot" type="button">整机重启</button
+            ><button id="insightSleep" type="button" class="quiet">休眠</button
+            ><span id="insightMessage" role="status" aria-live="polite"></span>
+          </div>
         </details>
         <div id="sessionBar" class="session-bar" hidden>
           <label for="sessions">录制记录</label
@@ -186,9 +230,9 @@
                 <label
                   id="trailToggle"
                   class="trail-toggle"
-                  title="开启后画布只保留最近 5 秒轨迹；关闭显示完整的实时轨迹缓存。只影响画布显示，不影响录制数据。"
+                  title="开启后画布只保留最近 3 秒轨迹；关闭显示完整的实时轨迹缓存。只影响画布显示，不影响录制数据。"
                   ><input id="trailMode" type="checkbox" checked />托尾
-                  5s</label
+                  3s</label
                 ><button
                   id="clearTrail"
                   class="quiet"
@@ -315,7 +359,13 @@
                 <option value="1" selected>1×</option>
                 <option value="2">2×</option>
               </select></label
-            ><span class="key-hint">空格播放 · ← → 逐帧 · I / O 设起止 · Enter 确认并跳到下一段待复核 · 1–9 选 subtask · [ / ] 起止对齐播放头 · B / Shift+B 后 / 前侧分隔点移到播放头 · M / Shift+M 向前 / 向后合并</span>
+            ><span class="mode-toggle label-mode" role="group" aria-label="标注方式"
+              ><button type="button" data-label-mode="segments" aria-pressed="true"
+                title="片段编辑：拖动设起止、静止分段、模型预标注和逐段标注、复核队列">片段编辑</button
+              ><button type="button" data-label-mode="quick" aria-pressed="false"
+                title="快速子任务：空格开始一个 episode，1–9 标子任务，自动保存">快速子任务</button></span
+            ><span class="key-hint label-segments">空格播放 · ← → 逐帧 · I / O 设起止 · Enter 确认并跳到下一段待复核 · 1–9 选 subtask · [ / ] 起止对齐播放头 · B / Shift+B 后 / 前侧分隔点移到播放头 · M / Shift+M 向前 / 向后合并</span
+            ><span class="key-hint label-quick">P 播放 · ← → 逐帧 · 空格 新 episode · 1–9 子任务 · Backspace 回退</span>
           </div>
           <div class="timeline-wrap">
             <div id="timelineMarks" class="timeline-marks"></div>
@@ -331,35 +381,41 @@
             <div
               id="segmentTrack"
               class="segment-track"
-              aria-label="已标注片段"
+              aria-label="标注"
             ></div>
             <div class="track-label">
               <span class="track-tools"
-                >动作片段<button
+                ><span class="label-segments">动作片段</span><span class="label-quick">子任务</span
+                ><button
                   id="splitPart"
                   type="button"
-                  class="quiet"
+                  class="quiet label-segments"
                   title="在播放位置把所在片段切成两段：前段保留原属性，后段为空白待填写"
                 >
                   分隔</button
                 ><button
                   id="moveBoundary"
                   type="button"
-                  class="quiet"
+                  class="quiet label-segments"
                   title="把播放位置之后最近的分隔点前移到播放位置（快捷键 B）；按住 Shift 点击则把之前最近的分隔点后移到播放位置（Shift+B）。相邻片段共用的边界两段一起移"
                 >
                   移动分隔点</button
                 ><button
                   id="mergeParts"
                   type="button"
-                  class="quiet"
+                  class="quiet label-segments"
                   title="把 Ctrl / Shift 点击多选的相邻片段合并为一段，保留最前一段的属性"
                 >
                   合并
                 </button></span
-              ><span
+              ><span class="label-segments"
                 >点击片段定位并编辑 · Ctrl / Shift 点击多选 · Del 删除选中 ·
                 <i class="unfilled-dot"></i>虚线为未填写任务</span
+              ><span class="label-quick"
+                >色块上的数字是子任务编号 · 点色块跳到它的起点 ·
+                <i class="node-dot start"></i>episode 起点 ·
+                <i class="node-dot"></i>节点 ·
+                <i class="pending-dot"></i>按数字会标的那段</span
               >
             </div>
             <div
@@ -375,7 +431,43 @@
             </div>
           </div>
           </div>
-          <div class="annotation-grid">
+          <div id="subtaskPanel" class="subtask-panel label-quick">
+            <div class="subtask-labels">
+              <div class="section-title">
+                <h3>子任务标注</h3>
+                <span id="labelState" class="badge" hidden></span>
+              </div>
+              <ul class="key-help">
+                <li><kbd>空格</kbd>在当前位置开始一个新 episode；已经标好的 episode 都保留（起点不能落在已标的 episode 里面）</li>
+                <li><kbd>1</kbd>–<kbd>9</kbd>当前位置之前最近的那个 episode：从它最后一个节点到当前位置记为这个编号的子任务，当前位置成为它的新节点；和上一段同号就是把上一段延长</li>
+                <li><kbd>Backspace</kbd>或<kbd>Ctrl</kbd>+<kbd>Z</kbd>回退一步（可以一直退）</li>
+                <li><kbd>P</kbd>播放 / 暂停 · <kbd>←</kbd><kbd>→</kbd>逐帧；拖完进度条直接按键</li>
+              </ul>
+              <p id="chainSummary" class="chain-summary"></p>
+              <ol id="spanList" class="episode-list"></ol>
+              <div class="form-actions">
+                <button id="undoLabel" type="button" class="quiet">回退一步</button
+                ><button id="clearLabels" type="button" class="quiet delete-action">
+                  清空本条标注
+                </button>
+              </div>
+              <p class="muted">
+                每按一次自动保存。每个 episode 导出成一个 episode（不会被切开）：起点到最后一个节点之间的帧，中间的无效帧插值补上，开头和结尾的无效帧去掉；每一帧的提示词是它所在子任务的名字，没被 episode 覆盖的部分不导出。
+              </p>
+            </div>
+            <div class="subtask-table">
+              <div class="section-title">
+                <h3>子任务表</h3>
+                <span class="muted">所有录制共用</span>
+              </div>
+              <label for="taskName">任务名（导出到 episode 的 parent_task）</label>
+              <input id="taskName" autocomplete="off" placeholder="例如：叠毛巾" />
+              <ol id="subtaskList" class="subtask-list"></ol>
+              <button id="addSubtask" type="button" class="quiet">＋ 新建子任务</button>
+              <p id="tableState" class="muted"></p>
+            </div>
+          </div>
+          <div class="annotation-grid label-segments">
             <div class="segments-list">
               <div class="section-title">
                 <h3>动作片段</h3>
@@ -614,7 +706,7 @@
           <div id="exportSplit" class="export-split">
           <section class="panel quality-sessions-panel">
             <div class="panel-heading">
-              <h3>录制记录 · 导出到 LeRobot v3</h3>
+              <h3>录制记录 · 导出到 LeRobot</h3>
               <div>
                 <button id="deleteSelected" class="quiet delete-action">
                   删除选中录制</button
@@ -622,7 +714,7 @@
               </div>
             </div>
             <p class="muted">
-              按录制时间倒序排列；勾选要批量导出或删除的录制（点整行也可勾选），采集质量在“回放与标注”页查看。导出只保留标注范围内，视频、双臂位姿和开合度同时有效的连续片段。
+              按录制时间倒序排列；勾选要批量导出或删除的录制（点整行也可勾选），采集质量在“回放与标注”页查看。每个标注的 episode 导出成一个 episode：中间缺图像、位姿或开合度无效的帧插值补上（valid.frame 记为 false），开头和结尾的无效帧去掉。
             </p>
             <div class="selection-tools">
               <button id="selectUnexported" class="quiet">勾选全部尚未导出</button
@@ -656,6 +748,11 @@
                 placeholder="新文件夹名，如 my_dataset"
                 pattern="[A-Za-z0-9_-]+"
               />
+              <label for="datasetVersion">格式</label>
+              <select id="datasetVersion">
+                <option value="v3.0">LeRobot v3.0</option>
+                <option value="v2.1">LeRobot v2.1</option>
+              </select>
               <button id="batchExport" class="primary">导出选中记录</button>
             </div>
             <div id="exportResult" role="status" aria-live="polite"></div>
