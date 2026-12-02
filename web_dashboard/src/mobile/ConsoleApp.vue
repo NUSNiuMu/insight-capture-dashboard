@@ -70,10 +70,12 @@ const clockMeasurementTime=computed(()=>clocks.value.checked_at_epoch_s
  ?new Date(clocks.value.checked_at_epoch_s*1000).toLocaleTimeString()
  :'');
 const offerClockRecovery=computed(()=>!clocks.value.ok&&['needs_recovery','error'].includes(cameraClockState.value));
+const imageClockReady=computed(()=>status.value?.preflight?.image_clocks?.ok!==false);
 const clockStatus=computed(()=>{
  if(!online.value)return '等待连接';
  if(checkingCameraClock.value||cameraClockState.value==='syncing')return '正在校时';
- if(clocks.value.ok)return cameraClockState.value==='synced'?'已确认同步':'已同步';
+ if(cameraClockState.value==='error')return '校时未完成，请重试。';
+ if(clocks.value.ok)return imageClockReady.value?(cameraClockState.value==='synced'?'已确认同步':'已同步'):'未同步';
  return clocks.value.checked_at_epoch_s||clocks.value.error?'未同步':'测量中';
 });
 const nvmeStorage=computed(()=>online.value?status.value?.nvme_storage:null);
@@ -282,8 +284,7 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <details class="secondary-details"><summary>{{t('数据位置')}}</summary><p class="storage-path">{{status?.storage?.active_path||'—'}}</p></details></section>
 <section class="card"><div class="section-title"><h2>{{t('时间同步')}}</h2><button id="resync-time" type="button" class="secondary compact" :disabled="busy||!online||status?.state==='playback'" @click="synchronizeTime(offerClockRecovery)">{{t(offerClockRecovery?'恢复相机校时':'重新校时')}}</button></div>
 <p class="section-description sync-state" :class="{bad:phoneClock?.state==='error'}" role="status">{{t('手机与 Jetson')}} · {{t(phoneClockStatus)}}<span v-if="online && phoneConfirmedTime"> · {{t('确认于 {0}', phoneConfirmedTime)}}</span></p>
-<p class="section-description sync-state" :class="{bad:!clocks.ok}" role="status">{{t('录制配置相机')}} · {{t(clockStatus)}}</p>
-<p v-if="cameraClockState==='error'&&!clocks.ok" class="issue error" role="alert">{{t('校时未完成，请重试。')}}</p>
+<p class="section-description sync-state" :class="{bad:!clocks.ok||!imageClockReady||cameraClockState==='error'}" role="status">{{t('录制配置相机')}} · {{t(clockStatus)}}</p>
 <p v-if="offerClockRecovery" class="section-description">{{t('恢复校时会暂时停止相机采集。')}}</p>
 <details class="secondary-details"><summary>{{t('相机时钟偏差')}}</summary>
 <div v-for="d in devices" :key="d.name" class="device-row"><strong>{{roleLabel(d.role)}}</strong><span>{{deviceClock(d,status)?.offset_ms?.toFixed(3)??'—'}} ms</span></div>
