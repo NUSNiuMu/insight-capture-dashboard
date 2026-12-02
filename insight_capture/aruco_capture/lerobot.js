@@ -1,5 +1,5 @@
-// LeRobot dataset playback on the 处理与导出 page: pick a dataset folder (or
-// a path on the server), pick an episode, and play its camera videos, the
+// LeRobot dataset playback on the 数据管理 page: pick a dataset folder (or
+// a path on the server, or one found in an added folder), pick an episode, and play its camera videos, the
 // two-arm trajectory and the state curves on one clock — laid out like
 // 回放与标注. Read-only: nothing here writes to the dataset.
 import { Trajectory, poseFromState } from "./trajectory.js";
@@ -11,11 +11,15 @@ function el(tag, text, cls) {
   if (cls) node.className = cls;
   return node;
 }
-async function api(url) {
-  const response = await fetch(url);
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw Error(body.error || `HTTP ${response.status}`);
-  return body;
+async function api(url, method = "GET", body) {
+  const response = await fetch(url, {
+    method,
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const reply = await response.json().catch(() => ({}));
+  if (!response.ok) throw Error(reply.error || `HTTP ${response.status}`);
+  return reply;
 }
 function clock(t) {
   const n = Math.max(0, t || 0);
@@ -38,6 +42,8 @@ const ARM_CURVES = [
 const PALETTE = ["#83abff", "#ffb77d", "#7cd8b2", "#ff9b9b", "#f3c46b", "#69cde4"];
 // A playing video further than this from the page clock is moved to it.
 const DRIFT_S = 0.15;
+// A camera without data for this long holds the clock (shorter dips are normal).
+const STALL_MS = 350;
 
 export class LerobotPlayer {
   constructor(notice) {
@@ -57,17 +63,28 @@ export class LerobotPlayer {
       if (e.key === "Enter") this.openSelected();
     });
     $("lrOpen").onclick = () => this.openSelected();
-    this.picker = new FolderPicker((path) => {
-      $("lrDataset").value = "__path__";
-      $("lrPath").hidden = false;
-      $("lrPath").value = path;
-      this.open(path);
-    });
+    this.localList = []; // datasets under lerobot_datasets (/api/datasets)
+    this.folders = []; // added folders and the datasets found in them (/api/lerobot/folders)
+    this.picker = new FolderPicker();
     $("lrBrowse").onclick = () => {
       const typed = $("lrDataset").value === "__path__" ? $("lrPath").value.trim() : "";
-      this.picker.show(typed || this.dataset?.path || "");
+      this.picker.show(typed || this.dataset?.path || "", "dataset", (path) => {
+        if (![...$("lrDataset").options].some((o) => o.value === path)) {
+          $("lrDataset").value = "__path__";
+          $("lrPath").hidden = false;
+          $("lrPath").value = path;
+        }
+        this.open(path);
+      });
     };
-    $("lrFilter").oninput = () => this.renderEpisodes();
+    $("lrAddFolder").onclick = () => this.pickFolder();
+    this.session = ""; // the recording played ("" = every episode)
+    $("lrSession").onchange = () => this.playSession($("lrSession").value, this.playing);
+    $("lrEpisodeNo").onchange = () => {
+      const e = this.filtered()[Number($("lrEpisodeNo").value) - 1];
+      if (e) this.load(e.index, this.playing);
+      else this.renderPicker();
+    };
     // 播完接着放下一个: on unless the viewer turned it off (remembered).
     try {
       $("lrAutoNext").checked = localStorage.getItem("lerobot.autoNext") !== "0";
@@ -106,11 +123,75 @@ export class LerobotPlayer {
   }
   // Folders the page already lists under 数据集文件夹管理.
   setDatasets(list) {
+    this.localList = list;
+    this.renderSelect();
+  }
+  // Added folders: each is scanned on the server for LeRobot datasets, which
+  // then appear in the 数据集 list under the folder's name.
+  async loadFolders() {
+    this.folders = await api("/api/lerobot/folders");
+    this.renderFolders();
+    this.renderSelect();
+  }
+  pickFolder() {
+    this.picker.show(this.folders.at(-1)?.path || "", "folder", (path) => this.addFolder(path));
+  }
+  async addFolder(path) {
+    const before = new Set(this.folders.map((f) => f.path));
+    this.folders = await api("/api/lerobot/folders", "POST", { path });
+    this.renderFolders();
+    this.renderSelect();
+    const added = this.folders.find((f) => !before.has(f.path)) || this.folders.find((f) => f.path === path);
+    if (!added) return;
+    if (added.error) this.notice(`${added.path}：${added.error}`, true);
+    else if (!added.datasets.length) this.notice(`${added.path} 里没有找到 LeRobot 数据集（向下找了 4 层）`, true);
+    else this.notice(`${added.path}：识别到 ${added.datasets.length} 个 LeRobot 数据集，已列进“数据集”下拉框`);
+  }
+  async removeFolder(path) {
+    this.folders = await api("/api/lerobot/folders", "DELETE", { path });
+    this.renderFolders();
+    this.renderSelect();
+  }
+  renderFolders() {
+    this.onFolders?.(this.folders);
+    const wrap = $("lrFolders");
+    wrap.replaceChildren();
+    if (!this.folders.length) wrap.append(el("span", "（未添加，只列出本机导出的数据集）", "muted"));
+    for (const f of this.folders) {
+      const chip = el("span", undefined, "lr-folder-chip" + (f.error ? " error" : ""));
+      chip.title = f.error || f.datasets.map((d) => d.name).join("\n") || "没有找到数据集";
+      chip.append(
+        el("span", f.path, "lr-folder-path"),
+        el("small", f.error ? "读取失败" : `${f.datasets.length} 个数据集`),
+      );
+      const remove = el("button", "×", "quiet");
+      remove.type = "button";
+      remove.title = "不再列出这个文件夹（不删除任何文件）";
+      remove.setAttribute("aria-label", "移除文件夹 " + f.path);
+      remove.onclick = () => this.removeFolder(f.path).catch((e) => this.notice(e.message, true));
+      chip.append(remove);
+      wrap.append(chip);
+    }
+  }
+  renderSelect() {
     const select = $("lrDataset"),
       // "Other path" stays picked only once something was typed into it.
       previous = select.value === "__path__" && !$("lrPath").value.trim() ? "" : select.value;
     select.replaceChildren();
-    for (const d of list) select.add(new Option(`${d.name}（${d.episode_count} 段）`, d.name));
+    const local = this.folders.length ? document.createElement("optgroup") : select;
+    if (this.folders.length) local.label = "本机导出";
+    for (const d of this.localList) local.append(new Option(`${d.name}（${d.episode_count} 段）`, d.name));
+    if (local !== select && local.children.length) select.append(local);
+    for (const f of this.folders) {
+      if (!f.datasets.length) continue;
+      const group = document.createElement("optgroup");
+      group.label = f.path;
+      for (const d of f.datasets)
+        group.append(
+          new Option(`${d.name}（${d.version}${d.episodes != null ? ` · ${d.episodes} 段` : ""}）`, d.path),
+        );
+      select.append(group);
+    }
     select.add(new Option("其他路径…", "__path__"));
     select.value = [...select.options].some((o) => o.value === previous)
       ? previous
@@ -149,48 +230,127 @@ export class LerobotPlayer {
     $("lrBody").hidden = false;
     if (!this.scene) this.scene = new Trajectory($("lrScene"), $("lrSceneEmpty"));
     this.scene.setVisible(true);
-    this.renderEpisodes();
-    if (dataset.episodes.length) await this.load(dataset.episodes[0].index);
+    // Recording by recording when the dataset says where episodes came from.
+    this.session = this.sessions()[0]?.name || "";
+    this.renderPicker(true);
+    const first = this.filtered()[0];
+    if (first) await this.load(first.index);
     $("lerobotPanel").scrollIntoView({ behavior: "smooth", block: "start" });
   }
   episodeLabel(e) {
     return [e.subtask, ...(e.tasks || [])].filter(Boolean)[0] || "（无任务文本）";
   }
-  filtered() {
-    const q = $("lrFilter").value.trim().toLowerCase();
-    const list = this.dataset?.episodes || [];
-    if (!q) return list;
-    return list.filter((e) =>
-      [String(e.index), e.subtask, e.subtask_id, e.task_id, e.source_session, ...(e.tasks || [])]
-        .filter(Boolean)
-        .some((s) => String(s).toLowerCase().includes(q)),
-    );
-  }
-  renderEpisodes() {
-    const wrap = $("lrEpisodes");
-    wrap.replaceChildren();
-    const list = this.filtered(),
-      fps = this.dataset?.fps || 30;
-    $("lrEpisodeCount").textContent = this.dataset
-      ? `${list.length} / ${this.dataset.episodes.length} 个 episode`
-      : "";
-    for (const e of list) {
-      const row = el("button", undefined, "lr-episode");
-      row.type = "button";
-      row.setAttribute("role", "option");
-      row.dataset.index = e.index;
-      const selected = this.episode?.index === e.index;
-      row.classList.toggle("selected", selected);
-      row.setAttribute("aria-selected", selected);
-      const head = el("div", undefined, "lr-episode-head");
-      head.append(el("strong", `#${e.index}`), el("span", `${(e.length / fps).toFixed(1)} s · ${e.length} 帧`, "muted"));
-      const text = el("div", this.episodeLabel(e), "lr-episode-text");
-      row.append(head, text);
-      if (e.subtask && e.tasks?.length) row.append(el("small", e.tasks[0], "muted"));
-      if (e.source_session) row.append(el("small", e.source_session, "muted"));
-      row.onclick = () => this.load(e.index);
-      wrap.append(row);
+  // Source recordings in the order they first appear, with their episodes.
+  sessions() {
+    const seen = new Map();
+    for (const e of this.dataset?.episodes || []) {
+      if (!e.source_session) continue;
+      if (!seen.has(e.source_session)) seen.set(e.source_session, { name: e.source_session, count: 0 });
+      seen.get(e.source_session).count++;
     }
+    return [...seen.values()];
+  }
+  filtered() {
+    const list = this.dataset?.episodes || [];
+    return this.session ? list.filter((e) => e.source_session === this.session) : list;
+  }
+  // 录制 / episode pickers above the player (they replace the long episode
+  // sidebar).
+  renderPicker(rebuild = false) {
+    $("lrPick").hidden = !this.dataset;
+    if (!this.dataset) return;
+    const select = $("lrSession");
+    if (rebuild) {
+      select.replaceChildren(new Option(`全部 episode（${this.dataset.episodes.length}）`, ""));
+      for (const s of this.sessions()) select.add(new Option(`${s.name}（${s.count} 个 episode）`, s.name));
+      select.disabled = select.options.length < 2;
+    }
+    select.value = this.session;
+    const list = this.filtered(),
+      at = list.findIndex((e) => e.index === this.episode?.index);
+    $("lrEpisodeNo").max = list.length;
+    $("lrEpisodeNo").value = at >= 0 ? at + 1 : "";
+    $("lrEpisodeTotal").textContent = `/ ${list.length}` + (this.episode ? ` · #${this.episode.index}` : "");
+  }
+  async playSession(session, play = true) {
+    this.session = session || "";
+    this.renderPicker();
+    const first = this.filtered()[0];
+    if (first) await this.load(first.index, play);
+  }
+  // The episodes of the playing episode's source recording, laid out at
+  // their place in that recording (or one after another when the dataset
+  // does not say where they were cut from).
+  sessionEpisodes() {
+    if (!this.dataset) return null;
+    const session = this.meta?.source_session;
+    const fps = this.dataset.fps || 30;
+    if (!session) {
+      // No source recording: the episodes around this one, one after another.
+      const list = this.filtered(),
+        at = Math.max(0, list.findIndex((e) => e.index === this.episode?.index)),
+        from = Math.max(0, Math.min(at - 30, list.length - 61));
+      const window = list.slice(from, from + 61);
+      if (!window.length) return null;
+      let clockAt = 0;
+      const spans = window.map((e) => {
+        const start = clockAt;
+        clockAt += e.length / fps;
+        return { e, start, end: clockAt };
+      });
+      return { session: "", window: [from + 1, from + window.length, list.length], spans, from: 0, to: clockAt };
+    }
+    const eps = this.dataset.episodes.filter((e) => e.source_session === session);
+    const timed = eps.every((e) => e.source_start_s != null && e.source_end_s != null);
+    let t = 0;
+    const spans = eps
+      .map((e) => {
+        const start = timed ? e.source_start_s : t;
+        const end = timed ? e.source_end_s : t + e.length / fps;
+        t = end;
+        return { e, start, end };
+      })
+      .sort((x, y) => x.start - y.start);
+    return { session, spans, from: Math.min(...spans.map((s) => s.start)), to: Math.max(...spans.map((s) => s.end)) };
+  }
+  renderSessionBar() {
+    const info = this.sessionEpisodes(),
+      bar = $("lrSessionBar");
+    bar.hidden = !info || info.spans.length < 1;
+    this.sessionInfo = info;
+    if (bar.hidden) return;
+    const track = $("lrSessionTrack");
+    track.replaceChildren();
+    const width = Math.max(1e-6, info.to - info.from);
+    const colours = new Map();
+    for (const { e, start, end } of info.spans) {
+      const label = this.episodeLabel(e);
+      if (!colours.has(label)) colours.set(label, PALETTE[colours.size % PALETTE.length]);
+      const b = el("button", label);
+      b.type = "button";
+      b.style.left = `${((start - info.from) / width) * 100}%`;
+      b.style.width = `${((end - start) / width) * 100}%`;
+      b.style.setProperty("--span", colours.get(label));
+      b.title = `#${e.index} · ${label} · ${clock(start)} – ${clock(end)}`;
+      b.classList.toggle("current", e.index === this.episode?.index);
+      b.onclick = () => this.load(e.index, this.playing);
+      track.append(b);
+    }
+    this.sessionCursor = el("div", undefined, "lr-session-cursor");
+    track.append(this.sessionCursor);
+    $("lrSessionName").textContent = info.session
+      ? `录制 ${info.session} · ${info.spans.length} 个 episode`
+      : `第 ${info.window[0]}–${info.window[1]} 个 episode（共 ${info.window[2]}）`;
+    this.moveSessionCursor();
+  }
+  moveSessionCursor() {
+    const info = this.sessionInfo;
+    if (!info || !this.sessionCursor || !this.episode) return;
+    const span = info.spans.find((s) => s.e.index === this.episode.index);
+    if (!span) return;
+    const t = span.start + this.frame / this.episode.fps;
+    this.sessionCursor.style.left = `calc(${((t - info.from) / Math.max(1e-6, info.to - info.from)) * 100}% - 1px)`;
+    $("lrSessionTime").textContent = `${clock(t - info.from)} / ${clock(info.to - info.from)}`;
   }
   neighbour(delta) {
     const list = this.filtered();
@@ -217,17 +377,9 @@ export class LerobotPlayer {
     $("lrSeek").max = Math.max(0, episode.length - 1);
     this.buildVideos();
     this.buildTrajectory();
-    this.renderEpisodes();
-    // Inside the list only: scrolling the page would yank the player away.
-    const list = $("lrEpisodes"),
-      row = list.querySelector(".selected");
-    if (row) {
-      const box = list.getBoundingClientRect(),
-        r = row.getBoundingClientRect();
-      if (r.top < box.top) list.scrollTop -= box.top - r.top;
-      else if (r.bottom > box.bottom) list.scrollTop += r.bottom - box.bottom;
-    }
+    this.renderPicker();
     this.renderInfo();
+    this.renderSessionBar();
     this.seek(0);
     if (play) this.play();
     this.prepareNext();
@@ -473,7 +625,52 @@ export class LerobotPlayer {
       (this.waiting ? " · 视频缓冲中…" : "");
     this.scene?.cursor(this.trajectory?.[this.frame] || null);
     this.renderState(row);
+    this.renderArms(row);
+    this.moveSessionCursor();
     this.drawChart();
+  }
+  // 左手 / 右手 TCP cards as on 实时采集, for the two-arm state layout.
+  renderArms(row) {
+    const box = $("lrArms");
+    if (!this.armState() || !row?.["observation.state"]) {
+      box.replaceChildren();
+      $("lrStateBox").open = true; // other layouts: the value table is all there is
+      return;
+    }
+    const state = row["observation.state"],
+      action = row.action,
+      fmt = (v) => (v == null ? "—" : Number(v).toFixed(3));
+    const cards = [];
+    for (const [side, o, name] of [
+      ["left", 0, "左手"],
+      ["right", 10, "右手"],
+    ]) {
+      const card = el("section", undefined, "arm-card " + side),
+        heading = el("div", undefined, "arm-title"),
+        status = el("div", undefined, "arm-status-group");
+      status.append(el("span", row.valid ? "有效帧" : "此帧标为无效", "status" + (row.valid ? " valid" : "")));
+      heading.append(el("strong", name + " TCP"), status);
+      const values = el("div", undefined, "arm-values"),
+        coords = el("div", undefined, "coordinates");
+      ["X", "Y", "Z"].forEach((axis, i) => {
+        const c = el("div");
+        c.append(el("span", axis + " / m"), el("strong", fmt(state[o + i])));
+        coords.append(c);
+      });
+      const width = state[o + 9];
+      const grip = el("div", undefined, "gripper-value");
+      grip.append(el("span", "开合度 / mm"), el("strong", width == null ? "—" : (width * 1000).toFixed(1)));
+      const meter = el("div", undefined, "gripper-meter"),
+        fill = el("i");
+      fill.style.width = width == null ? "0" : `${Math.min(100, Math.max(0, width * 1000))}%`;
+      meter.append(fill);
+      grip.append(meter);
+      values.append(coords, grip);
+      const target = action ? `动作（下一帧目标）${action.slice(o, o + 3).map(fmt).join(", ")} · 夹爪 ${fmt(action[o + 9])}` : "";
+      card.append(heading, values, el("p", target, "arm-detail"));
+      cards.push(card);
+    }
+    box.replaceChildren(...cards);
   }
   renderState(row) {
     const table = $("lrState");
@@ -591,9 +788,23 @@ export class LerobotPlayer {
       // wait with it, until it can go on. Pulling it to the clock instead
       // (as before) threw its buffer away each time: smooth trajectory,
       // videos jumping.
-      const starved = videos.filter(
-        (v) => !v.ended && (v.seeking || v.readyState < 3) && v.currentTime < Number(v.dataset.to) - 0.05,
-      );
+      // Only a real stall counts: readyState dips below 3 for a moment all the
+      // time while a video plays fine, and holding the clock on every dip
+      // paused and re-synced the other cameras over and over (the endless
+      // 视频缓冲中 and the stutter). A camera is starved once it has had no
+      // data and not moved for STALL_MS.
+      const starved = videos.filter((v) => {
+        const behind = !v.ended && v.currentTime < Number(v.dataset.to) - 0.05,
+          short = v.seeking || v.readyState < 3,
+          moved = Math.abs(v.currentTime - (v._lastTime ?? NaN)) > 1e-4;
+        v._lastTime = v.currentTime;
+        if (!behind || !short || (moved && !v.seeking)) {
+          v._stallSince = 0;
+          return false;
+        }
+        v._stallSince ||= now;
+        return now - v._stallSince > STALL_MS;
+      });
       if (starved.length) {
         if (!this.waiting) {
           this.waiting = true;
@@ -648,8 +859,10 @@ export class LerobotPlayer {
 // Server-side folder picker for 其他路径: the browser's own file dialog only
 // sees the viewer's computer, and the datasets live on the capture server.
 class FolderPicker {
-  constructor(onOpen) {
-    this.onOpen = onOpen;
+  constructor() {
+    this.onOpen = null;
+    this.onError = (message) => ($("lrBrowserPick").textContent = message);
+    this.mode = "dataset"; // "dataset": open one; "folder": add any folder
     this.current = null;
     this.picked = "";
     $("lrBrowserClose").onclick = $("lrBrowserCancel").onclick = () => $("lrBrowser").close();
@@ -662,7 +875,11 @@ class FolderPicker {
       this.go($("lrBrowserPath").value.trim());
     });
   }
-  async show(start) {
+  async show(start, mode, onOpen) {
+    this.mode = mode;
+    this.onOpen = onOpen;
+    $("lrBrowserTitle").textContent = mode === "folder" ? "添加数据集文件夹" : "选择 LeRobot 数据集文件夹";
+    $("lrBrowserOpen").textContent = mode === "folder" ? "添加此文件夹" : "打开";
     $("lrBrowser").showModal();
     // A typed path that is not a folder (or is outside the roots) falls back to the roots.
     if (!(await this.go(start, true))) await this.go("");
@@ -678,7 +895,7 @@ class FolderPicker {
     this.current = listing;
     $("lrBrowserPath").value = listing.path;
     $("lrBrowserUp").disabled = listing.parent === null;
-    this.pick(listing.dataset ? listing.path : "", listing.dataset);
+    this.pick(listing.dataset || this.mode === "folder" ? listing.path : "", listing.dataset);
     const list = $("lrBrowserList");
     list.replaceChildren();
     list.scrollTop = 0;
@@ -699,9 +916,9 @@ class FolderPicker {
       row.onclick = () => {
         for (const r of list.querySelectorAll(".folder-row.selected")) r.classList.remove("selected");
         row.classList.add("selected");
-        this.pick(entry.dataset ? entry.path : "", entry.dataset, entry.path);
+        this.pick(entry.dataset || this.mode === "folder" ? entry.path : "", entry.dataset, entry.path);
       };
-      row.ondblclick = () => (entry.dataset ? this.finish(entry.path) : this.go(entry.path));
+      row.ondblclick = () => (entry.dataset && this.mode !== "folder" ? this.finish(entry.path) : this.go(entry.path));
       list.append(row);
     }
     if (listing.truncated) list.append(el("div", "文件夹太多，只列出前 1000 个；可在上方直接输入路径", "muted"));
@@ -710,6 +927,12 @@ class FolderPicker {
   pick(path, dataset, folder = "") {
     this.picked = path;
     $("lrBrowserOpen").disabled = !path;
+    if (this.mode === "folder") {
+      $("lrBrowserPick").textContent = path
+        ? `将添加：${path}${dataset ? `（本身就是 LeRobot ${dataset.version} 数据集）` : "，自动识别其中的 LeRobot 数据集"}`
+        : "选择一个文件夹（根目录下先进入一层）";
+      return;
+    }
     $("lrBrowserPick").textContent = path
       ? `已选：${path}（LeRobot ${dataset.version}）`
       : folder
@@ -719,6 +942,9 @@ class FolderPicker {
   finish(path) {
     if (!path) return;
     $("lrBrowser").close();
-    this.onOpen(path);
+    Promise.resolve(this.onOpen?.(path)).catch((e) => {
+      $("lrBrowser").showModal();
+      this.onError(e.message);
+    });
   }
 }

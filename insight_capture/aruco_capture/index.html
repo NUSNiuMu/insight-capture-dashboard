@@ -27,6 +27,8 @@
           ><span aria-hidden="true">▷</span>回放与标注</a
         ><a href="#quality" data-mode="quality"
           ><span aria-hidden="true">▥</span>处理与导出</a
+        ><a href="#data" data-mode="data"
+          ><span aria-hidden="true">▤</span>数据管理</a
         >
       </nav>
       <div class="rail-bottom">
@@ -90,34 +92,33 @@
       <div id="jobResize" class="drawer-resize job-resize" title="拖动调整宽度，双击恢复默认" aria-hidden="true"></div>
     </aside>
     <button id="jobToggle" class="job-toggle" type="button" hidden title="展开 / 收起模型任务队列" aria-label="展开或收起模型任务队列">›</button>
+    <button id="qualityToggle" class="job-toggle quality-toggle" type="button" hidden title="展开 / 收起采集质量" aria-label="展开或收起采集质量">›</button>
     <div class="shell">
       <header class="topbar">
         <div>
           <p class="breadcrumb">Insight / 数采</p>
           <h1 id="pageTitle">实时采集</h1>
         </div>
-        <div class="top-actions">
-          <span id="recordingState" class="badge">未录制</span
-          ><time id="elapsed">00:00.0</time
-          ><label class="record-name" for="recordName"
-            >录制名称
-            <input
-              id="recordName"
-              type="text"
-              value="My_Capture"
-              maxlength="60"
-              pattern="[A-Za-z0-9_-]+"
-              aria-label="录制名称，将与时间戳一起作为文件夹名"
-          /></label
-          ><button id="start" class="primary">
-            <span aria-hidden="true">●</span> 开始录制</button
-          ><button id="stop" class="danger" hidden>停止录制</button>
-        </div>
       </header>
       <main id="workspace">
         <div id="message" role="status" aria-live="polite" hidden></div>
+        <header id="pageHero" class="page-hero" hidden>
+          <div id="pageHeroIcon" class="page-hero-icon" aria-hidden="true">▷</div>
+          <div class="page-hero-text">
+            <p class="page-hero-eyebrow"><span id="pageHeroStep">STEP 02</span> · Insight 数采工作流</p>
+            <h1 id="pageHeroTitle">回放与标注</h1>
+            <p id="pageHeroDesc"></p>
+          </div>
+          <nav class="page-hero-flow" aria-label="工作流">
+            <a href="#capture" data-flow="capture"><b>01</b>采集</a
+            ><a href="#review" data-flow="review"><b>02</b>标注</a
+            ><a href="#quality" data-flow="quality"><b>03</b>导出</a
+            ><a href="#data" data-flow="data"><b>04</b>管理</a>
+          </nav>
+        </header>
         <div class="context-bar">
           <p id="contextHint">检查视频、定位和开合度，准备一次完整采集。</p>
+          <span class="controls-title" aria-hidden="true">采集控件</span>
           <div class="legend">
             <span
               class="mode-toggle"
@@ -128,10 +129,6 @@
               ><button type="button" data-capture-mode="teleop">遥操作</button></span
             ><span><i class="left-color"></i>左手</span
             ><span><i class="right-color"></i>右手</span
-            ><span
-                class="vio-toggle record-mode"
-                title="分离式：RDK 板子接设备并录到它的 TF 卡上，这台电脑做检测和解算，停止后录制自动拷过来。一体式：设备直接接这台电脑，检测、解算和录制都在这台电脑上。点按钮切换，工作台会重启（约 10 秒），录制中不能切换"
-              >录制方式<button id="recordMode" type="button" class="quiet" disabled>…</button></span
             ><span class="sample-rate"
               ><label for="sampleRate">采样</label
               ><input id="sampleRate" type="number" min="1" max="120" step="1" />Hz</span
@@ -142,13 +139,10 @@
               ><input id="vioEnabled" type="checkbox" checked
             /></span
             ><span
-                class="vio-toggle umi-only"
-                title="ArUco 定位用哪路图像：RGB 彩色图，或 Insight9 左右红外图（双目）。选红外双目时 RGB 彩色图照常录制、导出，只是不再用来定位；接 RDK 板子时板子还录两路红外图，拷来后离线重算也用双目。录制中不能切换"
-              ><label for="tracking">定位</label
-              ><select id="tracking">
-                <option value="rgb">RGB 彩色</option>
-                <option value="stereo">红外双目</option>
-              </select></span
+                class="vio-toggle record-mode umi-only"
+                title="不勾（分离式）：RDK 板子接设备并录到它的 TF 卡上，这台电脑做检测和解算，停止后录制自动拷过来。勾选（一体式）：设备直接接这台电脑，检测、解算和录制都在这台电脑上。切换后工作台会重启（约 10 秒），录制中不能切换"
+              ><label for="recordMode">一体式录制</label
+              ><input id="recordMode" type="checkbox" disabled /></span
             ><span
                 class="vio-toggle umi-only"
                 title="勾选后坐标原点放在桌面上的 ArUco 码中心（capture.json 的 table_marker，默认 ID 0、边长 15 cm）：z 朝上，x 沿码的上边。实时画面看到码约 1 秒后自动标定；板子录的录制在离线重算时从录制里找码。录制中不能切换"
@@ -161,7 +155,32 @@
                 title="码挪过位置或相机动过之后点它：用接下来约 1 秒的画面重新标定"
               >
                 标定桌面码</button
+            ><span
+                class="vio-toggle umi-only"
+                title="ArUco 定位用哪路图像：RGB 彩色图，或 Insight9 左右红外图（双目）。选红外双目时 RGB 彩色图照常录制、导出，只是不再用来定位；接 RDK 板子时板子还录两路红外图，拷来后离线重算也用双目。录制中不能切换"
+              ><label for="tracking">定位</label
+              ><select id="tracking">
+                <option value="rgb">RGB 彩色</option>
+                <option value="stereo">红外双目</option>
+              </select></span
             >
+          </div>
+          <div class="top-actions">
+            <span id="recordingState" class="badge">未录制</span
+            ><time id="elapsed">00:00.0</time
+            ><label class="record-name" for="recordName"
+              >录制名称
+              <input
+                id="recordName"
+                type="text"
+                value="My_Capture"
+                maxlength="60"
+                pattern="[A-Za-z0-9_-]+"
+                aria-label="录制名称，将与时间戳一起作为文件夹名"
+            /></label
+            ><button id="start" class="primary">
+              <span aria-hidden="true">●</span> 开始录制</button
+            ><button id="stop" class="danger" hidden>停止录制</button>
           </div>
         </div>
         <div id="readiness" class="readiness"></div>
@@ -213,7 +232,11 @@
             下一项 ›</button
           ><button id="deleteSession" class="quiet delete-action">
             删除录制</button
-          ><span id="sessionMeta" class="muted"></span>
+          ><span id="sessionMeta" class="muted"></span
+          ><span class="legend session-legend" aria-label="颜色说明"
+            ><span><i class="left-color"></i>左手</span
+            ><span><i class="right-color"></i>右手</span></span
+          >
         </div>
         <div id="stage" class="stage">
           <section class="panel cameras-panel">
@@ -714,7 +737,7 @@
               </div>
             </div>
             <p class="muted">
-              按录制时间倒序排列；勾选要批量导出或删除的录制（点整行也可勾选），采集质量在“回放与标注”页查看。每个标注的 episode 导出成一个 episode：中间缺图像、位姿或开合度无效的帧插值补上（valid.frame 记为 false），开头和结尾的无效帧去掉。
+              按录制时间倒序排列；点一行在右侧查看它的采集质量，勾选要批量导出或删除的录制。每个标注的 episode 导出成一个 episode：中间缺图像、位姿或开合度无效的帧插值补上（valid.frame 记为 false），开头和结尾的无效帧去掉。
             </p>
             <div class="selection-tools">
               <button id="selectUnexported" class="quiet">勾选全部尚未导出</button
@@ -772,14 +795,92 @@
             </button>
           </aside>
           </div>
-          <section class="panel dataset-manager-panel">
+        </section>
+        <section id="dataPanel" hidden>
+          <section class="panel nas-panel">
             <div class="panel-heading">
-              <h3>数据集文件夹管理</h3>
-              <button id="refreshDatasets" class="quiet">刷新</button>
+              <h3>NAS 连接</h3>
+              <span id="nasState" class="muted">未配置</span>
             </div>
-            <div id="datasetFolders" class="dataset-folder-list"></div>
-            <div id="datasetDetail" class="dataset-detail" hidden></div>
+            <form id="nasForm" class="nas-form" autocomplete="off">
+              <label>账号<input id="nasUser" placeholder="umi" required /></label>
+              <span class="nas-at" aria-hidden="true">@</span>
+              <label>地址（IP）<input id="nasHost" placeholder="192.168.0.3" required /></label>
+              <label class="narrow">端口<input id="nasPort" type="number" min="1" max="65535" value="22" /></label>
+              <label class="wide">rsync 目标目录<input id="nasRoot" placeholder="/mnt/nas/share-all/DMManipulationData" required /></label>
+              <label>原始数据子目录<input id="nasRawDir" placeholder="RawData" /></label>
+              <label>v3.0 数据集子目录<input id="nasDatasetDir" placeholder="LerobotV3" /></label>
+              <label>v2.1 数据集子目录<input id="nasDatasetDirV21" placeholder="LerobotV2.1" /></label>
+              <label>ssh 密钥<select id="nasKey"><option value="">自动（全部密钥）</option></select></label>
+              <div class="nas-actions">
+                <button type="submit" class="primary">保存</button
+                ><button id="nasTest" type="button" class="quiet">测试连接</button
+                ><button id="nasTrust" type="button" class="quiet" hidden>重新信任主机密钥</button>
+              </div>
+            </form>
+            <p id="nasHint" class="nas-hint muted"></p>
           </section>
+          <section id="uploadBar" class="panel upload-bar" hidden>
+            <div class="upload-head">
+              <strong id="uploadTitle">上传到 NAS</strong>
+              <span id="uploadDetail" class="muted"></span>
+              <button id="uploadCancel" class="quiet" type="button">取消上传</button>
+              <button id="uploadClose" class="quiet" type="button" hidden>关闭</button>
+            </div>
+            <div class="progress"><div id="uploadFill" class="progress-fill"></div></div>
+          </section>
+          <div class="data-grid">
+            <section class="panel raw-panel">
+              <div class="panel-heading">
+                <div class="scope-switch local-switch" role="tablist" aria-label="本机数据">
+                  <button type="button" role="tab" data-local="raw">本机原始数据</button
+                  ><button type="button" role="tab" data-local="lerobot">LeRobot 数据集</button
+                  ><button type="button" role="tab" data-local="other" title="本机其他文件夹里的 LeRobot 数据集（只读回放）">其他位置</button>
+                </div>
+                <div>
+                  <button id="localPlay" class="quiet" type="button" disabled>回放</button
+                  ><button id="localDelete" class="quiet delete-action" type="button" disabled>删除</button
+                  ><button id="rawRefresh" class="quiet" type="button">刷新</button>
+                </div>
+              </div>
+              <div class="data-tools">
+                <button id="localAddFolder" class="quiet" type="button" hidden>＋ 添加文件夹</button
+                ><button id="rawSelectNotOnNas" class="quiet" type="button">勾选 NAS 上没有的</button
+                ><button id="rawSelectAll" class="quiet" type="button">全选</button
+                ><button id="rawClear" class="quiet" type="button">清空勾选</button
+                ><span id="rawSummary" class="muted"></span>
+              </div>
+              <div id="rawList" class="data-list" role="listbox" aria-label="本机数据"></div>
+            </section>
+            <div class="transfer-arrows" role="group" aria-label="本机与 NAS 之间传输">
+              <button id="transferUp" class="transfer-btn" type="button" disabled
+                ><span class="wide-arrow" aria-hidden="true">→</span><span class="narrow-arrow" aria-hidden="true">↓</span
+                ><small id="transferUpLabel">上传</small></button
+              >
+              <button id="transferDown" class="transfer-btn" type="button" disabled
+                ><span class="wide-arrow" aria-hidden="true">←</span><span class="narrow-arrow" aria-hidden="true">↑</span
+                ><small id="transferDownLabel">下载</small></button
+              >
+            </div>
+            <section class="panel nas-files-panel">
+              <div class="panel-heading">
+                <h3>NAS 文件</h3>
+                <div>
+                  <button id="nasMoveSelected" class="quiet" type="button" disabled>移动</button
+                  ><button id="nasDeleteSelected" class="quiet delete-action" type="button" disabled>删除</button
+                  ><button id="nasMkdir" class="quiet" type="button">新建文件夹</button
+                  ><button id="nasRefresh" class="quiet" type="button">刷新</button>
+                </div>
+              </div>
+              <div class="data-tools nas-toolbar">
+                <button id="nasUp" class="quiet" type="button" title="上一级" aria-label="上一级">↑</button
+                ><nav id="nasCrumbs" class="nas-crumbs" aria-label="NAS 路径"></nav
+                ><span id="nasSpace" class="muted"></span>
+              </div>
+              <div id="nasList" class="data-list nas-list" role="listbox" aria-label="NAS 文件"></div>
+            </section>
+          </div>
+          <section id="rawDetail" class="panel data-detail" aria-live="polite" hidden></section>
           <section id="lerobotPanel" class="panel lerobot-panel">
             <div class="panel-heading">
               <h3>LeRobot 数据集回放</h3>
@@ -798,21 +899,34 @@
               />
               <button id="lrBrowse" class="quiet" type="button" title="在服务器上逐级选择数据集文件夹">浏览…</button
               ><button id="lrOpen" class="primary">读取</button>
+              <span id="lrPick" class="lr-pick" hidden
+                ><label for="lrSession">录制</label
+                ><select id="lrSession" title="按录制回放：这条录制的 episode 从头连续播放"></select
+                ><label for="lrEpisodeNo">episode</label
+                ><input id="lrEpisodeNo" type="number" min="1" step="1" title="输入序号后回车跳转"
+                /><span id="lrEpisodeTotal" class="muted"></span
+              ></span>
+            </div>
+            <div class="lr-folders">
+              <span class="muted" title="添加后自动识别该文件夹（向下 4 层）里的全部 LeRobot 数据集，列进上面的“数据集”下拉框；记在服务器上，下次打开还在">数据集文件夹</span>
+              <div id="lrFolders" class="lr-folder-chips"></div>
+              <button id="lrAddFolder" class="quiet" type="button">+ 添加文件夹…</button>
             </div>
             <div id="lrBody" class="lr-body" hidden>
-              <aside class="lr-episodes-panel">
-                <input id="lrFilter" type="search" placeholder="按任务 / 子任务 / 录制筛选" />
-                <div id="lrEpisodeCount" class="muted"></div>
-                <div id="lrEpisodes" class="lr-episodes" role="listbox" aria-label="episode 列表"></div>
-              </aside>
               <div class="lr-player">
                 <div class="lr-stage">
                   <div id="lrVideos" class="videos lr-videos"></div>
-                  <div class="scene-wrap lr-scene-wrap">
-                    <canvas id="lrScene" aria-label="episode 双臂三维轨迹，拖动旋转，滚轮缩放"></canvas>
-                    <div id="lrSceneEmpty" class="scene-empty">
-                      <strong>没有可画的轨迹</strong
-                      ><span>状态不是本系统的 20 维双臂格式时只显示曲线</span>
+                  <div class="lr-scene-col">
+                    <div class="scene-wrap lr-scene-wrap">
+                      <canvas id="lrScene" aria-label="episode 双臂三维轨迹，拖动旋转，滚轮缩放"></canvas>
+                      <div id="lrSceneEmpty" class="scene-empty">
+                        <strong>没有可画的轨迹</strong
+                        ><span>状态不是本系统的 20 维双臂格式时只显示曲线</span>
+                      </div>
+                    </div>
+                    <div class="lr-chart-box">
+                      <div id="lrLegend" class="lr-legend"></div>
+                      <canvas id="lrChart" class="lr-chart" height="120" aria-label="状态曲线，竖线为当前帧"></canvas>
                     </div>
                   </div>
                 </div>
@@ -833,13 +947,19 @@
                   ><label class="lr-loop"><input id="lrAutoNext" type="checkbox" />播完接着放下一个</label>
                 </div>
                 <div class="timeline-wrap">
+                  <div id="lrSessionBar" class="lr-session-bar" hidden>
+                    <div class="lr-session-head"><span id="lrSessionName"></span><span id="lrSessionTime" class="muted"></span></div>
+                    <div id="lrSessionTrack" class="lr-session-track" aria-label="这条录制的各个 episode，点击跳转"></div>
+                  </div>
                   <input id="lrSeek" type="range" min="0" max="0" step="1" value="0" aria-label="帧" />
                 </div>
                 <div class="lr-readout">
                   <div id="lrEpisodeInfo" class="lr-episode-info"></div>
-                  <canvas id="lrChart" class="lr-chart" height="150" aria-label="状态曲线，竖线为当前帧"></canvas>
-                  <div id="lrLegend" class="lr-legend"></div>
-                  <table id="lrState" class="lr-state"></table>
+                  <div id="lrArms" class="arm-cards lr-arms"></div>
+                  <details id="lrStateBox" class="lr-state-box">
+                    <summary>状态 / 动作数值</summary>
+                    <table id="lrState" class="lr-state"></table>
+                  </details>
                 </div>
               </div>
             </div>
@@ -885,6 +1005,42 @@
       <div class="form-actions">
         <button id="cancelDelete" class="primary">取消</button
         ><button id="confirmDelete" class="danger">确认删除</button>
+      </div>
+    </dialog>
+    <dialog id="nasDeleteDialog" class="nas-dialog" aria-labelledby="nasDeleteTitle">
+      <h2 id="nasDeleteTitle">删除 NAS 上的文件</h2>
+      <p>以下内容会从 NAS 上<strong>永久删除</strong>，无法恢复：</p>
+      <ul id="nasDeleteList" class="nas-delete-list"></ul>
+      <label class="nas-confirm"
+        ><span>请输入 NAS 账号 <code id="nasDeleteAccount"></code> 确认删除</span>
+        <input id="nasDeleteConfirm" type="text" autocomplete="off" spellcheck="false"
+      /></label>
+      <div class="form-actions">
+        <button id="nasDeleteCancel" class="primary" type="button">取消</button
+        ><button id="nasDeleteGo" class="danger" type="button" disabled>永久删除</button>
+      </div>
+    </dialog>
+    <dialog id="nasMoveDialog" class="nas-dialog" aria-labelledby="nasMoveTitle">
+      <h2 id="nasMoveTitle">移动</h2>
+      <p id="nasMoveBody"></p>
+      <label class="nas-field" id="nasMoveFolderField"
+        ><span>目标文件夹（目标目录下的相对路径，留空为目标目录本身）</span>
+        <input id="nasMoveFolder" type="text" autocomplete="off" spellcheck="false"
+      /></label>
+      <label class="nas-field" id="nasMoveNameField"
+        ><span>名称</span> <input id="nasMoveName" type="text" autocomplete="off" spellcheck="false"
+      /></label>
+      <div class="form-actions">
+        <button id="nasMoveCancel" type="button">取消</button
+        ><button id="nasMoveGo" class="primary" type="button">确定</button>
+      </div>
+    </dialog>
+    <dialog id="exportDoneDialog" aria-labelledby="exportDoneTitle">
+      <h2 id="exportDoneTitle">导出成功</h2>
+      <div id="exportDoneBody" class="export-done-body"></div>
+      <div class="form-actions">
+        <button id="exportDoneView" type="button">到数据管理查看</button
+        ><button id="exportDoneOk" class="primary" type="button">好的</button>
       </div>
     </dialog>
   </body>

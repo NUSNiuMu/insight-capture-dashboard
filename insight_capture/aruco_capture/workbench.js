@@ -1,6 +1,7 @@
 import { Trajectory, poseFromState } from "./trajectory.js";
 import { DevicePanel } from "./devices.js";
 import { LerobotPlayer } from "./lerobot.js";
+import { DataManager } from "./datamanager.js";
 const $ = (id) => document.getElementById(id),
   sides = ["left", "right"];
 const names = {
@@ -80,7 +81,6 @@ let mode = "capture",
   lastRenderedFrame = "",
   exportSelection = new Set(),
   datasets = [],
-  datasetDetailName = "",
   poseInfo = null,
   poseTimer = null,
   poseFilterTimer = null,
@@ -111,6 +111,35 @@ const CJK = /[㐀-鿿]/;
 const scene = new Trajectory($("scene"), $("sceneEmpty"));
 const lerobot = new LerobotPlayer(notice);
 const devicePanel = new DevicePanel(api);
+const dataManager = new DataManager({
+  api,
+  notice: (...args) => notice(...args),
+  el: (...args) => el(...args),
+  onChange: () => renderDatasetFolders(),
+  removeFromDataset: (dataset, session) => deleteDatasetSession(dataset, session),
+  // A dataset in the player at the foot of 数据管理; with a recording, only
+  // the episodes it contributed.
+  playDataset: async (name, session) => {
+    await lerobot.open(name);
+    if (session) await lerobot.playSession(session, false);
+  },
+  // 其他位置: the player's added folders.
+  addFolder: () => lerobot.pickFolder(),
+  removeFolder: (path) => lerobot.removeFolder(path),
+  loadFolders: () => lerobot.loadFolders(),
+  // A recording in 回放与标注.
+  playRecording: (name) => {
+    location.hash = "#review?session=" + encodeURIComponent(name);
+  },
+  deleteDatasets: (names) => deleteDatasetFolders(names),
+  deleteRecordings: (names) => deleteRecordings(names),
+  refreshDatasets: () => refreshDatasets(),
+  refreshRecords: () => refresh(),
+  confirmDelete: (title, body) => confirmDelete(title, body),
+});
+lerobot.onFolders = (folders) => dataManager.setFolders(folders);
+// Live rates as whole numbers: a jumping decimal makes the chips change width.
+const hz = (value) => `${Math.round(Number(value) || 0)} Hz`;
 const el = (tag, text, cls) => {
   const x = document.createElement(tag);
   if (text !== undefined) x.textContent = text;
@@ -119,17 +148,67 @@ const el = (tag, text, cls) => {
 };
 // Messages float over the page (see #message in the CSS): showing, growing or
 // hiding one never shifts the layout under the timeline or the video.
+// The toast at the top of the page fades out on its own: plain messages after
+// 4 s, errors after 8 s, an 撤销 offer after 10 s; one that asks for a choice
+// (填入结果 / 不用了, 恢复 / 丢弃) stays until answered or closed. The pointer on
+// it holds it. Callers append their action buttons right after notice(), so the
+// timeout is chosen once those are in.
+const toast = { timer: 0, fade: 0, error: false };
+const TOAST_FADE_MS = 600;
 function notice(text, error = false) {
-  $("message").hidden = !text;
-  $("message").textContent = text;
-  $("message").className = error ? "error" : "";
+  const box = $("message");
+  clearTimeout(toast.timer);
+  clearTimeout(toast.fade);
+  box.classList.remove("fading");
+  // The same error again (status polls repeat it): keep it up, no flicker.
+  // (Not for plain messages: those may get a fresh 撤销 button appended.)
+  const same = error && !!text && !box.hidden && box.dataset.text === text && box.classList.contains("error");
+  if (!same) {
+    box.textContent = text;
+    box.className = error ? "error" : "";
+    box.dataset.text = text;
+    if (text) {
+      const close = el("button", "×", "quiet toast-close");
+      close.type = "button";
+      close.setAttribute("aria-label", "关闭提示");
+      close.onclick = () => notice("");
+      box.append(close);
+    }
+  }
+  box.hidden = !text;
+  toast.error = error;
   if (!text) return;
-  const close = el("button", "×", "quiet toast-close");
-  close.type = "button";
-  close.setAttribute("aria-label", "关闭提示");
-  close.onclick = () => notice("");
-  $("message").append(close);
+  queueMicrotask(() => scheduleToastFade(error));
 }
+function scheduleToastFade(error) {
+  const box = $("message");
+  if (box.hidden) return;
+  const actions = [...box.querySelectorAll("button:not(.toast-close)")];
+  if (actions.some((b) => !b.textContent.startsWith("撤销"))) return; // waits for an answer
+  const ms = actions.length ? 10000 : error ? 8000 : 4000;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(function fadeOut() {
+    // Held only while the pointer is really on it (asked now, not tracked
+    // with enter/leave events: a toast replaced under the pointer never
+    // gets its leave event, and the hold used to stick for good).
+    if (box.matches(":hover")) {
+      toast.timer = setTimeout(fadeOut, 1000);
+      return;
+    }
+    box.classList.add("fading");
+    toast.fade = setTimeout(() => {
+      box.hidden = true;
+      box.classList.remove("fading");
+    }, TOAST_FADE_MS);
+  }, ms);
+}
+$("message").addEventListener("pointerenter", () => {
+  // Back under the pointer while fading: show it again and wait.
+  if (!$("message").classList.contains("fading")) return;
+  $("message").classList.remove("fading");
+  clearTimeout(toast.fade);
+  scheduleToastFade(toast.error);
+});
 async function api(path, method = "GET", body) {
   const r = await fetch(path, {
     method,
@@ -219,7 +298,7 @@ async function offerWip(name) {
     return;
   }
   if (!wip || name !== selectedName || dirty) return;
-  const when = new Date(wip.saved_unix_ns / 1e6).toLocaleString();
+  const when = new Date(wip.saved_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
   notice(`这条录制有 ${when} 暂存的未保存修改（${wip.segments.length} 段）。`);
   const restore = el("button", "恢复", "quiet"),
     drop = el("button", "丢弃", "quiet");
@@ -401,7 +480,7 @@ function armCards(arms = {}, grippers = {}, rates = {}) {
         p?.valid ? "定位有效" : reasonText[p?.reason] || "等待有效定位",
         "status" + (p?.valid ? " valid" : ""),
       ),
-      el("span", rate ? `${rate} Hz` : "—", "rate"),
+      el("span", rate ? hz(rate) : "—", "rate"),
     );
     heading.append(el("strong", title(side) + " TCP"), status);
     const values = el("div", undefined, "arm-values"),
@@ -475,7 +554,7 @@ function teleopReadiness(s) {
     [
       "Insight9 图像",
       age("image/head") < 2,
-      age("image/head") < 2 ? `${s.source_rates_hz["image/head"] || 0} Hz` : "等待接入",
+      age("image/head") < 2 ? hz(s.source_rates_hz["image/head"]) : "等待接入",
     ],
     // Joints and grippers read straight off the controller link; the teleop
     // program's stream stands in when that is unavailable.
@@ -483,7 +562,7 @@ function teleopReadiness(s) {
       "机械臂反馈",
       !!t.source,
       d.connected
-        ? `${d.rate_hz} Hz · 直读控制器` + (d.query?.active ? ` · 夹爪查询 ${d.query.rate_hz} Hz` : "")
+        ? `${hz(d.rate_hz)} · 直读控制器` + (d.query?.active ? ` · 夹爪查询 ${hz(d.query.rate_hz)}` : "")
         : t.connected
           ? `来自遥操作程序（直读：${d.error || "无数据"}）`
           : `等待控制器 ${d.robot_ip || ""}${d.error ? "：" + d.error : ""}`,
@@ -495,7 +574,7 @@ function teleopReadiness(s) {
       t.error
         ? t.error
         : t.connected
-          ? `${t.rate_hz} Hz · ${t.stage || "—"}`
+          ? `${hz(t.rate_hz)} · ${t.stage || "—"}`
           : "未运行（手柄 Y 键录制不可用）",
     ],
     ...sides.map((side) => {
@@ -666,7 +745,7 @@ function insightPanel(s) {
         boardHz == null
           ? "等待板子统计"
           : boardHz > 0
-            ? `板子收 ${boardHz} Hz` + (pageAge < 2 ? `，页面 ${pageHz} Hz` : "，没到页面（看「RDK 板子」一项）")
+            ? `板子收 ${hz(boardHz)}` + (pageAge < 2 ? `，页面 ${hz(pageHz)}` : "，没到页面（看「RDK 板子」一项）")
             : "板子没收到",
       ],
     );
@@ -741,7 +820,7 @@ function readiness(s) {
       "Insight9 图像",
       age("image/head") < 2,
       age("image/head") < 2
-        ? `${s.source_rates_hz["image/head"] || 0} Hz`
+        ? hz(s.source_rates_hz["image/head"])
         : "等待接入",
     ],
     // Stereo tracking localises on the infrared pair (counted in pairs).
@@ -751,7 +830,7 @@ function readiness(s) {
             "红外双目",
             age("stereo/head") < 2,
             age("stereo/head") < 2
-              ? `${s.source_rates_hz["stereo/head"] || 0} Hz`
+              ? hz(s.source_rates_hz["stereo/head"])
               : "等待接入",
           ],
         ]
@@ -761,7 +840,7 @@ function readiness(s) {
           "VIO",
           age("vio/head") < 2,
           age("vio/head") < 2
-            ? `${s.source_rates_hz["vio/head"] || 0} Hz`
+            ? hz(s.source_rates_hz["vio/head"])
             : "等待接入",
         ]
       : ["VIO", true, "已禁用（固定相机模式）"],
@@ -839,15 +918,18 @@ const RECORD_MODES = {
   integrated: { label: "一体式", detail: "设备直接接这台电脑，检测、解算和录制都在这台电脑上" },
 };
 function syncRecordMode(s) {
-  const button = $("recordMode");
+  // The 一体式录制 checkbox: ticked = 一体式, not ticked = 分离式.
+  const box = $("recordMode"),
+    label = box.parentElement;
   if (modeSwitch) {
     if (s && (modeSwitch.down || s.record_mode === modeSwitch.target)) {
       location.reload();
       return;
     }
     if (performance.now() - modeSwitch.since < 120000) {
-      button.textContent = `切换到${RECORD_MODES[modeSwitch.target].label}…`;
-      button.disabled = true;
+      box.checked = modeSwitch.target === "integrated";
+      box.disabled = true;
+      label.title = `正在切换到${RECORD_MODES[modeSwitch.target].label}录制，工作台重启中…`;
       return;
     }
     notice(
@@ -857,30 +939,34 @@ function syncRecordMode(s) {
     modeSwitch = null;
   }
   const current = RECORD_MODES[s?.record_mode];
-  button.disabled = !current || !!s.recording || !!s.edge?.record?.recording;
+  box.disabled = !current || !!s.recording || !!s.edge?.record?.recording;
   if (!current) return;
+  if (document.activeElement !== box) box.checked = s.record_mode === "integrated";
   const other = RECORD_MODES[s.record_mode === "split" ? "integrated" : "split"];
-  button.textContent = current.label;
-  button.title = `现在是${current.label}录制：${current.detail}。点击切换到${other.label}录制（工作台会重启，约 10 秒）`;
+  label.title = `现在是${current.label}录制：${current.detail}。${s.record_mode === "split" ? "勾选" : "取消勾选"}切换到${other.label}录制（工作台会重启，约 10 秒），录制中不能切换`;
   if (s.record_mode_note && !modeNoteShown) {
     modeNoteShown = true;
     const failed = RECORD_MODES[s.record_mode_note.mode]?.label || s.record_mode_note.mode;
     notice(`上次切换到${failed}录制没有启动起来（${s.record_mode_note.error}），已改回${current.label}录制`, true);
   }
 }
-$("recordMode").addEventListener("click", async () => {
-  const s = status;
+$("recordMode").addEventListener("change", async () => {
+  const s = status,
+    box = $("recordMode");
   if (!s?.record_mode || modeSwitch) return;
-  const target = s.record_mode === "split" ? "integrated" : "split";
+  const target = box.checked ? "integrated" : "split";
+  if (target === s.record_mode) return;
   const question =
     target === "integrated"
       ? "切换到一体式录制？\n\nInsight9、鱼眼相机和编码器要直接接到这台电脑上，检测、解算和录制都在这台电脑上。" +
         "第一次切过来要在「设备连接与端口」里扫描、绑定一次这台电脑上的设备，之后来回切换各自记住。\n\n工作台会重启，约 10 秒。"
       : `切换到分离式录制？\n\n设备接到 RDK 板子（${s.record_board}）上，板子把数据录到它的 TF 卡里，这台电脑做检测和解算，` +
         "停止录制后录制自动拷过来。\n\n工作台会重启，约 10 秒。";
-  if (!confirm(question)) return;
-  const button = $("recordMode");
-  button.disabled = true;
+  if (!confirm(question)) {
+    box.checked = s.record_mode === "integrated";
+    return;
+  }
+  box.disabled = true;
   try {
     await api("/api/record-mode", "POST", { mode: target });
     modeSwitch = { target, since: performance.now(), down: false };
@@ -889,7 +975,8 @@ $("recordMode").addEventListener("click", async () => {
     updateControls();
   } catch (e) {
     notice(e.message, true);
-    button.disabled = false;
+    box.checked = s.record_mode === "integrated";
+    box.disabled = false;
   }
 });
 async function pollStatus() {
@@ -901,6 +988,7 @@ async function pollStatus() {
     liveStreams = s.streams;
     // UMI-only controls and texts are hidden by CSS in teleop mode.
     document.body.dataset.captureMode = s.capture_mode || "umi";
+    lockControlsHeight();
     // The head camera's pose is in the ArUco reference frame, not the arms'
     // frame W: teleop keeps the default viewpoint.
     if (mode === "capture") scene.setCameraView(s.capture_mode === "teleop" ? null : s.camera_view);
@@ -976,7 +1064,7 @@ async function pollStatus() {
         const key = sourceKey(card.dataset.stream);
         card.querySelector(".video-rate").textContent =
           (s.sources_age_s[key] ?? Infinity) < 2
-            ? `${s.source_rates_hz[key] || 0} Hz`
+            ? hz(s.source_rates_hz[key])
             : "未连接";
       }
       // The cursor follows the trajectory rows (pollLive, 10 Hz); status only
@@ -1081,8 +1169,8 @@ function refreshTiles() {
 // 处理与导出: 采集质量 sits beside the recordings list (right), collapsible and
 // resizable; 回放与标注 keeps it in its own place below the playback.
 const qualityHome = { parent: $("qualityPanel").parentNode, next: $("qualityPanel").nextSibling },
-  QUALITY_WIDTH = 560,
-  QUALITY_MIN = 420;
+  QUALITY_WIDTH = 520,
+  QUALITY_MIN = 380;
 function stored(key, fallback) {
   try {
     return localStorage.getItem(key) ?? fallback;
@@ -1103,35 +1191,43 @@ function placeQuality() {
     if (panel.parentNode !== $("qualitySlot")) $("qualitySlot").append(panel);
   } else if (panel.parentNode !== qualityHome.parent)
     qualityHome.parent.insertBefore(panel, qualityHome.next);
-  $("qualityCollapse").hidden = mode !== "quality";
+  $("qualityCollapse").hidden = true;
+  $("qualityToggle").hidden = mode !== "quality";
+  document.body.classList.toggle("quality-drawer", mode === "quality");
   setQualityCollapsed(stored("qualityCollapsed", "0") === "1");
   setQualityWidth(Number(stored("qualityWidth", QUALITY_WIDTH)));
 }
+// 采集质量 on 处理与导出 is a drawer on the right edge like 模型任务: the
+// arrow tab folds it away, its left edge resizes it (both remembered).
 function setQualityCollapsed(collapsed) {
   $("exportSplit").classList.toggle("quality-collapsed", collapsed);
-  $("qualityExpand").hidden = !collapsed;
+  document.body.classList.toggle("quality-closed", collapsed);
+  $("qualityToggle").textContent = collapsed ? "‹" : "›";
+  $("qualityToggle").title = collapsed ? "展开采集质量" : "收起采集质量";
+  $("qualityExpand").hidden = true;
   store("qualityCollapsed", collapsed ? "1" : "0");
 }
 function setQualityWidth(width) {
-  const total = $("exportSplit").clientWidth || window.innerWidth;
-  const value = Math.round(Math.max(QUALITY_MIN, Math.min(width || QUALITY_WIDTH, total * 0.65)));
-  $("exportSplit").style.setProperty("--quality-width", value + "px");
+  const value = Math.round(Math.max(QUALITY_MIN, Math.min(width || QUALITY_WIDTH, window.innerWidth * 0.6)));
+  document.documentElement.style.setProperty("--quality-width", value + "px");
   return value;
 }
-$("qualityCollapse").onclick = () => setQualityCollapsed(true);
+$("qualityToggle").onclick = () => setQualityCollapsed(!document.body.classList.contains("quality-closed"));
 $("qualityExpand").onclick = () => setQualityCollapsed(false);
 $("qualityResizer").addEventListener("pointerdown", (e) => {
   e.preventDefault();
   const handle = $("qualityResizer");
   handle.setPointerCapture(e.pointerId);
   handle.classList.add("dragging");
-  const move = (ev) => setQualityWidth($("exportSplit").getBoundingClientRect().right - ev.clientX);
+  document.body.classList.add("drawer-resizing");
+  const move = (ev) => setQualityWidth(window.innerWidth - ev.clientX);
   const up = (ev) => {
     handle.releasePointerCapture(ev.pointerId);
     handle.classList.remove("dragging");
+    document.body.classList.remove("drawer-resizing");
     handle.removeEventListener("pointermove", move);
     handle.removeEventListener("pointerup", up);
-    store("qualityWidth", parseInt(getComputedStyle($("exportSplit")).getPropertyValue("--quality-width")));
+    store("qualityWidth", parseInt(getComputedStyle(document.documentElement).getPropertyValue("--quality-width")));
   };
   handle.addEventListener("pointermove", move);
   handle.addEventListener("pointerup", up);
@@ -1140,12 +1236,57 @@ $("qualityResizer").addEventListener("dblclick", () => store("qualityWidth", set
 $("qualityResizer").addEventListener("keydown", (e) => {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
-  const now = parseInt(getComputedStyle($("exportSplit")).getPropertyValue("--quality-width")) || QUALITY_WIDTH;
+  const now = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--quality-width")) || QUALITY_WIDTH;
   store("qualityWidth", setQualityWidth(now + (e.key === "ArrowLeft" ? 20 : -20)));
 });
+// The side drawers begin under the page heading and slide up to the top as
+// it scrolls away (see "One page frame" in the CSS).
+let drawerTopFrame = 0;
+function syncDrawerTop() {
+  drawerTopFrame = 0;
+  const hero = $("pageHero");
+  const top = hero.hidden ? 0 : Math.max(0, Math.round(hero.getBoundingClientRect().bottom + 16));
+  document.documentElement.style.setProperty("--drawer-top", top + "px");
+}
+function queueDrawerTop() {
+  if (!drawerTopFrame) drawerTopFrame = requestAnimationFrame(syncDrawerTop);
+}
+window.addEventListener("scroll", queueDrawerTop, { passive: true });
+window.addEventListener("resize", queueDrawerTop);
+new ResizeObserver(queueDrawerTop).observe($("pageHero"));
+// 采集控件 keeps one height in both capture modes: laid out once as 手持 UMI
+// and once as 遥操作 (synchronously, nothing is painted in between) and held
+// at the taller of the two.
+let controlsLockKey = "";
+function lockControlsHeight(force = false) {
+  const bar = document.querySelector(".context-bar");
+  if (mode !== "capture") {
+    bar.style.minHeight = "";
+    controlsLockKey = "";
+    return;
+  }
+  const key = `${window.innerWidth}:${document.body.dataset.edge || ""}`;
+  if (!force && key === controlsLockKey) return;
+  controlsLockKey = key;
+  const body = document.body,
+    was = body.dataset.captureMode,
+    vio = $("vioEnabled").parentElement,
+    vioHidden = vio.hidden;
+  bar.style.minHeight = "";
+  vio.hidden = false;
+  body.dataset.captureMode = "umi";
+  const umi = bar.offsetHeight;
+  vio.hidden = true;
+  body.dataset.captureMode = "teleop";
+  const teleop = bar.offsetHeight;
+  body.dataset.captureMode = was;
+  vio.hidden = vioHidden;
+  bar.style.minHeight = Math.max(umi, teleop) + "px";
+}
+window.addEventListener("resize", () => requestAnimationFrame(() => lockControlsHeight()));
 function changeMode() {
   const requested = location.hash.slice(1).split("?")[0];
-  mode = ["capture", "review", "quality"].includes(requested)
+  mode = ["capture", "review", "quality", "data"].includes(requested)
     ? requested
     : "capture";
   playing = false;
@@ -1161,12 +1302,32 @@ function changeMode() {
     capture: "实时采集",
     review: "回放与标注",
     quality: "处理与导出",
+    data: "数据管理",
   }[mode];
   $("contextHint").textContent = {
     capture: "检查视频、定位和开合度，准备一次完整采集。",
     review: "在同一时间轴检查画面与位姿，划分动作并填写任务。",
     quality: "选择录制和导出内容，生成或追加 LeRobot 训练集。",
+    data: "查看本机录制与数据集，回放 LeRobot，上传到 NAS 并管理 NAS 上的文件。",
   }[mode];
+  // Page heading on 回放与标注 / 处理与导出 / 数据管理 (实时采集 keeps its top bar).
+  const HERO = {
+    capture: ["◉", "STEP 01", "实时采集", "检查各路相机、定位和开合度是否就绪，设定采集方式与录制方式，然后开始一次完整采集。"],
+    review: ["▷", "STEP 02", "回放与标注", "逐条检查录制的画面、位姿和开合度，在同一时间轴上划分片段、填写任务与子任务。左侧选录制，右侧是模型预标注的任务队列。"],
+    quality: ["▥", "STEP 03", "处理与导出", "按采集质量挑选录制、选择导出的图像视角，把标注好的片段生成或追加为 LeRobot v3.0 / v2.1 训练集。右侧是所选录制的采集质量。"],
+    data: ["▤", "STEP 04", "数据管理", "管理本机的原始录制与 LeRobot 数据集并回放；用 ssh + rsync 与公司 NAS 双向传输，直接整理 NAS 上的文件。"],
+  }[mode];
+  $("pageHero").hidden = !HERO;
+  if (HERO) {
+    [$("pageHeroIcon").textContent, $("pageHeroStep").textContent, $("pageHeroTitle").textContent, $("pageHeroDesc").textContent] = HERO;
+    for (const a of document.querySelectorAll("a[data-flow]")) {
+      if (a.dataset.flow === mode) a.setAttribute("aria-current", "step");
+      else a.removeAttribute("aria-current");
+    }
+  }
+  $("contextHint").hidden = !!HERO;
+  queueDrawerTop();
+  requestAnimationFrame(() => lockControlsHeight(true));
   $("readiness").hidden = mode !== "capture";
   $("devicePanel").hidden = mode !== "capture";
   if ($("insightPanel")) $("insightPanel").hidden = mode !== "capture" || !status?.edge;
@@ -1179,14 +1340,16 @@ function changeMode() {
   $("poseTools").hidden = mode !== "review";
   $("trailToggle").hidden = mode !== "capture";
   $("clearTrail").hidden = mode !== "capture";
-  $("stage").hidden = mode === "quality";
-  $("armCards").hidden = mode === "quality";
+  const tablePage = mode === "quality" || mode === "data";
+  $("stage").hidden = tablePage;
+  $("armCards").hidden = tablePage;
   $("reviewPanel").hidden = mode !== "review";
-  $("qualityPanel").hidden = mode === "capture";
+  $("qualityPanel").hidden = mode === "capture" || mode === "data";
   $("exportPanel").hidden = mode !== "quality";
+  $("dataPanel").hidden = mode !== "data";
   $("cameraTitle").textContent = mode === "capture" ? "相机画面" : "同步视频";
-  scene.setVisible(mode !== "quality");
-  lerobot.setVisible(mode === "quality");
+  scene.setVisible(!tablePage);
+  lerobot.setVisible(mode === "data");
   placeQuality();
   if (mode === "capture") {
     videoCards(captureStreams());
@@ -1214,9 +1377,23 @@ function changeMode() {
     refreshDatasets().catch((e) => notice(e.message, true));
     loadExportCatalog().catch((e) => notice(e.message, true));
   }
+  if (mode === "data") {
+    refreshDatasets().catch((e) => notice(e.message, true));
+    lerobot.loadFolders().catch((e) => notice(e.message, true));
+    dataManager.show();
+  } else dataManager.hide();
   if (mode === "review") {
     pollRecomputeAll();
     pollDraftAll();
+    // #review?session=<name> (数据管理 → 回放): open that recording, then
+    // drop the parameter so going back and forth does not reopen it.
+    const wanted = new URLSearchParams(location.hash.split("?")[1] || "").get("session");
+    if (wanted) {
+      history.replaceState(null, "", "#review");
+      (records.some((r) => r.name === wanted) ? Promise.resolve() : refresh())
+        .then(() => selectSession(wanted))
+        .catch((e) => notice(e.message, true));
+    }
   }
   updateControls();
 }
@@ -1225,7 +1402,7 @@ function sessionStatusSuffix(r) {
 }
 function sessionTimestamp(r) {
   return r.started_unix_ns
-    ? new Date(r.started_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false })
+    ? new Date(r.started_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })
     : "";
 }
 function sessionLabel(r) {
@@ -1253,6 +1430,7 @@ let jobsOpen = true,
 try {
   jobsOpen = localStorage.getItem("jobDrawer") !== "closed";
 } catch {}
+if (window.innerWidth < 900) jobsOpen = false;
 function applyJobsDrawer() {
   document.body.classList.toggle("jobs-closed", !jobsOpen);
   const active = jobList.filter((j) => j.running).length;
@@ -1271,7 +1449,7 @@ function jobState(j) {
   if (j.running && j.cancel) return "取消中…（当前一步做完后停止）";
   if (j.running && j.queued) return `排队中 · 第 ${j.position || "?"} 位`;
   if (j.running) return j.kind === "pause" || j.kind === "translate" ? "进行中" : `进行中 ${j.done} / ${j.total || "…"}`;
-  const at = j.finished ? new Date(j.finished * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
+  const at = j.finished ? new Date(j.finished * 1000).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) : "";
   if (j.cancelled) return `已取消 ${at}`;
   if (j.error) return `失败 ${at}：${j.error}`;
   return `完成 ${at}` + (j.kind === "label" ? (j.applied ? " · 已处理" : " · 待填入") : "");
@@ -1376,6 +1554,10 @@ let drawerOpen = true,
 try {
   drawerOpen = localStorage.getItem("sessionDrawer") !== "closed";
 } catch {}
+// On a narrow screen the drawers would cover the page: start them folded
+// (not remembered, so a desktop keeps its own choice).
+const NARROW_SCREEN = window.innerWidth < 900;
+if (NARROW_SCREEN) drawerOpen = false;
 function applyDrawer() {
   document.body.classList.toggle("drawer-closed", !drawerOpen);
   $("drawerToggle").textContent = drawerOpen ? "‹" : "›";
@@ -1741,7 +1923,7 @@ function renderPose(pose) {
       : job?.error
         ? `离线重算失败：${job.error}`
         : pose.offline
-          ? `离线结果 ${new Date(pose.offline.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false })} · 用时 ${pose.offline.elapsed_s} s` +
+          ? `离线结果 ${new Date(pose.offline.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })} · 用时 ${pose.offline.elapsed_s} s` +
             tableText(pose.offline.table_marker)
           : "尚未离线重算";
   if (running && !poseTimer)
@@ -3318,7 +3500,7 @@ function weakest(sq) {
     if (key !== "all_required" && (!worst || v < worst[1])) worst = [key, v];
   return worst;
 }
-for (const b of document.querySelectorAll(".scope-switch button"))
+for (const b of document.querySelectorAll("button[data-scope]"))
   b.onclick = () => {
     if (b.dataset.scope === "segment" && qualityScope !== "segment" && editing >= 0)
       qualitySegment = editing;
@@ -3379,7 +3561,7 @@ function renderQuality() {
   let scope = qualityScope;
   if (scope !== "video" && !segs.length) scope = "video";
   qualitySegment = Math.min(Math.max(0, qualitySegment), Math.max(0, parts.length - 1));
-  for (const b of document.querySelectorAll(".scope-switch button")) {
+  for (const b of document.querySelectorAll("button[data-scope]")) {
     b.classList.toggle("active", b.dataset.scope === scope);
     b.setAttribute("aria-checked", String(b.dataset.scope === scope));
     b.disabled = b.dataset.scope !== "video" && !segs.length;
@@ -3468,6 +3650,9 @@ function renderQuality() {
     $("validityTrack").append(b);
   }
 }
+// 录制记录 on 处理与导出: a details list (one line per recording, columns
+// like a file manager). Clicking a row picks it (its quality shows in the
+// drawer); the boxes pick recordings to export or delete.
 function renderQualitySessions() {
   const list = $("qualitySessions");
   list.replaceChildren();
@@ -3477,50 +3662,63 @@ function renderQualitySessions() {
     updateBatchExport();
     return;
   }
+  const head = el("div", undefined, "qs-row qs-head");
+  const all = document.createElement("input");
+  all.type = "checkbox";
+  all.setAttribute("aria-label", "全选");
+  all.checked = stopped.every((r) => exportSelection.has(r.name));
+  all.indeterminate = !all.checked && stopped.some((r) => exportSelection.has(r.name));
+  all.onchange = () => {
+    for (const r of stopped) all.checked ? exportSelection.add(r.name) : exportSelection.delete(r.name);
+    renderQualitySessions();
+  };
+  head.append(all, ...["名称", "开始时间", "时长", "标注", "导出", "其他"].map((t) => el("span", t)));
+  list.append(head);
   for (const r of stopped) {
-    const row = el(
-      "div",
-      undefined,
-      "quality-session-row" + (r.name === selectedName ? " active" : ""),
-    );
+    const row = el("div", undefined, "qs-row" + (r.name === selectedName ? " active" : ""));
+    row.setAttribute("role", "row");
+    row.title = "点击查看这条录制的采集质量";
     const check = document.createElement("input");
     check.type = "checkbox";
     check.checked = exportSelection.has(r.name);
-    check.setAttribute("aria-label", "选中导出 " + r.name);
+    check.setAttribute("aria-label", "选中 " + r.name);
     check.onclick = (e) => e.stopPropagation();
     check.onchange = () => {
       if (check.checked) exportSelection.add(r.name);
       else exportSelection.delete(r.name);
+      row.classList.toggle("checked", check.checked);
       updateBatchExport();
+      all.checked = stopped.every((x) => exportSelection.has(x.name));
+      all.indeterminate = !all.checked && stopped.some((x) => exportSelection.has(x.name));
     };
-    const info = el("div", undefined, "quality-session-info");
-    info.append(
-      el("strong", r.name),
-      el(
-        "small",
-        `${sessionTimestamp(r)} · ${seconds(r.duration_s, 1)}` +
-          sessionStatusSuffix(r) +
-          (r.capture_mode === "teleop" ? " · 遥操作" : "") +
-          (r.pose_offline ? " · 已离线重算" : "") +
-          (r.drafted && !r.annotated ? " · 有预标注草稿" : "") +
-          (r.exported_to.length
-            ? ` · 已导出到：${r.exported_to.join(", ")}`
-            : " · 尚未导出"),
-      ),
+    row.classList.toggle("checked", check.checked);
+    const label = r.annotated
+      ? el("span", `已标注 ${r.segment_count} 段`, "qs-chip ok")
+      : r.drafted
+        ? el("span", "有预标注草稿", "qs-chip warn")
+        : el("span", "未标注", "qs-chip");
+    const exported = r.exported_to.length
+      ? el("span", r.exported_to.join("、"), "qs-chip ok")
+      : el("span", "尚未导出", "qs-chip");
+    const extras = [r.capture_mode === "teleop" ? "遥操作" : "", r.pose_offline ? "已离线重算" : "", r.wip ? "有未保存修改" : ""]
+      .filter(Boolean)
+      .join(" · ");
+    const name = el("span", r.name, "qs-name");
+    name.title = r.name;
+    exported.title = r.exported_to.length ? "已导出到：" + r.exported_to.join("、") : "";
+    row.append(
+      check,
+      name,
+      el("span", sessionTimestamp(r), "qs-muted"),
+      el("span", seconds(r.duration_s, 1), "qs-muted"),
+      label,
+      exported,
+      el("span", extras || "—", "qs-muted"),
     );
-    const view = el("button", "查看质量", "quiet");
-    view.type = "button";
-    view.onclick = (e) => {
-      e.stopPropagation();
+    row.onclick = () =>
       selectSession(r.name)
-        .then(() => $("qualityPanel").scrollIntoView({ behavior: "smooth", block: "start" }))
+        .then(() => renderQualitySessions())
         .catch((err) => notice(err.message, true));
-    };
-    row.append(check, info, view);
-    row.onclick = () => {
-      check.checked = !check.checked;
-      check.onchange();
-    };
     list.append(row);
   }
   updateBatchExport();
@@ -3564,77 +3762,9 @@ async function refreshDatasets() {
   syncDatasetVersion();
   renderDatasetFolders();
 }
+// The dataset list lives in 数据管理's LeRobot 数据集 tab (datamanager.js).
 function renderDatasetFolders() {
-  const wrap = $("datasetFolders");
-  wrap.replaceChildren();
-  if (!datasets.length) {
-    wrap.append(el("div", "还没有导出过的数据集文件夹。", "empty-state"));
-    return;
-  }
-  for (const d of datasets) {
-    const row = el("div", undefined, "dataset-folder-row");
-    const info = el("div", undefined, "dataset-folder-info");
-    info.append(
-      el("strong", d.name),
-      el(
-        "small",
-        `LeRobot ${d.version} · ${d.episode_count} 个片段 · ${d.total_frames} 帧 · ${d.session_count} 条录制 · ${(d.size_bytes / 1e6).toFixed(1)} MB`,
-      ),
-    );
-    const actions = el("div", undefined, "dataset-folder-actions");
-    const view = el("button", datasetDetailName === d.name ? "收起" : "查看", "quiet");
-    view.type = "button";
-    view.onclick = () => toggleDatasetDetail(d.name);
-    const play = el("button", "回放", "quiet");
-    play.type = "button";
-    play.onclick = () => lerobot.open(d.name);
-    const remove = el("button", "删除文件夹", "quiet");
-    remove.type = "button";
-    remove.onclick = () => deleteDatasetFolder(d.name);
-    actions.append(view, play, remove);
-    row.append(info, actions);
-    wrap.append(row);
-  }
-}
-async function loadDatasetDetail(name) {
-  $("datasetDetail").replaceChildren(el("p", "加载中…", "muted"));
-  try {
-    renderDatasetDetail(await api("/api/datasets/" + encodeURIComponent(name)));
-  } catch (e) {
-    $("datasetDetail").replaceChildren(el("p", e.message, "error-text"));
-  }
-}
-function renderDatasetDetail(detail) {
-  $("datasetDetail").replaceChildren();
-  $("datasetDetail").append(el("h4", `${detail.name} 内的录制（LeRobot ${detail.version}）`));
-  if (!detail.sessions.length) {
-    $("datasetDetail").append(el("div", "空文件夹。", "empty-state"));
-    return;
-  }
-  for (const s of detail.sessions) {
-    const row = el("div", undefined, "dataset-session-row");
-    row.append(
-      el("span", s.source_session),
-      el("span", `${s.episodes} 段 · ${s.frames} 帧`, "muted"),
-    );
-    const remove = el("button", "删除此录制", "quiet");
-    remove.type = "button";
-    remove.onclick = () => deleteDatasetSession(detail.name, s.source_session);
-    row.append(remove);
-    $("datasetDetail").append(row);
-  }
-}
-async function toggleDatasetDetail(name) {
-  if (datasetDetailName === name) {
-    datasetDetailName = "";
-    $("datasetDetail").hidden = true;
-    renderDatasetFolders();
-    return;
-  }
-  datasetDetailName = name;
-  $("datasetDetail").hidden = false;
-  renderDatasetFolders();
-  await loadDatasetDetail(name);
+  dataManager.setDatasets(datasets);
 }
 function confirmDelete(title, body) {
   return new Promise((resolve) => {
@@ -3651,34 +3781,38 @@ function confirmDelete(title, body) {
     d.oncancel = () => resolve(false);
   });
 }
-async function deleteDatasetFolder(name) {
+async function deleteDatasetFolders(names) {
+  if (!names.length) return;
   if (
     !(await confirmDelete(
-      "删除数据集文件夹",
-      `将永久删除文件夹 ${name} 及其全部导出数据，且无法撤销，确定继续吗？`,
+      "删除数据集",
+      (names.length === 1 ? `将永久删除数据集 ${names[0]}` : `将永久删除选中的 ${names.length} 个数据集`) +
+        " 及其全部导出数据（原始录制不受影响），不可撤销。确定继续吗？",
     ))
   )
     return;
-  try {
-    await api("/api/datasets/" + encodeURIComponent(name), "DELETE");
-    if (datasetDetailName === name) {
-      datasetDetailName = "";
-      $("datasetDetail").hidden = true;
+  const failed = [];
+  let deleted = 0;
+  for (const name of names) {
+    try {
+      await api("/api/datasets/" + encodeURIComponent(name), "DELETE");
+      deleted++;
+    } catch (e) {
+      failed.push(`${name}：${e.message}`);
     }
-    notice(`已删除数据集文件夹 ${name}`);
-    await refreshDatasets();
-  } catch (e) {
-    notice(e.message, true);
   }
+  notice(failed.length ? `已删除 ${deleted} 个；未删除：${failed.join("；")}` : `已删除 ${deleted} 个数据集`, failed.length > 0);
+  await refreshDatasets();
+  await refresh();
 }
 async function deleteDatasetSession(datasetName, sessionName) {
   if (
     !(await confirmDelete(
-      "删除这条录制的导出数据",
-      `将从 ${datasetName} 中移除 ${sessionName} 贡献的全部片段，且无法撤销，确定继续吗？`,
+      "从数据集移除这条录制",
+      `将从 ${datasetName} 中移除 ${sessionName} 贡献的全部片段（原始录制不受影响），不可撤销，确定继续吗？`,
     ))
   )
-    return;
+    return false;
   try {
     await api(
       `/api/datasets/${encodeURIComponent(datasetName)}/sessions/${encodeURIComponent(sessionName)}`,
@@ -3687,9 +3821,10 @@ async function deleteDatasetSession(datasetName, sessionName) {
     notice(`已从 ${datasetName} 移除 ${sessionName}`);
     await refresh();
     await refreshDatasets();
-    if (datasetDetailName === datasetName) await loadDatasetDetail(datasetName);
+    return true;
   } catch (e) {
     notice(e.message, true);
+    return false;
   }
 }
 // Arrow/spin steps fire `change` on every press; commit once the user pauses
@@ -3878,7 +4013,6 @@ bind("stop", async () => {
 });
 bind("refresh", refresh);
 bind("refreshQualitySessions", refresh);
-bind("refreshDatasets", refreshDatasets);
 $("sessions").onchange = () =>
   selectSession($("sessions").value).catch((e) => notice(e.message, true));
 bind("play", () => {
@@ -4312,7 +4446,7 @@ function renderDraft() {
       `静止分段草稿 ${draft.segments.length} 段（任务待填写）` +
       (up ? " · 可点「预标注」生成任务文本" : "") +
       " · " +
-      new Date(draft.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false });
+      new Date(draft.created_unix_ns / 1e6).toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" });
   else if (draft) {
     const flagged = draft.segments.filter((s) => s.flags?.length).length;
     text =
@@ -4321,6 +4455,7 @@ function renderDraft() {
       (draft.task?.task_id ? ` · task ${draft.task.task_id}` : "") +
       ` · ${draft.model || "模型未知"} · ` +
       new Date(draft.created_unix_ns / 1e6).toLocaleString("zh-CN", {
+        timeZone: "Asia/Shanghai",
         hour12: false,
       });
   } else if (!service) text = "预标注：检查推理服务…";
@@ -4738,7 +4873,19 @@ bind("batchExport", async () => {
   if (!chosen.length) return;
   exportBusy = true;
   updateBatchExport();
-  $("exportResult").textContent = `正在导出 ${chosen.length} 条记录，请稍候…`;
+  const bar = exportProgressBar(chosen.length);
+  let polling = true;
+  (async () => {
+    while (polling) {
+      try {
+        const p = await api("/api/export/progress");
+        if (polling && p.running) bar.set(p);
+      } catch {
+        /* the export request itself reports failures */
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  })();
   try {
     if (!exportCatalog) await loadExportCatalog();
     const views = selectedViews();
@@ -4761,16 +4908,61 @@ bind("batchExport", async () => {
       el("p", r.detail.name),
     );
     exportSelection.clear();
+    showExportDone(r, chosen.length, interpolated);
     await refresh();
     await refreshDatasets();
   } catch (e) {
     $("exportResult").textContent = e.message;
     throw e;
   } finally {
+    polling = false;
     exportBusy = false;
     updateBatchExport();
   }
 });
+// The progress bar under 导出选中记录: sessions done plus the share of the
+// current one's video frames rendered (/api/export/progress).
+function exportProgressBar(total) {
+  const wrap = el("div", undefined, "export-progress"),
+    label = el("div", `正在导出 ${total} 条记录…`, "export-progress-label"),
+    track = el("div", undefined, "progress"),
+    fill = el("div", undefined, "progress-fill");
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-valuemin", "0");
+  track.setAttribute("aria-valuemax", "100");
+  track.append(fill);
+  wrap.append(label, track);
+  $("exportResult").replaceChildren(wrap);
+  return {
+    set(p) {
+      const percent = Math.round((p.fraction || 0) * 100);
+      fill.style.width = percent + "%";
+      track.setAttribute("aria-valuenow", String(percent));
+      label.textContent = `正在导出 ${p.index + 1} / ${p.total} · ${p.current} · ${percent}%`;
+    },
+  };
+}
+let exportDoneDataset = "";
+function showExportDone(r, sessions, interpolated) {
+  const episodes = r.results.reduce((n, x) => n + x.episodes_added, 0);
+  exportDoneDataset = r.detail.name;
+  const body = $("exportDoneBody");
+  body.replaceChildren(
+    el("p", `${sessions} 条录制已导出到数据集 ${r.detail.name}，本次新增 ${episodes} 个 episode` +
+      (interpolated ? `（其中 ${interpolated} 帧无效，已插值）` : "") + "。"),
+    el("p", `LeRobot ${r.detail.version} · 累计 ${r.detail.episode_count} 个 episode · ${r.detail.total_frames} 帧 · 来自 ${r.detail.sessions.length} 条录制`),
+  );
+  $("exportDoneDialog").showModal();
+}
+$("exportDoneOk").onclick = () => $("exportDoneDialog").close();
+$("exportDoneView").onclick = () => {
+  $("exportDoneDialog").close();
+  location.hash = "#data";
+  requestAnimationFrame(() => {
+    if (exportDoneDataset) dataManager.showDataset(exportDoneDataset);
+    document.querySelector(".raw-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+};
 document
   .querySelectorAll("[data-view]")
   .forEach((b) => (b.onclick = () => scene.view(b.dataset.view)));
@@ -4849,12 +5041,12 @@ function typing(target) {
 // A focused button activates on Space keyup; swallow that so the keydown
 // handler's play / pause is not followed by a stray click.
 document.addEventListener("keyup", (e) => {
-  if (e.code === "Space" && (mode === "review" || (mode === "quality" && lerobot.loaded)) && !typing(e.target))
+  if (e.code === "Space" && (mode === "review" || (mode === "data" && lerobot.loaded)) && !typing(e.target))
     e.preventDefault();
 });
 // 处理与导出: Space / ← → drive the LeRobot player once an episode is loaded.
 document.addEventListener("keydown", (e) => {
-  if (mode !== "quality" || !lerobot.loaded || typing(e.target) || e.target.tagName === "SELECT") return;
+  if (mode !== "data" || !lerobot.loaded || typing(e.target) || e.target.tagName === "SELECT") return;
   if (e.target.id === "qualityResizer") return; // arrows resize the quality column there
   if ($("deleteDialog").open || $("lrBrowser").open || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === "Space") {

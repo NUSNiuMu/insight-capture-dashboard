@@ -303,8 +303,6 @@ time {
 }
 main {
   padding: 20px 30px;
-  max-width: 2000px;
-  margin: auto;
 }
 .context-bar {
   display: flex;
@@ -385,16 +383,6 @@ main {
 }
 .vio-toggle input:disabled {
   opacity: 0.5;
-  cursor: not-allowed;
-}
-.record-mode button {
-  margin-left: 6px;
-  padding: 2px 10px;
-  border-color: #3a5675;
-  font-weight: 600;
-}
-.record-mode button:disabled {
-  opacity: 0.6;
   cursor: not-allowed;
 }
 .readiness {
@@ -706,13 +694,15 @@ main {
 }
 .session-bar {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   align-items: center;
   margin-bottom: 18px;
 }
 .session-bar select {
   max-width: 440px;
-  flex: 1;
+  min-width: 220px;
+  flex: 1 1 220px;
 }
 .session-bar label {
   font-size: 12px;
@@ -2774,8 +2764,10 @@ body.drawer-resizing .shell {
 #message {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  top: 14px;
   transform: translateX(-50%);
+  transition: opacity 0.6s ease, transform 0.6s ease;
+  animation: toast-in 0.25s ease-out;
   z-index: 60;
   width: max-content;
   max-width: min(820px, calc(100vw - 32px));
@@ -2788,6 +2780,16 @@ body.drawer-resizing .shell {
 }
 #message[hidden] {
   display: none;
+}
+#message.fading {
+  opacity: 0;
+  transform: translate(-50%, -8px);
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
 }
 #message button {
   padding: 3px 10px;
@@ -3111,7 +3113,8 @@ body.drawer-resizing .job-toggle {
 /* The top bar holds only the page title and the recording controls: shown on
    实时采集 only (the left rail already names the page). */
 body[data-mode="review"] .topbar,
-body[data-mode="quality"] .topbar {
+body[data-mode="quality"] .topbar,
+body[data-mode="data"] .topbar {
   display: none;
 }
 
@@ -3367,4 +3370,1393 @@ body:not([data-mode="capture"]) .legend > :is(.mode-toggle, .sample-rate, .vio-t
 .legend {
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+/* ---- 数据管理 ---- */
+#dataPanel {
+  display: grid;
+  gap: 16px;
+}
+#dataPanel[hidden] {
+  display: none;
+}
+#dataPanel .lerobot-panel {
+  margin-top: 0;
+}
+/* One row on wide screens: account @ address : port, folders, key, buttons;
+   it wraps into a tidy grid below that. */
+.nas-form {
+  display: grid;
+  grid-template-columns:
+    minmax(80px, 0.8fr) auto minmax(110px, 1fr) 72px minmax(180px, 2.2fr)
+    minmax(90px, 0.9fr) minmax(90px, 0.9fr) minmax(90px, 0.9fr) minmax(120px, 1fr) auto;
+  align-items: end;
+  gap: 10px 12px;
+  padding: 14px 17px 4px;
+}
+.nas-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 0;
+}
+.nas-form label > input,
+.nas-form label > select {
+  width: 100%;
+  min-width: 0;
+}
+.nas-form label > span,
+.nas-form label {
+  white-space: nowrap;
+}
+@media (max-width: 1500px) {
+  .nas-form {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .nas-form label {
+    flex: 1 1 150px;
+  }
+  .nas-form label.narrow {
+    flex: 0 0 72px;
+  }
+  .nas-form label.wide {
+    flex: 2 1 260px;
+  }
+  .nas-form .nas-at {
+    flex: 0 0 auto;
+    margin: 0 -4px;
+  }
+}
+.nas-at {
+  align-self: flex-end;
+  margin: 0 -6px;
+  line-height: 36px;
+  font-size: 16px;
+  color: var(--muted);
+}
+.nas-actions {
+  display: flex;
+  gap: 8px;
+}
+.nas-hint {
+  margin: 8px 17px 14px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.ok-text {
+  color: var(--green);
+}
+.warn-text {
+  color: var(--amber);
+}
+.error-text {
+  color: var(--red);
+}
+.progress {
+  height: 8px;
+  border-radius: 4px;
+  background: #0f1b2b;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  width: 0;
+  background: var(--cyan);
+  transition: width 0.3s ease;
+}
+.progress-fill.error {
+  background: var(--red);
+}
+.progress-fill.warn {
+  background: var(--amber);
+}
+.upload-bar {
+  display: grid;
+  gap: 10px;
+  padding: 14px 17px;
+}
+.upload-bar[hidden] {
+  display: none;
+}
+.upload-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.upload-head .muted {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.data-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+/* → 上传 / ← 下载 between this host's list and the NAS. */
+.transfer-arrows {
+  align-self: center;
+  display: grid;
+  gap: 14px;
+  justify-items: center;
+}
+.transfer-btn {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  width: 64px;
+  padding: 10px 0 8px;
+  border-radius: 12px;
+  border: 1px solid #35597a;
+  background: linear-gradient(180deg, #1f3a55, #192e45);
+  color: var(--cyan);
+  transition: transform 0.12s, border-color 0.12s, background 0.12s;
+}
+.transfer-btn span {
+  font-size: 24px;
+  line-height: 1;
+}
+.transfer-btn small {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.transfer-btn:not(:disabled):hover {
+  border-color: var(--cyan);
+  background: linear-gradient(180deg, #24476a, #1c3550);
+  transform: translateY(-1px);
+}
+.transfer-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.transfer-btn.running {
+  opacity: 1;
+  border-color: var(--cyan);
+  box-shadow: 0 0 0 3px rgba(105, 205, 228, 0.15);
+}
+.transfer-btn.running small {
+  color: var(--cyan);
+  font-weight: 600;
+}
+.transfer-btn .narrow-arrow {
+  display: none;
+}
+.upload-bar.download .progress-fill {
+  background: var(--green);
+}
+.local-switch {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+}
+.local-switch button {
+  margin: 0;
+  padding: 7px 16px;
+  font-size: 13px;
+  border-radius: 0;
+}
+/* Both panels line up row for row: heading (54 px), tools row (48 px),
+   then lists of the same height. */
+.data-grid .panel-heading {
+  height: 58px;
+}
+.data-grid .panel-heading > div:not(.scope-switch) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.data-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 17px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+  overflow: hidden;
+}
+.data-tools .muted {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.data-tools #rawSummary {
+  margin-left: auto;
+}
+.nas-toolbar #nasUp {
+  flex-shrink: 0;
+  width: 30px;
+  padding: 2px 0;
+}
+.nas-crumbs {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+}
+.nas-toolbar #nasSpace {
+  flex-shrink: 0;
+}
+@media (max-width: 1300px) {
+  .data-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .transfer-arrows {
+    grid-auto-flow: column;
+    justify-content: center;
+  }
+  .transfer-btn {
+    width: auto;
+    min-width: 120px;
+    grid-auto-flow: column;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 16px;
+  }
+  .transfer-btn .wide-arrow {
+    display: none;
+  }
+  .transfer-btn .narrow-arrow {
+    display: inline;
+    font-size: 18px;
+  }
+}
+.data-list {
+  height: 460px;
+  overflow: auto;
+}
+.data-list > .empty-state {
+  margin: 16px 17px;
+}
+.data-row input[type="checkbox"] {
+  margin: 0;
+  flex-shrink: 0;
+}
+.data-list.loading {
+  opacity: 0.55;
+}
+.data-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 17px;
+  border-bottom: 1px solid #263a52;
+  cursor: pointer;
+}
+.data-row:hover {
+  background: #1c2f45;
+}
+.data-row.active {
+  background: #203a54;
+  box-shadow: inset 3px 0 var(--cyan);
+}
+.data-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.data-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.data-title strong {
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.data-info small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.data-size {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--muted);
+  min-width: 64px;
+  text-align: right;
+}
+.data-tag {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.data-tag.nas {
+  border-color: #3f7a66;
+  color: var(--green);
+}
+.data-tag.warn {
+  border-color: #7a6438;
+  color: var(--amber);
+}
+.data-detail[hidden] {
+  display: none;
+}
+.data-detail .panel-heading h3 {
+  overflow-wrap: anywhere;
+}
+.data-detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0;
+}
+.data-detail-col {
+  padding: 14px 17px 18px;
+  min-width: 0;
+}
+.data-detail-col + .data-detail-col {
+  border-left: 1px solid var(--line);
+}
+.data-detail-col h4 {
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.data-detail-col .data-params {
+  margin: 0;
+}
+@media (max-width: 1100px) {
+  .data-detail-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .data-detail-col + .data-detail-col {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+.data-params {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+.data-params dt {
+  color: var(--muted);
+}
+.data-params dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.data-files {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.data-files td {
+  padding: 3px 0;
+  border-bottom: 1px solid #22344b;
+  overflow-wrap: anywhere;
+}
+.data-files td:last-child {
+  text-align: right;
+  color: var(--muted);
+  white-space: nowrap;
+  padding-left: 12px;
+}
+.nas-crumbs .crumb {
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+  flex-shrink: 0;
+}
+.crumb-sep {
+  color: var(--muted);
+}
+.nas-row {
+  gap: 10px;
+}
+.nas-name {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.nas-name.dir {
+  color: var(--cyan);
+}
+.nas-name.dir:hover {
+  text-decoration: underline;
+}
+.nas-icon {
+  width: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.nas-time {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.nas-size-button {
+  padding: 1px 8px;
+  font-size: 11px;
+  min-width: 64px;
+}
+/* Row actions (重命名 / 删除 / 回放 …) are always there, quiet until the
+   row is hovered. */
+.nas-row-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.nas-row-actions button {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+}
+.data-row:hover .nas-row-actions button,
+.data-row:focus-within .nas-row-actions button {
+  color: var(--text);
+  border-color: var(--line);
+}
+.data-row:hover .nas-row-actions button.delete-action,
+.data-row:focus-within .nas-row-actions button.delete-action {
+  color: var(--red);
+}
+.nas-row-actions button {
+  padding: 1px 8px;
+  font-size: 11px;
+}
+@media (max-width: 700px) {
+  .nas-time {
+    display: none;
+  }
+}
+.nas-dialog {
+  max-width: 520px;
+  width: calc(100vw - 32px);
+}
+.nas-delete-list {
+  margin: 0 0 16px;
+  padding-left: 18px;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.nas-confirm,
+.nas-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.nas-confirm code {
+  color: var(--text);
+}
+.export-progress {
+  display: grid;
+  gap: 6px;
+  color: var(--text);
+}
+.export-progress-label {
+  font-size: 12px;
+}
+.export-done-body p {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.lr-folders {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 17px 14px;
+  font-size: 12px;
+}
+.lr-folder-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lr-folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #1a2c42;
+  max-width: 100%;
+}
+.lr-folder-chip.error {
+  border-color: #966077;
+}
+.lr-folder-path {
+  overflow-wrap: anywhere;
+}
+.lr-folder-chip small {
+  color: var(--muted);
+}
+.lr-folder-chip button {
+  padding: 0 7px;
+  border-color: transparent;
+  background: transparent;
+  line-height: 1.4;
+}
+.data-tools > button.quiet {
+  padding: 3px 8px;
+}
+.data-tools > button.quiet:first-child {
+  margin-left: -8px;
+}
+
+/* ---- 处理与导出：采集质量抽屉（右侧，与模型任务同样的形式） ---- */
+@media (min-width: 1101px) {
+  body.quality-drawer .export-split,
+  body.quality-drawer .export-split.quality-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  body.quality-drawer:not(.quality-closed) .shell {
+    margin-right: var(--quality-width, 520px);
+  }
+  body.quality-drawer .quality-slot {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: var(--quality-width, 520px);
+    max-height: none;
+    z-index: 9;
+    overflow-y: auto;
+    padding: 18px 16px 20px;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+    transition: transform 0.2s;
+    scrollbar-width: thin;
+  }
+  body.quality-drawer.quality-closed .quality-slot {
+    transform: translateX(100%);
+  }
+  /* Stays rendered while it slides out. */
+  body.quality-drawer .export-split.quality-collapsed #qualityPanel {
+    display: block;
+  }
+  body.quality-drawer #qualityResizer {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    right: calc(var(--quality-width, 520px) - 4px);
+    width: 8px;
+    z-index: 10;
+  }
+  body.quality-drawer .split-handle::after {
+    left: 3px;
+  }
+  body.quality-drawer.quality-closed #qualityResizer,
+  body.quality-drawer .quality-rail {
+    display: none;
+  }
+  body.quality-drawer .quality-toggle {
+    right: var(--quality-width, 520px);
+  }
+  body.quality-drawer.quality-closed .quality-toggle {
+    right: 0;
+  }
+  body.drawer-resizing .quality-slot,
+  body.drawer-resizing .quality-toggle {
+    transition: none;
+  }
+}
+@media (max-width: 1100px) {
+  .quality-toggle {
+    display: none;
+  }
+}
+/* What is inside the drawer: title, scope switch, then cards. */
+.quality-slot .quality-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.quality-slot .quality-header h2 {
+  font-size: 16px;
+  margin: 0 0 4px;
+}
+.quality-slot .quality-header p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.quality-slot .quality-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.quality-slot .scope-switch {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+.quality-slot .scope-switch button {
+  padding: 6px 4px;
+}
+.quality-slot #qualitySegment {
+  grid-column: 1 / -1;
+  max-width: none;
+  order: 3;
+}
+.quality-slot #qc {
+  padding: 5px 14px;
+  font-size: 12px;
+}
+.quality-slot .quality-summary {
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  margin-bottom: 16px;
+}
+.quality-slot .quality-stat,
+.quality-slot .quality-stat:nth-child(2) {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #1a2c42;
+}
+.quality-slot .quality-stat strong {
+  font-size: 24px;
+}
+.quality-slot #qualityPanel > .panel {
+  margin-bottom: 14px;
+}
+.quality-slot #qualityPanel > .panel:last-child {
+  margin-bottom: 0;
+}
+.quality-slot .panel-heading {
+  min-height: 46px;
+  padding: 10px 14px;
+}
+.quality-slot .panel-heading h3 {
+  font-size: 13px;
+}
+.quality-slot .panel-heading .muted {
+  font-size: 11px;
+}
+
+/* The stage follows the room it really has, not the window: with the
+   recordings list and the 模型任务 queue open beside it the two columns
+   (videos | 3D) do not fit on a laptop screen, so they stack. */
+main {
+  container: workspace / inline-size;
+}
+.stage > * {
+  min-width: 0;
+}
+@container workspace (max-width: 900px) {
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- Page heading: 回放与标注 / 处理与导出 / 数据管理 ---- */
+.page-hero {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 18px;
+  padding: 16px 22px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background:
+    radial-gradient(120% 160% at 0% 0%, rgba(105, 205, 228, 0.14), transparent 55%),
+    linear-gradient(135deg, #1b2e45 0%, #172739 60%, #15243a 100%);
+  overflow: hidden;
+}
+.page-hero[hidden] {
+  display: none;
+}
+.page-hero::after {
+  /* a faint rule along the bottom, brighter at the start */
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--cyan), rgba(105, 205, 228, 0) 60%);
+  opacity: 0.7;
+}
+.page-hero-icon {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  font-size: 22px;
+  color: var(--cyan);
+  background: rgba(105, 205, 228, 0.1);
+  border: 1px solid rgba(105, 205, 228, 0.35);
+  box-shadow: 0 0 22px rgba(105, 205, 228, 0.18);
+}
+.page-hero-text {
+  flex: 1;
+  min-width: 0;
+}
+.page-hero-eyebrow {
+  margin: 0;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  color: var(--cyan);
+  opacity: 0.85;
+}
+.page-hero h1 {
+  margin: 2px 0 4px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.page-hero-text p:last-child {
+  margin: 0;
+  max-width: 900px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.page-hero-flow {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(10, 20, 33, 0.45);
+}
+.page-hero-flow a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.page-hero-flow a b {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+.page-hero-flow a:hover {
+  color: var(--text);
+  background: rgba(105, 205, 228, 0.08);
+}
+.page-hero-flow a[aria-current="step"] {
+  color: #0f2234;
+  background: var(--cyan);
+  font-weight: 600;
+}
+.page-hero-flow a[aria-current="step"] b {
+  opacity: 0.9;
+}
+/* 处理与导出 / 数据管理: the left / right hand legend has nothing to say. */
+body[data-mode="quality"] .context-bar,
+body[data-mode="data"] .context-bar {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .page-hero-flow {
+    display: none;
+  }
+}
+@media (max-width: 600px) {
+  .page-hero {
+    padding: 12px 14px;
+    gap: 12px;
+  }
+  .page-hero-icon {
+    width: 38px;
+    height: 38px;
+    font-size: 18px;
+  }
+  .page-hero h1 {
+    font-size: 18px;
+  }
+}
+
+/* LeRobot 数据集 tab: a dataset unfolds into the recordings it holds. */
+.tree-caret {
+  flex-shrink: 0;
+  width: 22px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.dataset-row.open {
+  background: #1d3349;
+}
+.dataset-row.open .tree-caret {
+  color: var(--cyan);
+}
+.data-child {
+  padding-left: 66px;
+  background: #15263a;
+  font-size: 12px;
+}
+.data-child.data-row {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.data-child .data-info strong {
+  font-size: 12.5px;
+  font-weight: 400;
+}
+div.data-child:not(.data-row) {
+  padding: 8px 17px 8px 66px;
+  border-bottom: 1px solid #263a52;
+}
+.tree-branch {
+  color: var(--muted);
+  margin-left: -18px;
+  width: 12px;
+}
+
+/* 实时采集 uses the same page heading: the old top bar is gone and the
+   recording controls sit at the heading's right. */
+.topbar {
+  display: none;
+}
+.page-hero {
+  flex-wrap: wrap;
+  row-gap: 12px;
+}
+
+/* ---- 实时采集：采集控件 (settings on the left, recording on the right) ---- */
+.controls-title {
+  display: none;
+}
+body[data-mode="capture"] .context-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  min-height: 64px;
+  padding: 12px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+}
+body[data-mode="capture"] .controls-title {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  padding-right: 14px;
+  border-right: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+body[data-mode="capture"] .context-bar .legend {
+  flex: 1;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 10px 14px;
+  min-width: 0;
+}
+/* Every control the same height, so the bar keeps its height whichever
+   capture mode hides which of them. */
+body[data-mode="capture"] .context-bar :is(select, input[type="number"], input[type="text"], .mode-toggle button, #tableCalibrate) {
+  height: 32px;
+  box-sizing: border-box;
+}
+body[data-mode="capture"] .context-bar select#tracking {
+  width: 112px;
+}
+body[data-mode="capture"] .context-bar .legend > span {
+  min-height: 32px;
+}
+body[data-mode="capture"] .context-bar .top-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  gap: 10px;
+}
+body[data-mode="capture"] .context-bar .top-actions time {
+  font-size: 20px;
+  min-width: 86px;
+}
+body[data-mode="capture"] .context-bar .top-actions #recordName {
+  width: 128px;
+}
+body[data-mode="capture"] .context-bar .top-actions :is(#start, #stop) {
+  height: 36px;
+  padding: 0 18px;
+}
+body:not([data-mode="capture"]) .context-bar .top-actions {
+  display: none;
+}
+@media (max-width: 1500px) {
+  body[data-mode="capture"] .context-bar .top-actions {
+    flex-basis: 100%;
+    margin-left: 0;
+    padding: 10px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  body[data-mode="capture"] .context-bar .top-actions :is(#start, #stop) {
+    margin-left: auto;
+  }
+}
+@media (max-width: 700px) {
+  body[data-mode="capture"] .controls-title {
+    display: none;
+  }
+  body[data-mode="capture"] .context-bar .top-actions {
+    flex-wrap: wrap;
+  }
+}
+
+/* ---- One page frame on all four pages ----
+   The page heading spans the full width right of the rail everywhere; the
+   side drawers (录制记录 / 模型任务 on 回放与标注, 采集质量 on 处理与导出)
+   start below it (--drawer-top, kept by workbench.js while scrolling) and
+   only the content under the heading makes room for them. */
+.session-drawer,
+.job-drawer,
+body.quality-drawer .quality-slot {
+  top: var(--drawer-top, 0px);
+}
+@media (min-width: 601px) {
+  body[data-mode="review"]:not(.drawer-closed) #pageHero {
+    margin-left: calc(-1 * var(--drawer-w, 280px));
+  }
+  body[data-mode="review"]:not(.jobs-closed) #pageHero {
+    margin-right: calc(-1 * var(--jobs-w, 260px));
+  }
+}
+@media (min-width: 1101px) {
+  body.quality-drawer:not(.quality-closed) #pageHero {
+    margin-right: calc(-1 * var(--quality-width, 520px));
+  }
+}
+
+/* 回放与标注: the hand colours sit after the recording's info (02:25.3 ·
+   5 路视频 · 30 Hz), not in a row of their own. */
+body[data-mode="review"] .context-bar {
+  display: none;
+}
+.session-legend {
+  flex-wrap: nowrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.session-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 导出内容: two columns of views, the always-exported fields in two columns. */
+.export-view-list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 14px;
+}
+.export-view-list h4 {
+  grid-column: 1 / -1;
+}
+.export-view-row {
+  grid-template-columns: auto minmax(0, 1fr) minmax(120px, 180px);
+}
+.export-fields {
+  columns: 2;
+  column-gap: 28px;
+}
+.export-fields li {
+  break-inside: avoid;
+}
+/* Columns by the room the export box really has (the quality drawer may
+   take half the page), not by the window. */
+.export-views {
+  container: exportviews / inline-size;
+}
+.export-view-info {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@container exportviews (max-width: 900px) {
+  .export-view-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .export-fields {
+    columns: 1;
+  }
+}
+
+/* ---- Big screens: the page takes 90 % of the room right of the rail ----
+   --fp is the margin on each side; the side drawers move in with it. */
+:root {
+  --fp: 0px;
+}
+@media (min-width: 1800px) {
+  :root {
+    --fp: calc((100vw - var(--rail-w, 204px)) * 0.05);
+  }
+  .shell {
+    margin-left: calc(var(--rail-w, 204px) + var(--fp));
+    margin-right: var(--fp);
+  }
+  body[data-mode="review"]:not(.drawer-closed) .shell {
+    margin-left: calc(var(--rail-w, 204px) + var(--fp) + var(--drawer-w, 280px));
+  }
+  body[data-mode="review"]:not(.jobs-closed) .shell {
+    margin-right: calc(var(--fp) + var(--jobs-w, 260px));
+  }
+  body.quality-drawer:not(.quality-closed) .shell {
+    margin-right: calc(var(--fp) + var(--quality-width, 520px));
+  }
+  .session-drawer {
+    left: calc(var(--rail-w, 204px) + var(--fp));
+  }
+  body.drawer-closed .session-drawer {
+    transform: translateX(calc(-100% - var(--fp)));
+  }
+  .drawer-toggle {
+    left: calc(var(--rail-w, 204px) + var(--fp) + var(--drawer-w, 280px));
+  }
+  body.drawer-closed .drawer-toggle {
+    left: calc(var(--rail-w, 204px) + var(--fp));
+  }
+  .job-drawer {
+    right: var(--fp);
+  }
+  body.jobs-closed .job-drawer {
+    transform: translateX(calc(100% + var(--fp)));
+  }
+  .job-toggle {
+    right: calc(var(--fp) + var(--jobs-w, 260px));
+  }
+  body.jobs-closed .job-toggle {
+    right: var(--fp);
+  }
+  body.quality-drawer .quality-slot {
+    right: var(--fp);
+  }
+  body.quality-drawer.quality-closed .quality-slot {
+    transform: translateX(calc(100% + var(--fp)));
+  }
+  body.quality-drawer #qualityResizer {
+    right: calc(var(--fp) + var(--quality-width, 520px) - 4px);
+  }
+  body.quality-drawer .quality-toggle {
+    right: calc(var(--fp) + var(--quality-width, 520px));
+  }
+  body.quality-drawer.quality-closed .quality-toggle {
+    right: var(--fp);
+  }
+}
+
+/* 录制记录 (处理与导出): details list, ten rows in view, header stays put. */
+#qualitySessions.quality-session-list {
+  max-height: calc(34px * 10 + 34px);
+}
+.qs-row {
+  display: grid;
+  grid-template-columns: 22px minmax(180px, 2.2fr) 150px 64px 112px minmax(110px, 1.3fr) minmax(80px, 1fr);
+  align-items: center;
+  gap: 12px;
+  height: 34px;
+  padding: 0 16px;
+  border-bottom: 1px solid #22344b;
+  font-size: 12px;
+  cursor: pointer;
+}
+.qs-row > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qs-row input {
+  margin: 0;
+}
+.qs-row:hover {
+  background: #1c2f45;
+}
+.qs-row.checked {
+  background: rgba(105, 205, 228, 0.06);
+}
+.qs-row.active {
+  background: #203a54;
+  box-shadow: inset 3px 0 var(--cyan);
+}
+.qs-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #16263a;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: default;
+}
+.qs-head:hover {
+  background: #16263a;
+}
+.qs-name {
+  font-size: 12.5px;
+}
+.qs-muted {
+  color: var(--muted);
+}
+.qs-chip {
+  justify-self: start;
+  max-width: 100%;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.qs-chip.ok {
+  border-color: #3f7a66;
+  color: var(--green);
+}
+.qs-chip.warn {
+  border-color: #7a6438;
+  color: var(--amber);
+}
+@media (max-width: 1100px) {
+  .qs-row {
+    grid-template-columns: 22px minmax(140px, 1fr) 64px 96px 96px;
+  }
+  .qs-row > :nth-child(3),
+  .qs-row > :nth-child(7) {
+    display: none;
+  }
+}
+
+/* ---- LeRobot 回放: curves under the 3D view, TCP cards below the player,
+   and the recording's own timeline above the seek bar ---- */
+.lr-scene-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-left: 1px solid var(--line);
+}
+.lr-scene-col .lr-scene-wrap {
+  flex: 1;
+  border-left: 0;
+}
+.lr-chart-box {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--line);
+}
+.lr-chart-box .lr-legend,
+.lr-chart-box .lr-chart {
+  grid-column: auto;
+  grid-row: auto;
+}
+.lr-chart-box .lr-chart {
+  height: 120px;
+}
+.lr-stage.no-scene .lr-scene-col {
+  border-left: 0;
+  border-top: 1px solid var(--line);
+}
+.lr-readout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: none;
+  gap: 12px;
+}
+.lr-readout .lr-episode-info {
+  grid-column: auto;
+}
+.lr-arms {
+  margin: 0;
+}
+.lr-arms:empty {
+  display: none;
+}
+.lr-state-box summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+}
+.lr-state-box .lr-state {
+  grid-column: auto;
+  grid-row: auto;
+  margin-top: 8px;
+  max-width: 640px;
+}
+/* The recording timeline: every episode of the source recording at its
+   place in that recording, like the segment track on 回放与标注. */
+.lr-session-bar {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.lr-session-bar[hidden] {
+  display: none;
+}
+.lr-session-head {
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+}
+.lr-session-track {
+  position: relative;
+  height: 26px;
+  border-radius: 5px;
+  background: #0f1d2e;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.lr-session-track button {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 3px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--span, #69cde4) 34%, #122035);
+  color: var(--text);
+  font-size: 10.5px;
+  line-height: 22px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lr-session-track button:hover {
+  background: color-mix(in srgb, var(--span, #69cde4) 55%, #122035);
+}
+.lr-session-track button.current {
+  background: color-mix(in srgb, var(--span, #69cde4) 70%, #122035);
+  box-shadow: inset 0 0 0 1px var(--span, #69cde4);
+  color: #0f1a28;
+  font-weight: 600;
+}
+.lr-session-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #fff;
+  pointer-events: none;
+}
+/* Episodes listed under the recording they came from. */
+.lr-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: #16263a;
+  color: var(--text);
+  text-align: left;
+  font-size: 12px;
+}
+.lr-group strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.lr-group small {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.lr-group:hover {
+  background: #1d3349;
+}
+.lr-group.current {
+  box-shadow: inset 3px 0 var(--cyan);
+}
+.lr-group .lr-group-play {
+  flex-shrink: 0;
+  color: var(--cyan);
+  font-size: 11px;
+}
+/* 其他位置: added folder → sub-folders → datasets → their recordings. */
+.tree-root {
+  background: #1b3047;
+}
+.tree-dir {
+  background: #172a40;
+}
+.tree-dir .data-info strong {
+  font-weight: 500;
+  color: var(--text);
+}
+.data-row.tree-dir:hover,
+.data-row.tree-root:hover {
+  background: #1f3650;
+}
+
+.local-switch {
+  flex-shrink: 0;
+}
+.raw-panel .panel-heading > div:not(.scope-switch) {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+#localAddFolder {
+  color: var(--cyan);
+}
+
+/* LeRobot 回放 without the episode sidebar: pick the recording above. */
+.lr-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+.lr-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 8px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.lr-pick[hidden] {
+  display: none;
+}
+.lr-pick select {
+  min-width: 260px;
+  max-width: 420px;
+}
+.lr-pick input {
+  width: 80px;
 }

@@ -41,11 +41,26 @@ class SplitOverlayTests(unittest.TestCase):
         return capture
 
     def test_integrated_is_this_hosts_capture_json(self):
-        for mode in (None, "integrated"):
-            capture = self.open(mode)
-            self.assertEqual(capture.record_mode, "integrated")
-            self.assertNotIn("edge", capture.config)
-            self.assertTrue(capture.config["head"]["image_topic"].startswith("/base_insight9/"))
+        capture = self.open("integrated")
+        self.assertEqual(capture.record_mode, "integrated")
+        self.assertNotIn("edge", capture.config)
+        self.assertTrue(capture.config["head"]["image_topic"].startswith("/base_insight9/"))
+
+    def test_never_chosen_is_integrated(self):
+        """The page's 一体式录制 box starts ticked."""
+        capture = self.open(None)
+        self.assertEqual(capture.record_mode, "integrated")
+        self.assertFalse(capture.mode_from_page)
+        self.assertTrue(capture.config["head"]["image_topic"].startswith("/base_insight9/"))
+
+    def test_never_chosen_with_edge_in_capture_json_is_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "capture.json"
+            data = json.loads(CONFIG.read_text())
+            data["edge"] = {"host": "192.168.127.10", "port": 8765}
+            config.write_text(json.dumps(data))
+            capture = self.open(None, config)
+            self.assertEqual(capture.record_mode, "split")
 
     def test_split_lays_the_board_setup_over_it(self):
         capture = self.open("split")

@@ -1,4 +1,6 @@
 FROM ros:humble-ros-base-jammy
+# Beijing time for logs and anything that reads the local clock.
+ENV TZ=Asia/Shanghai
 # All mirrors default to mainland-China hosts (where this is deployed);
 # override at build time for other networks, e.g.
 # --build-arg APT_MIRROR=http://archive.ubuntu.com   (amd64; arm64 would use http://ports.ubuntu.com)
@@ -19,7 +21,7 @@ RUN sed -i -E "s#https?://(archive|security|ports)\.ubuntu\.com#${APT_MIRROR}#g"
 # of the committed layer.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends python3-pip ffmpeg v4l-utils ros-humble-tf2-ros ros-humble-rmw-cyclonedds-cpp
+    apt-get update && apt-get install -y --no-install-recommends python3-pip ffmpeg v4l-utils ros-humble-tf2-ros ros-humble-rmw-cyclonedds-cpp openssh-client rsync
 # Not Aliyun for pip: it throttles HTTP/1.1 downloads to ~160 KB/s, and pip
 # only speaks HTTP/1.1, so the wheels alone took 20+ minutes. Not USTC either:
 # it redirects large wheels to Tsinghua, which answers 403 to some networks

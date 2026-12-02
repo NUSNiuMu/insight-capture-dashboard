@@ -827,7 +827,7 @@ class Recorder:
             label = (label or "").strip() or "My_Capture"
             if not NAME.fullmatch(label):
                 raise ValueError("录制名称只能包含字母、数字、下划线和短横线")
-            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() + 8 * 3600))  # Beijing time, like the workbench
             name, suffix = f"{label}_{stamp}", 2
             while (self.root / name).exists():
                 name, suffix = f"{label}_{stamp}_{suffix}", suffix + 1

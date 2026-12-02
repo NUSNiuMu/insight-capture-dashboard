@@ -119,7 +119,7 @@ def _from_csv(text):
 
 def save(root, table, filename=""):
     """Make `table` the current one; every import is also kept under _action_tables/."""
-    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() + 8 * 3600))  # Beijing time
     version = table["version"] or Path(filename).stem or stamp
     stored = {**table, "version": version, "imported_at": stamp, "source": filename}
     root = Path(root)

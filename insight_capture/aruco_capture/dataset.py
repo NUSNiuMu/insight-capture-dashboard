@@ -22,6 +22,8 @@ import math
 import shutil
 import sqlite3
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -971,6 +973,7 @@ def export(path):
                             )
                             features[key] = _video_feature(rgb.shape[:2], fps)
                         writers[name].write(rgb)
+                        _progress_tick()
                     row.update(
                         {
                             f"videos/{key}/chunk_index": 0,
@@ -1171,6 +1174,8 @@ def list_datasets(root):
         return []
     result = []
     for folder in root.iterdir():
+        if folder.name.startswith("."):  # an export or a NAS download in progress
+            continue
         manifest_path = folder / "meta/manifest.json"
         if not manifest_path.is_file():
             continue
@@ -1247,6 +1252,42 @@ def delete_dataset(output_root):
             pass
 
 
+def rebase_video_timestamps(output_root):
+    """LeRobot v3.0: make every episode's videos/<key>/from_timestamp and
+    to_timestamp a time inside its own video file, i.e. subtract from the
+    episodes sharing a file the start of the first of them. Exports before
+    the fix wrote times that ran on across files (an episode "at 4803 s" of a
+    76.7 s file: no picture, and LeRobot's loader seeks past the end). A
+    correct dataset already starts each file at 0, so nothing changes there.
+    Returns the number of video files whose episodes were moved."""
+    output_root = Path(output_root)
+    files = _episode_files(output_root)
+    tables = {f: pq.read_table(f).to_pylist() for f in files}
+    starts = {}
+    for rows in tables.values():
+        for row in rows:
+            for field in row:
+                if field.startswith("videos/") and field.endswith("/from_timestamp"):
+                    key = field.split("/")[1]
+                    group = (key, row[f"videos/{key}/chunk_index"], row[f"videos/{key}/file_index"])
+                    starts[group] = min(starts.get(group, float("inf")), float(row[field]))
+    shift = {g: v for g, v in starts.items() if v > 1e-6}
+    if not shift:
+        return 0
+    for f, rows in tables.items():
+        changed = False
+        for row in rows:
+            for key in {field.split("/")[1] for field in row if field.startswith("videos/") and field.endswith("/from_timestamp")}:
+                by = shift.get((key, row[f"videos/{key}/chunk_index"], row[f"videos/{key}/file_index"]))
+                if by:
+                    row[f"videos/{key}/from_timestamp"] -= by
+                    row[f"videos/{key}/to_timestamp"] -= by
+                    changed = True
+        if changed:
+            pq.write_table(pa.Table.from_pylist(rows), f)
+    return len(shift)
+
+
 def _episode_files(output_root):
     return sorted(
         (output_root / "meta/episodes").glob("chunk-*/file-*.parquet"),
@@ -1293,6 +1334,7 @@ def delete_session_from_dataset(output_root, session_name):
         if info.get("codebase_version") == "v2.1":
             _delete_session_v21(output_root, info, session_name)
         else:
+            rebase_video_timestamps(output_root)  # datasets exported before the fix
             _delete_session_v30(
                 output_root, info, session_name, deleted_episodes, deleted_frames, boundary
             )
@@ -1338,12 +1380,8 @@ def _delete_session_v30(output_root, info, session_name, deleted_episodes, delet
                 row["episode_index"] -= deleted_episodes
                 row["dataset_from_index"] -= deleted_frames
                 row["dataset_to_index"] -= deleted_frames
-                for field in row:
-                    if field.startswith("videos/") and (
-                        field.endswith("/from_timestamp")
-                        or field.endswith("/to_timestamp")
-                    ):
-                        row[field] -= deleted_frames / fps
+                # Video timestamps stay: they are times inside each episode's
+                # own video file, which this removal does not touch.
                 shifted_data_files.add(
                     (row["data/chunk_index"], row["data/file_index"])
                 )
@@ -1744,7 +1782,30 @@ def _aggregate_stats(stats_list):
     return result
 
 
-def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None):
+# Export progress for the page's progress bar: export_to_dataset(progress=fn)
+# calls fn(fraction) as video frames are rendered (at most 5 times a second).
+# Thread-local: each export runs in its own worker thread.
+_export_progress = threading.local()
+
+
+def _progress_start(callback, total):
+    _export_progress.state = (
+        {"callback": callback, "done": 0, "total": max(1, int(total)), "last": 0.0} if callback else None
+    )
+
+
+def _progress_tick():
+    state = getattr(_export_progress, "state", None)
+    if not state:
+        return
+    state["done"] += 1
+    now = time.monotonic()
+    if now - state["last"] >= 0.2:
+        state["last"] = now
+        state["callback"](min(0.99, state["done"] / state["total"]))
+
+
+def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None, progress=None):
     """Append this session's episodes into a persistent, growing LeRobot
     dataset at ``output_root``. A new folder is created in ``version``
     (LEROBOT_VERSIONS: v3.0 by default, or v2.1); an existing one keeps the
@@ -1773,6 +1834,7 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
         if views
         else export_views.default_selection(list(video))
     )
+    _progress_start(progress, sum(max(0, len(run) - 1) for run, _ in runs) * len(selection))
     for item in selection:
         if teleop_mode and item["id"].startswith("hand_crop_"):
             raise ValueError(f"{path.name} 是遥操作录制，位姿在机械臂坐标系，不能按头部相机裁剪手部（{item['key']}）")
@@ -1856,6 +1918,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
             or "observation.head_pose" in existing_info.get("features", {}),
         }
         append = _append_v21 if lerobot_version == "v2.1" else _append_v30
+        if existing_info is not None and lerobot_version != "v2.1":
+            rebase_video_timestamps(output_root)  # earlier exports ran their times on across files
         result = append(
             path, output_root, meta, grid, state, video, good, report, segments, fps, runs,
             selection, existing_info, coordinate_frame, source_datasets, hand_crop_m, extra,
@@ -1863,6 +1927,7 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
         result["interpolated_frames"] = int(sum((~good[run[:-1]]).sum() for run, _ in runs))
         return result
     finally:
+        _export_progress.state = None
         lock.close()
 
 
@@ -1936,12 +2001,13 @@ def _append_v30(
                             )
                             video_shapes[name] = rgb.shape[:2]
                         writers[name].write(rgb)
-                    row[f"videos/{key}/from_timestamp"] = (
-                        frame_offset + offset
-                    ) / fps
-                    row[f"videos/{key}/to_timestamp"] = (
-                        frame_offset + offset + length
-                    ) / fps
+                        _progress_tick()
+                    # Time inside this export's own video file (it starts at
+                    # 0: each export writes new files), as LeRobot v3.0 reads
+                    # it. It used to run on from the dataset's earlier frames,
+                    # past the end of the file (rebase_video_timestamps).
+                    row[f"videos/{key}/from_timestamp"] = offset / fps
+                    row[f"videos/{key}/to_timestamp"] = (offset + length) / fps
                 episodes.append(row)
                 offset += length
             for writer in writers.values():
@@ -2143,6 +2209,7 @@ def _append_v21(
                             )
                             video_shapes[item["key"]] = rgb.shape[:2]
                         writer.write(rgb)
+                        _progress_tick()
                         image_stats.add(rgb)
                     writer.close()
                 except BaseException:

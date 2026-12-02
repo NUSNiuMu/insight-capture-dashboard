@@ -43,6 +43,12 @@ from . import profiles, stereo_pose, table_marker
 # "split" (分离式) — the RDK X5 board records the devices onto its TF card and this
 # host detects and solves (edge.py); "integrated" (一体式) — the devices hang off
 # this host (or one board), which detects, solves and records.
+def beijing_stamp(unix_s=None):
+    """YYYYmmdd_HHMMSS in Beijing time (UTC+8, no DST) whatever this host's
+    time zone: recording names match the times the page shows."""
+    return time.strftime("%Y%m%d_%H%M%S", time.gmtime((time.time() if unix_s is None else unix_s) + 8 * 3600))
+
+
 RECORD_MODES = {"split": "分离式", "integrated": "一体式"}
 DEFAULT_EDGE = {"host": "192.168.127.10", "port": 8765}
 from .pose import GRAVITY_FRAME, DirectPose, camera_view, marker_detector
@@ -126,18 +132,20 @@ class Capture:
         self.root.mkdir(parents=True, exist_ok=True)
         self.config_path = Path(config_path)
         self.config = json.loads(self.config_path.read_text())
-        # The recording mode last chosen on the page (_record_mode.json) wins over
-        # capture.json, whose "edge" is only the default and the board's address.
+        # The recording mode last chosen on the page (_record_mode.json) wins.
+        # Never chosen: 一体式 (the page's 一体式录制 box starts ticked), unless
+        # capture.json itself has an "edge" (a host set up for the board only).
         self.mode_path = self.root / "_record_mode.json"
         saved = self.saved_mode()
         overlay = profiles.split_overlay(self.config_path)
         self.template_edge = self.config.get("edge") or overlay.get("edge")
         self.mode_from_page = saved.get("mode") in RECORD_MODES
-        if saved.get("mode") == "split" or (saved.get("mode") != "integrated" and self.config.get("edge")):
+        if saved.get("mode") not in RECORD_MODES and self.config.get("edge"):
+            saved = {**saved, "mode": "split"}
+        if saved.get("mode") == "split":
             # 分离式: the board's own topics, cameras and rates (profiles/split.json)
             # over this host's capture.json.
             self.config = profiles.merge(self.config, overlay)
-        if saved.get("mode") == "split":
             self.config["edge"] = saved.get("edge") or self.template_edge or dict(DEFAULT_EDGE)
         elif saved.get("mode") == "integrated":
             self.config.pop("edge", None)
@@ -891,7 +899,7 @@ class Capture:
             label = (label or "").strip() or ("Teleop" if teleop else "My_Capture")
             if not re.fullmatch(r"[A-Za-z0-9_-]+", label):
                 raise ValueError("录制名称只能包含字母、数字、下划线和短横线")
-            stamp = time.strftime("%Y%m%d_%H%M%S")
+            stamp = beijing_stamp()
             name = f"{label}_{stamp}"
             suffix = 2
             while (self.root / name).exists():

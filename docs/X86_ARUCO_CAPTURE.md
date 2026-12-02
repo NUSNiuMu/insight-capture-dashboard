@@ -452,7 +452,7 @@ v3.0 导出的每个录制对应 `data/`/`videos/<camera>/` 各一个新文件�
 
 ### 数据集文件夹管理
 
-"质量与导出"页面导出区块下方是“数据集文件夹管理”：列出 `outputs/lerobot_datasets/` 下已有的文件夹（片段数、帧数、录制条数、占用空间），点“查看”展开该文件夹里各条录制贡献的片段/帧数，可以对某一条录制点“删除此录制”，或直接对整个文件夹点“删除文件夹”；两者都会弹窗二次确认，确认后立即生效、不可撤销。
+“数据管理”页的“数据集文件夹管理”（原在“处理与导出”页导出区块下方）：列出 `outputs/lerobot_datasets/` 下已有的文件夹（片段数、帧数、录制条数、占用空间），点“查看”展开该文件夹里各条录制贡献的片段/帧数，可以对某一条录制点“删除此录制”，或直接对整个文件夹点“删除文件夹”；两者都会弹窗二次确认，确认后立即生效、不可撤销。
 
 删除整个文件夹就是删掉这个目录，没有特殊逻辑。删除文件夹里的某一条录制更复杂：每次“导出选中记录”都会为这条录制单独生成一份 `data/chunk-XXX/file-YYY.parquet` 和每路相机各一份 mp4（不与其它录制共用），所以这些文件直接整个删掉；但 `meta/episodes/` 是多条录制共用的一张表，而且每一帧的全局 `episode_index`/`index`（帧号）在写入时已经按“此前累计了多少条录制”算成绝对值烧进了 parquet 内容里。因此删除某条录制时，除了从 `meta/episodes/` 里摘掉它的行、删掉它独占的文件之外，还会把**排在它之后**的每条录制在 `meta/episodes/` 和它们各自 `data.parquet` 里的 `episode_index`/`index`（以及 `meta/episodes/` 里记录的视频起止时间戳）统一减去被删记录的片段数/帧数，原地重写这些 parquet 列——不需要重新读原始 SQLite、不需要重新编码视频。`meta/stats.json` 会用剩余全部 `data.parquet` 里的 `observation.state`/`action`/`timestamp` 列重新算一遍（而不是从 Welford 合并结果里反推），避免数值误差累积。`meta/tasks.parquet` 里可能残留不再被引用的任务条目，不影响正确性，不做清理。
 
@@ -460,7 +460,35 @@ v2.1 的文件名就是 episode 编号，所以删除某条录制时除了删掉
 
 ### LeRobot 数据集回放
 
-“处理与导出”页最下方的“LeRobot 数据集回放”只读地打开一个 LeRobot 数据集（v3.0，或按 episode 分文件的 v2.x）：在“数据集”下拉框里选 `outputs/lerobot_datasets/` 下的文件夹（“数据集文件夹管理”每行的“回放”按钮也直接打开它），或选“其他路径…”填服务器上的绝对路径，也可以点“浏览…”在弹窗里逐级选择（服务端目录浏览，只读，只列文件夹；LeRobot 数据集文件夹标出版本和 episode 数，双击直接打开）。容器把宿主机的 `/home` 只读挂载到同一路径（`LEROBOT_BROWSE_DIR` 可改），所以宿主机路径直接可用；可浏览范围是这个目录和采集输出目录。浏览器播不了的视频编码（如 v2.x 数据集常见的 MPEG-4 Part 2）由服务端逐帧解码显示。左侧是 episode 列表（时长、任务、子任务、来源录制，可筛选），右侧和“回放与标注”页一样：各路视频同步播放、双臂 3D 轨迹（状态是本系统 20 维双臂格式时）、逐帧 / 上一个与下一个 episode / 倍速 / 播完接着放下一个、进度条，下方是 episode 信息、夹爪开合与高度曲线和当前帧的状态 / 动作数值。空格播放暂停，← → 逐帧。接口：`GET /api/lerobot?path=`（概要与 episode 列表）、`GET /api/lerobot/episode?path=&index=`（逐帧状态与各路视频所在文件和起止时间）、`GET /api/lerobot/video?path=&file=`（mp4，只允许数据集目录内的文件）。
+“数据管理”页最下方的“LeRobot 数据集回放”只读地打开一个 LeRobot 数据集（v3.0，或按 episode 分文件的 v2.x）：在“数据集”下拉框里选 `outputs/lerobot_datasets/` 下的文件夹（“数据集文件夹管理”每行的“回放”按钮也直接打开它），或选“其他路径…”填服务器上的绝对路径，也可以点“浏览…”在弹窗里逐级选择（服务端目录浏览，只读，只列文件夹；LeRobot 数据集文件夹标出版本和 episode 数，双击直接打开）。容器把宿主机的 `/home` 只读挂载到同一路径（`LEROBOT_BROWSE_DIR` 可改），所以宿主机路径直接可用；可浏览范围是这个目录和采集输出目录。浏览器播不了的视频编码（如 v2.x 数据集常见的 MPEG-4 Part 2）由服务端逐帧解码显示。左侧是 episode 列表（时长、任务、子任务、来源录制，可筛选），右侧和“回放与标注”页一样：各路视频同步播放、双臂 3D 轨迹（状态是本系统 20 维双臂格式时）、逐帧 / 上一个与下一个 episode / 倍速 / 播完接着放下一个、进度条，下方是 episode 信息、夹爪开合与高度曲线和当前帧的状态 / 动作数值。空格播放暂停，← → 逐帧。接口：`GET /api/lerobot?path=`（概要与 episode 列表）、`GET /api/lerobot/episode?path=&index=`（逐帧状态与各路视频所在文件和起止时间）、`GET /api/lerobot/video?path=&file=`（mp4，只允许数据集目录内的文件）。
+
+### 导出进度
+
+点“导出选中记录”后，按钮下方显示进度条：第几条 / 共几条、正在导出的录制和总进度（按已渲染的视频帧数计，每 0.4 秒刷新，`GET /api/export/progress`）。全部导出成功后弹窗提示本次新增的 episode 数和数据集累计情况，可直接跳到“数据管理”查看该数据集。同一时间只能有一个导出。
+
+### LeRobot 数据集文件夹
+
+回放面板的“数据集文件夹”可以添加其他文件夹（“+ 添加文件夹…”用同一个服务端目录浏览弹窗选择）。添加后服务端在该文件夹里向下找 4 层，凡是带 `meta/info.json` 的文件夹都算一个 LeRobot 数据集（数据集自己的子目录不再往下找），按文件夹分组列进“数据集”下拉框。列表记在 `outputs/aruco-capture/_lerobot_folders.json`，每次打开页面重新扫描，所以文件夹里新增的数据集会自动出现；点文件夹标签上的 × 只是不再列出，不删除任何文件。路径必须是采集服务看得到的路径（容器里是只读挂载的 `/home`，见 `LEROBOT_BROWSE_DIR`）。接口：`GET / POST / DELETE /api/lerobot/folders`。
+
+## 数据管理与 NAS 上传
+
+左侧栏的“数据管理”页（“回放与标注 / 处理与导出 / 数据管理”三页顶部都有标题、说明和“采集 → 标注 → 导出 → 管理”流程条，可点击跳转）：
+
+- **NAS 连接**：`账号 @ 地址 端口`、rsync 目标目录，以及目标目录下的三个子目录：原始数据 `RawData`、v3.0 数据集 `LerobotV3`、v2.1 数据集 `LerobotV2.1`（默认值按公司 NAS 的 `/mnt/nas/share-all/DMManipulationData`，地址默认 `192.168.0.3`）。填写内容随填随存：账号、地址、目录都填了就在停下约 1 秒后自动保存到 `outputs/aruco-capture/_nas.json`，没填完的先记在浏览器里，下次打开自动带出。登录用这台电脑自己的 ssh 密钥，不保存密码：第一次使用先在这台电脑上执行一次 `ssh-copy-id -p <端口> <账号>@<地址>`。容器把宿主机的 `~/.ssh` 只读挂载到 `/host-ssh`（`ARUCO_SSH_DIR` 可改），ssh 以 `-F /dev/null`、`BatchMode=yes` 运行，主机密钥第一次连接时记下（`_nas_known_hosts`），之后变了就拒绝连接，确认 NAS 重装过后点“重新信任主机密钥”。镜像里需要 `openssh-client` 和 `rsync`。
+- **左栏：本机原始数据 / LeRobot 数据集**（标签切换，记住上次的选择）。原始数据每行是一条录制（开始时间、时长、采样频率、相机路数、采集方式、片段数、导出去向、大小），点一行在下方展开详细参数、有效帧比例和文件清单；LeRobot 数据集每行是 `outputs/lerobot_datasets/` 下的一个数据集（格式、episode 数、帧数、来源录制数、大小），点一行在下方展开它包含的各条录制（可以移除某条录制的导出数据）。每行可以重命名、删除（数据集还能回放），也可以勾选后批量删除。重命名录制时，已导出过的数据集里仍记旧名。正在录制、导出、离线重算、跑模型任务或上传中的不能重命名。
+- **右栏：NAS 文件**：浏览目标目录（只能在目标目录之内），新建文件夹、重命名、移动、删除，文件夹大小点“计算大小”才算。删除是永久的：弹窗列出要删除的内容，必须输入 `账号@地址` 才能确认，服务端也会核对。切换左栏标签时右栏自动打开对应的子目录（`RawData` / `LerobotV3`）。
+- **中间的箭头**：**→ 上传**把左栏勾选的录制或数据集用 `rsync -a --partial` 传到右栏当前打开的文件夹（同名文件夹只补传变化的文件，不删 NAS 上多出来的）；**← 下载**把右栏勾选的文件夹下载到本机：原始数据标签下作为录制下载到录制目录（必须带 `session.json`），LeRobot 标签下作为数据集下载到 `lerobot_datasets/`（必须带 `meta/info.json`）。下载先写进隐藏的 `.<名称>.part`，完成后才改成正式名称，中断后再下载会续传；本机已有同名的会拒绝。上传和下载共用一条进度条（总进度、当前条目、速度，可取消），箭头上也显示百分比。同一时间只能有一个传输。
+- **左栏第三个标签“其他位置”**：工具行的“＋ 添加文件夹”选本机任一目录，按真实目录结构列出其中的 LeRobot 数据集（添加的文件夹 → 子文件夹 → 数据集，可逐层展开 / 折叠），支持和“LeRobot 数据集”标签同样的操作：勾选、展开看来源录制、回放（整个数据集或某条录制）、重命名、删除、从数据集移除某条录制（仅本系统导出的、带 `meta/manifest.json` 的数据集）、→ 上传到 NAS。服务端只允许操作添加过的文件夹之内、带 `meta/info.json` 的数据集，不能改动添加的文件夹本身；“移除文件夹”只是不再列出。为此 compose 把宿主机的 `/home`（`LEROBOT_BROWSE_DIR`）改为可写挂载；容器以 root 运行，从数据集移除录制后，服务会把这个数据集里改写过的文件归还给数据集文件夹原来的所有者，普通账号可以照常修改。接口：`GET /api/lerobot/external?path=`、`POST /api/lerobot/external/rename`、`POST /api/lerobot/external/delete`、`POST /api/lerobot/external/remove-session`。
+- “勾选 NAS 上没有的”按三个默认子目录里已有的同名文件夹判断，已有的标“NAS 上已有”。
+- **LeRobot 数据集回放**在本页最下方。
+
+接口：`GET /api/rawdata`、`GET /api/rawdata/{name}`、`POST /api/sessions/{name}/rename`、`POST /api/datasets/{name}/rename`；`GET / POST /api/nas/settings`、`POST /api/nas/test`、`POST /api/nas/trust`、`GET /api/nas/list?path=`、`GET /api/nas/size?path=`、`POST /api/nas/mkdir`、`POST /api/nas/move`、`POST /api/nas/delete`（`confirm` 须为账号）、`GET /api/nas/present`、`GET / POST / DELETE /api/nas/upload`（`folder` 为目标文件夹）、`POST /api/nas/download`。
+
+**视频时间戳（v3.0）**：每个 episode 的 `videos/<相机>/from_timestamp`、`to_timestamp` 是它在**自己那个视频文件里**的起止时间。2026-12-02 之前的导出把它写成了跨文件累计的时间（每次导出写的是从 0 开始的新文件，时间戳却接着数据集之前的帧数往后数），除了第一次导出，之后的 episode 都指向视频文件之外，播放器读不出画面，LeRobot 加载器也会读错。现已修正；`dataset.rebase_video_timestamps(数据集目录)` 修复已有数据集（只改 `meta/episodes/`），往已有数据集追加导出或删除录制时会自动先修复一次；回放页遇到没修复的数据集也会自动换算。
+
+**文件归属**：服务在容器里以 root 运行（被动监听机械臂控制器要 `CAP_NET_RAW`，相机和串口也靠 root 访问），但写到 `outputs/` 的东西（录制、标注、导出的数据集、回放预览缓存）每 5 秒会被交还给宿主机用户——以挂载进来的 `capture.json` 的所有者为准，也可以用环境变量 `ARUCO_FILE_OWNER=uid:gid` 指定——所以普通账号可以直接修改、删除，不需要 sudo。“其他位置”里改写过的数据集同样交还给该数据集文件夹的所有者。
+
+**时间**：录制名里的时间戳一律按北京时间（UTC+8）生成，与机器时区无关（RDK 板子上的 `edge_agent.py` 也一样）；页面上显示的时间都按北京时间格式化；容器设了 `TZ=Asia/Shanghai`。
 
 ## Cube Marker 布局
 
@@ -480,7 +508,7 @@ v2.1 的文件名就是 episode 编号，所以删除某条录制时除了删掉
 
 `insight_capture/aruco_capture/` 中：`pose.py` 定位与角点精化，`pose_track.py` 轨迹来源/离线重算/平滑，`export_views.py` 导出图像与裁剪，`segment_settings.py` 静止分段参数，`sources.py` 输入，`v4l2_reader.py` USB 相机读取子进程，`capture.py` 录制，`teleop.py` 遥操作状态流接收与插值，`marvin.py` 旁路直读 Marvin 控制器（关节、夹爪、指尖正解），`dataset.py` 对齐/QC/导出，`action_table.py` 动作表，`preannotate.py` 预标注任务（推理服务在 `insight_capture/vlm_service/`），`devices.py` 扫描稳定设备路径，`app.py` 提供接口，`index.html` / `workbench.css` / `workbench.js` 提供工作台，`trajectory.js` 封装三维绘制，`devices.js` 提供端口扫描和选择。复用现有 cube 几何、VIO 插值、视频写入及 LeRobot 元数据工具，不复制原 Dashboard。
 
-另有（RDK X5 采集板与双目，合并自 lsm/StereoCapture）：`profiles.py` 分离式的板子配置叠加，`edge.py` / `edge_agent.py` / `edge_ctl.py` / `ros_side.py` 采集板模式，`stereo_pose.py` 红外双目定位，`table_marker.py` 桌面坐标系，`subtask_table.py` 快速子任务表，`encoder_line.py` 编码器串口行读取。
+`nas.py` NAS 连接、文件管理与 rsync 上传，`rawdata.py` 本机录制列表与详情，`datamanager.js` 数据管理页。另有（RDK X5 采集板与双目，合并自 lsm/StereoCapture）：`profiles.py` 分离式的板子配置叠加，`edge.py` / `edge_agent.py` / `edge_ctl.py` / `ros_side.py` 采集板模式，`stereo_pose.py` 红外双目定位，`table_marker.py` 桌面坐标系，`subtask_table.py` 快速子任务表，`encoder_line.py` 编码器串口行读取。
 
 ## 界面设计参考
 

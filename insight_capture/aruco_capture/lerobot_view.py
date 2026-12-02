@@ -176,19 +176,50 @@ def summary(path):
     }
 
 
-def _episode_row(path, info, index):
-    for row in _episodes(path, info):
+def _episode_row(path, info, index, rows=None):
+    for row in rows if rows is not None else _episodes(path, info):
         if int(row["episode_index"]) == index:
             return row
     raise ValueError(f"数据集中没有 episode {index}")
 
 
+_offset_cache = {}
+
+
+def _file_offsets(path, info, rows):
+    """{(video key, chunk, file): seconds to subtract} for v3.0 datasets whose
+    from/to timestamps run on across video files instead of starting at 0 in
+    each (seen in merged datasets: an episode said to start at 4803 s of a
+    76.7 s file showed no picture at all). A file counts as shifted when its
+    first episode does not start at 0 and its last ends past the length of
+    its own episodes; its offset is then its first episode's start."""
+    marker = max((f.stat().st_mtime_ns for f in (path / "meta/episodes").glob("chunk-*/file-*.parquet")), default=0)
+    cached = _offset_cache.get(str(path))
+    if cached and cached[0] == marker:
+        return cached[1]
+    fps = float(info["fps"])
+    groups = {}
+    for row in rows:
+        for key in _video_keys(info):
+            k = (key, int(row.get(f"videos/{key}/chunk_index", 0)), int(row.get(f"videos/{key}/file_index", 0)))
+            g = groups.setdefault(k, [float("inf"), 0.0, 0])
+            begin = float(row.get(f"videos/{key}/from_timestamp", 0.0))
+            g[0] = min(g[0], begin)
+            g[1] = max(g[1], float(row.get(f"videos/{key}/to_timestamp", begin)))
+            g[2] += int(row.get("length", 0))
+    offsets = {k: lo for k, (lo, hi, frames) in groups.items() if lo > 0.5 and hi > frames / fps + 0.5}
+    _offset_cache[str(path)] = (marker, offsets)
+    return offsets
+
+
 def episode(path, index):
     info = _info(path)
     index = int(index)
-    row = _episode_row(path, info, index)
+    all_rows = _episodes(path, info)
+    row = _episode_row(path, info, index, all_rows)
     fps = float(info["fps"])
     v3 = _version(info).startswith("3")
+    offsets = _file_offsets(path, info, all_rows) if v3 else {}
     chunks = int(info.get("chunks_size", 1000))
     if v3:
         data = path / info["data_path"].format(
@@ -224,8 +255,9 @@ def episode(path, index):
             chunk = int(row.get(f"videos/{key}/chunk_index", 0))
             file = int(row.get(f"videos/{key}/file_index", 0))
             relative = info["video_path"].format(video_key=key, chunk_index=chunk, file_index=file)
-            begin = float(row.get(f"videos/{key}/from_timestamp", 0.0))
-            end = float(row.get(f"videos/{key}/to_timestamp", begin + count / fps))
+            shift = offsets.get((key, chunk, file), 0.0)
+            begin = float(row.get(f"videos/{key}/from_timestamp", 0.0)) - shift
+            end = float(row.get(f"videos/{key}/to_timestamp", begin + shift + count / fps)) - shift
         else:
             relative = info["video_path"].format(
                 episode_chunk=index // chunks, video_key=key, episode_index=index
@@ -376,6 +408,37 @@ def dataset_badge(folder):
     except (OSError, ValueError):
         return {"version": "?", "episodes": None}
     return {"version": str(value.get("codebase_version", "")), "episodes": value.get("total_episodes")}
+
+
+SCAN_DEPTH = 4
+SCAN_LIMIT = 500
+
+
+def scan(folder, depth=SCAN_DEPTH, limit=SCAN_LIMIT):
+    """The LeRobot datasets in ``folder`` and below (``depth`` levels; a
+    dataset's own sub-folders are not searched): [{"name": path relative to
+    folder, "path", "version", "episodes"}]."""
+    folder = Path(str(folder)).expanduser().resolve()
+    if not folder.is_dir():
+        raise ValueError(f"{folder} 不是文件夹")
+    found, level = [], [folder]
+    for _ in range(depth + 1):
+        following = []
+        for path in level:
+            badge = dataset_badge(path)
+            if badge:
+                found.append({"name": str(path.relative_to(folder)) if path != folder else path.name,
+                              "path": str(path), **badge})
+                if len(found) >= limit:
+                    return sorted(found, key=lambda d: d["name"].lower())
+                continue
+            try:
+                following += sorted(c for c in path.iterdir()
+                                    if not c.name.startswith(".") and c.is_dir() and not c.is_symlink())
+            except OSError:
+                continue
+        level = following
+    return sorted(found, key=lambda d: d["name"].lower())
 
 
 def browse(value, roots):

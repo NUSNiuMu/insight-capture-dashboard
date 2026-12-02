@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from aiohttp import web
 
-from . import action_table, export_views, lerobot_view, preannotate, profiles, segment_settings, subtask_table, teleop
+from . import action_table, export_views, lerobot_view, nas, preannotate, profiles, rawdata, segment_settings, subtask_table, teleop
 from .capture import RECORD_MODES, Capture, write_json
 from .dataset import (
     align,
@@ -152,7 +152,7 @@ def create_app(capture, annotation_url=""):
                 Path(__file__).resolve().parents[2]
                 / "web_dashboard/dist/static/babylon.js"
             )
-        elif name in {"workbench.css", "workbench.js", "trajectory.js", "devices.js", "lerobot.js"}:
+        elif name in {"workbench.css", "workbench.js", "trajectory.js", "devices.js", "lerobot.js", "datamanager.js"}:
             path = Path(__file__).with_name(name)
         else:
             raise web.HTTPNotFound()
@@ -659,7 +659,7 @@ def create_app(capture, annotation_url=""):
             dataset_export_index, capture.root.parent / "lerobot_datasets"
         )
         rows = []
-        for path in capture.root.glob("*/session.json"):
+        for path in capture.root.glob("[!.]*/session.json"):  # not .<name>.part downloads
             value = json.loads(path.read_text())
             segments = json.loads((path.parent / "segments.json").read_text())
             rows.append(
@@ -945,7 +945,7 @@ def create_app(capture, annotation_url=""):
 
     def stopped_sessions():
         rows = []
-        for file in capture.root.glob("*/session.json"):
+        for file in capture.root.glob("[!.]*/session.json"):
             value = json.loads(file.read_text())
             if value.get("status") == "stopped" and file.parent.name != capture.active:
                 rows.append((value.get("started_unix_ns") or 0, file.parent))
@@ -1063,6 +1063,50 @@ def create_app(capture, annotation_url=""):
         await asyncio.to_thread(shutil.rmtree, path)
         return web.json_response({"deleted": path.name})
 
+    NEW_NAME = re.compile(r"[A-Za-z0-9_-]{1,120}")
+
+    def new_name(body, where):
+        name = str(body.get("name") or "").strip()
+        if not NEW_NAME.fullmatch(name):
+            raise ValueError("名称只能包含字母、数字、下划线和短横线")
+        if (where / name).exists():
+            raise ValueError(f"已有同名的 {name}")
+        return name
+
+    async def rename_session(request):
+        """数据管理 → 重命名 a recording (its folder). Datasets it was exported
+        to keep the old name as their source."""
+        path = session(request)
+        name = new_name(await request.json(), capture.root)
+        if path.name == capture.active:
+            raise ValueError("正在录制这条记录，请先停止录制")
+        if path.name in busy or path.name in recomputing:
+            raise ValueError("这条录制正在导出或离线重算，请等待完成")
+        if any((jobs.get(path.name) or {}).get("running") for jobs in (draft_jobs, label_jobs, pose_jobs)):
+            raise ValueError("这条录制有模型任务或离线重算在进行，请等待完成")
+        if any(j.get("session") == path.name and j.get("running") for j in translate_jobs.values()):
+            raise ValueError("这条录制正在中文转英文，请等待完成")
+        upload = nas_link.upload_status()
+        if upload.get("running") and upload.get("kind") == "raw" and path.name in upload.get("names", []):
+            raise ValueError("这条录制正在上传到 NAS，请等待完成")
+        await asyncio.to_thread(path.rename, capture.root / name)
+        for jobs in (draft_jobs, label_jobs, pose_jobs):
+            jobs.pop(path.name, None)
+        return web.json_response({"renamed": path.name, "name": name})
+
+    async def rename_dataset(request):
+        path = dataset_root(request)
+        if not path.is_dir():
+            raise web.HTTPNotFound()
+        name = new_name(await request.json(), path.parent)
+        if export_progress.get("running") and export_progress.get("dataset") == path.name:
+            raise ValueError("这个数据集正在导出，请等待完成")
+        upload = nas_link.upload_status()
+        if upload.get("running") and upload.get("kind") == "dataset" and path.name in upload.get("names", []):
+            raise ValueError("这个数据集正在上传到 NAS，请等待完成")
+        await asyncio.to_thread(path.rename, path.parent / name)
+        return web.json_response({"renamed": path.name, "name": name})
+
     async def datasets_list(request):
         return web.json_response(
             await asyncio.to_thread(
@@ -1075,9 +1119,17 @@ def create_app(capture, annotation_url=""):
             await asyncio.to_thread(dataset_detail, dataset_root(request))
         )
 
+    # The running export, for the page's progress bar (/api/export/progress).
+    export_progress = {"running": False}
+
+    async def export_status(request):
+        return web.json_response(export_progress)
+
     async def datasets_export(request):
         if capture.active or capture.reconfiguring:
             raise ValueError("请先停止录制，再导出")
+        if export_progress.get("running"):
+            raise ValueError("已有导出在进行，请等它完成")
         output_root = dataset_root(request)
         body = await request.json()
         names = body.get("sessions")
@@ -1090,15 +1142,29 @@ def create_app(capture, annotation_url=""):
         # LeRobot format of a new folder; an existing one keeps its own.
         version = body.get("version") or None
         done = []
+        export_progress.clear()
+        export_progress.update(
+            running=True, dataset=output_root.name, total=len(names), index=0,
+            current=names[0], fraction=0.0, started=time.time(),
+        )
+
+        def progress(index):
+            def report(fraction):
+                export_progress["fraction"] = (index + fraction) / len(names)
+            return report
+
         try:
-            for name in names:
+            for index, name in enumerate(names):
+                export_progress.update(index=index, current=name, fraction=index / len(names))
                 path = session_path(name)
                 if path.name in busy or path.name in recomputing:
                     raise ValueError(f"{name} 正在导出或离线重算，请稍后重试")
                 busy.add(path.name)
                 try:
                     done.append(
-                        await asyncio.to_thread(export_to_dataset, path, output_root, views, hand_crop_m, version)
+                        await asyncio.to_thread(
+                            export_to_dataset, path, output_root, views, hand_crop_m, version, progress(index)
+                        )
                     )
                 except sqlite3.Error as exc:
                     if damaged(exc):
@@ -1112,6 +1178,8 @@ def create_app(capture, annotation_url=""):
                     f"{exc}（已成功导出 {len(done)} 条：{', '.join(names[: len(done)])}）"
                 ) from exc
             raise
+        finally:
+            export_progress.update(running=False, fraction=1.0 if len(done) == len(names) else export_progress.get("fraction", 0))
         return web.json_response(
             {
                 "results": done,
@@ -1196,6 +1264,228 @@ def create_app(capture, annotation_url=""):
         body = await asyncio.to_thread(lerobot_frames.jpeg, file, float(request.query.get("t", 0)))
         return web.Response(body=body, content_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
+    # ---- 数据管理: raw recordings here, LeRobot folders, the company NAS ----
+    nas_link = nas.Nas(capture.root)
+
+    async def raw_list(request):
+        exported_index = await asyncio.to_thread(
+            dataset_export_index, capture.root.parent / "lerobot_datasets"
+        )
+        busy_now = set(busy) | set(recomputing) | ({capture.active} if capture.active else set())
+        rows = await asyncio.to_thread(rawdata.entries, capture.root, exported_index, busy_now)
+        usage = await asyncio.to_thread(shutil.disk_usage, capture.root)
+        return web.json_response({"entries": rows, "disk": {"total_bytes": usage.total, "free_bytes": usage.free}})
+
+    async def raw_detail(request):
+        return web.json_response(await asyncio.to_thread(rawdata.detail, session(request)))
+
+    # Extra folders the LeRobot player lists datasets from (_lerobot_folders.json).
+    folders_file = capture.root / "_lerobot_folders.json"
+
+    def saved_folders():
+        try:
+            value = json.loads(folders_file.read_text())
+        except (OSError, ValueError):
+            return []
+        return [str(v) for v in value if isinstance(v, str)]
+
+    def scanned_folders():
+        result = []
+        for folder in saved_folders():
+            try:
+                result.append({"path": folder, "datasets": lerobot_view.scan(folder), "error": None})
+            except (ValueError, OSError) as exc:
+                result.append({"path": folder, "datasets": [], "error": str(exc)})
+        return result
+
+    async def lerobot_folders(request):
+        if request.method in ("POST", "DELETE"):
+            body = await request.json()
+            folder = str(body.get("path") or "").strip()
+            if not folder:
+                raise ValueError("请填写文件夹路径")
+            folders = saved_folders()
+            if request.method == "POST":
+                path = Path(folder).expanduser().resolve()
+                if not path.is_dir():
+                    raise ValueError(f"{path} 不是文件夹（采集服务看得到的路径，容器里一般在 /home 之下）")
+                if str(path) not in folders:
+                    folders.append(str(path))
+            else:
+                folders = [f for f in folders if f != folder]
+            await asyncio.to_thread(write_json, folders_file, folders)
+        return web.json_response(await asyncio.to_thread(scanned_folders))
+
+    # 其他位置: datasets in the added folders get the same handling as the
+    # ones under lerobot_datasets, but only inside those folders, only real
+    # datasets (meta/info.json) and never an added folder itself.
+    def external_dataset(value):
+        path = Path(str(value or "")).expanduser().resolve()
+        roots = [Path(f).resolve() for f in saved_folders()]
+        if not any(r in path.parents for r in roots) and path not in roots:
+            raise ValueError("只能操作“其他位置”里添加的文件夹中的数据集")
+        if not (path / "meta/info.json").is_file():
+            raise ValueError(f"{path} 不是 LeRobot 数据集（缺少 meta/info.json）")
+        return path, path in roots
+
+    def give_back(path):
+        """The service runs as root in its container: files it rewrote in a
+        dataset outside its own output folder go back to whoever owns that
+        dataset's folder, so the user can keep working on them without sudo."""
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return
+        owner = path.stat()
+        for folder, dirs, files in os.walk(path):
+            for name in [*dirs, *files]:
+                item = os.path.join(folder, name)
+                try:
+                    st = os.lstat(item)
+                    if (st.st_uid, st.st_gid) != (owner.st_uid, owner.st_gid):
+                        os.lchown(item, owner.st_uid, owner.st_gid)
+                except OSError:
+                    continue
+
+    def external_detail(path):
+        if (path / "meta/manifest.json").is_file():
+            return {**dataset_detail(path), "path": str(path), "removable": True}
+        info = lerobot_view.summary(path)
+        sessions = {}
+        for e in info["episodes"]:
+            key = e.get("source_session") or ""
+            row = sessions.setdefault(key, {"source_session": key, "episodes": 0, "frames": 0})
+            row["episodes"] += 1
+            row["frames"] += e["length"]
+        return {
+            "name": path.name, "path": str(path), "version": info["version"],
+            "episode_count": info["total_episodes"], "total_frames": info["total_frames"],
+            "sessions": [r for k, r in sessions.items() if k], "removable": False,
+        }
+
+    async def external_detail_handler(request):
+        path, _ = external_dataset(request.query.get("path"))
+        return web.json_response(await asyncio.to_thread(external_detail, path))
+
+    async def external_rename(request):
+        body = await request.json()
+        path, root = external_dataset(body.get("path"))
+        if root:
+            raise ValueError("这是添加的文件夹本身，不能在这里重命名")
+        name = new_name(body, path.parent)
+        await asyncio.to_thread(path.rename, path.parent / name)
+        return web.json_response({"renamed": str(path), "name": name})
+
+    async def external_delete(request):
+        body = await request.json()
+        path, root = external_dataset(body.get("path"))
+        if root:
+            raise ValueError("这是添加的文件夹本身，不能在这里删除")
+        upload = nas_link.upload_status()
+        if upload.get("running") and path.name in upload.get("names", []):
+            raise ValueError("这个数据集正在上传到 NAS，请等待完成")
+        await asyncio.to_thread(shutil.rmtree, path)
+        return web.json_response({"deleted": str(path)})
+
+    async def external_remove_session(request):
+        body = await request.json()
+        path, _ = external_dataset(body.get("path"))
+        session_name = str(body.get("session") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session_name):
+            raise ValueError("录制名不对")
+        result = await asyncio.to_thread(delete_session_from_dataset, path, session_name)
+        await asyncio.to_thread(give_back, path)
+        return web.json_response(result)
+
+    async def nas_settings(request):
+        if request.method == "POST":
+            return web.json_response(await asyncio.to_thread(nas_link.save, await request.json()))
+        return web.json_response(await asyncio.to_thread(nas_link.describe))
+
+    async def nas_test(request):
+        return web.json_response(await asyncio.to_thread(nas_link.test))
+
+    async def nas_trust(request):
+        return web.json_response(await asyncio.to_thread(nas_link.forget_host_key))
+
+    async def nas_list(request):
+        return web.json_response(await asyncio.to_thread(nas_link.list, request.query.get("path", "")))
+
+    async def nas_size(request):
+        return web.json_response(await asyncio.to_thread(nas_link.size, request.query.get("path", "")))
+
+    async def nas_mkdir(request):
+        body = await request.json()
+        return web.json_response(await asyncio.to_thread(nas_link.mkdir, body.get("path", "")))
+
+    async def nas_move(request):
+        body = await request.json()
+        return web.json_response(
+            await asyncio.to_thread(nas_link.move, body.get("paths") or [], body.get("folder", ""), body.get("name"))
+        )
+
+    async def nas_delete(request):
+        body = await request.json()
+        return web.json_response(
+            await asyncio.to_thread(nas_link.delete, body.get("paths") or [], body.get("confirm", ""))
+        )
+
+    async def nas_present(request):
+        return web.json_response(await asyncio.to_thread(nas_link.present))
+
+    async def nas_upload(request):
+        if request.method == "GET":
+            return web.json_response(nas_link.upload_status())
+        if request.method == "DELETE":
+            return web.json_response(nas_link.cancel_upload())
+        body = await request.json()
+        kind, names = body.get("kind"), body.get("names") or []
+        if kind not in ("raw", "dataset") or not isinstance(names, list):
+            raise ValueError("上传内容不对")
+        items = []
+        for name in names:
+            if kind == "raw":
+                path = session_path(str(name))
+                if capture.active == path.name:
+                    raise ValueError(f"{name} 正在录制，停止后再上传")
+                if path.name in busy or path.name in recomputing:
+                    raise ValueError(f"{name} 正在导出或离线重算，完成后再上传")
+            elif str(name).startswith("/"):  # 其他位置: a dataset by its full path
+                path, _ = external_dataset(name)
+                items.append((path.name, path, lerobot_view.dataset_badge(path)["version"]))
+                continue
+            else:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", str(name)):
+                    raise web.HTTPNotFound()
+                path = capture.root.parent / "lerobot_datasets" / name
+                if not path.is_dir():
+                    raise ValueError(f"没有数据集 {name}")
+                if export_progress.get("running") and export_progress.get("dataset") == name:
+                    raise ValueError(f"{name} 正在导出，完成后再上传")
+                badge = lerobot_view.dataset_badge(path)
+                if not badge:
+                    raise ValueError(f"{name} 不是 LeRobot 数据集（缺少 meta/info.json）")
+                items.append((path.name, path, badge["version"]))
+                continue
+            items.append((path.name, path))
+        folder = body.get("folder")
+        folder = str(folder) if isinstance(folder, str) else None
+        return web.json_response(await asyncio.to_thread(nas_link.start_upload, kind, items, folder))
+
+    async def nas_download(request):
+        """NAS folders into this host: recordings into the capture folder,
+        LeRobot datasets into lerobot_datasets."""
+        body = await request.json()
+        kind, paths = body.get("kind"), body.get("paths") or []
+        if kind not in ("raw", "dataset") or not isinstance(paths, list):
+            raise ValueError("下载内容不对")
+        local, marker = (
+            (capture.root, "session.json") if kind == "raw"
+            else (capture.root.parent / "lerobot_datasets", "meta/info.json")
+        )
+        local.mkdir(parents=True, exist_ok=True)
+        return web.json_response(
+            await asyncio.to_thread(nas_link.start_download, kind, [str(p) for p in paths], local, marker)
+        )
+
     async def datasets_delete(request):
         output_root = dataset_root(request)
         await asyncio.to_thread(delete_dataset, output_root)
@@ -1218,8 +1508,58 @@ def create_app(capture, annotation_url=""):
 
         task.add_done_callback(then)
 
+    # The output folder belongs to the host user, not to the container's
+    # root: every few seconds whatever the service wrote there (recordings,
+    # labels, exports, previews) is handed to the owner of the bind-mounted
+    # capture.json (the host user who checked out the repository). Running
+    # the service as that user is not an option: the controller sniffer needs
+    # CAP_NET_RAW and the cameras / serial ports root's access.
+    def output_owner():
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return None
+        override = os.environ.get("ARUCO_FILE_OWNER", "")
+        if re.fullmatch(r"\d+:\d+", override):
+            uid, gid = map(int, override.split(":"))
+        else:
+            try:
+                st = Path(capture.config_path).stat()
+            except OSError:
+                return None
+            uid, gid = st.st_uid, st.st_gid
+        return None if uid == 0 else (uid, gid)
+
+    def hand_over_outputs(owner):
+        root = str(capture.root.parent)
+        paths = [root]
+        for folder, dirs, files in os.walk(root):
+            paths.extend(os.path.join(folder, name) for name in (*dirs, *files))
+        changed = 0
+        for path in paths:
+            try:
+                st = os.lstat(path)
+                if (st.st_uid, st.st_gid) != owner:
+                    os.lchown(path, *owner)
+                    changed += 1
+            except OSError:
+                continue
+        return changed
+
+    owner_tasks = set()  # the sweep, referenced so it is not collected; cancelled on cleanup
+
+    async def keep_outputs_owned():
+        owner = output_owner()
+        if owner is None:
+            return
+        while True:
+            try:
+                await asyncio.to_thread(hand_over_outputs, owner)
+            except Exception as exc:  # noqa: BLE001 - never stop the service for this
+                print(f"[owner] {exc}", flush=True)
+            await asyncio.sleep(5)
+
     async def startup(app):
         loop_holder["loop"] = asyncio.get_running_loop()
+        owner_tasks.add(asyncio.get_running_loop().create_task(keep_outputs_owned()))
         if edge_mode:
             loop = asyncio.get_running_loop()
             capture.sources.set_on_synced(
@@ -1231,6 +1571,8 @@ def create_app(capture, annotation_url=""):
             capture.teleop = teleop.Link(capture, on_record).start()
 
     async def cleanup(app):
+        for task in owner_tasks:
+            task.cancel()
         link = getattr(capture, "teleop", None)
         if link is not None:
             link.close()
@@ -1295,7 +1637,33 @@ def create_app(capture, annotation_url=""):
             web.get("/api/subtask-table", subtasks),
             web.post("/api/subtask-table", subtasks),
             web.get("/api/export/catalog", export_catalog),
+            web.get("/api/export/progress", export_status),
+            web.get("/api/rawdata", raw_list),
+            web.get("/api/rawdata/{name}", raw_detail),
+            web.get("/api/lerobot/folders", lerobot_folders),
+            web.post("/api/lerobot/folders", lerobot_folders),
+            web.delete("/api/lerobot/folders", lerobot_folders),
+            web.get("/api/nas/settings", nas_settings),
+            web.post("/api/nas/settings", nas_settings),
+            web.post("/api/nas/test", nas_test),
+            web.post("/api/nas/trust", nas_trust),
+            web.get("/api/nas/list", nas_list),
+            web.get("/api/nas/size", nas_size),
+            web.post("/api/nas/mkdir", nas_mkdir),
+            web.post("/api/nas/move", nas_move),
+            web.post("/api/nas/delete", nas_delete),
+            web.get("/api/nas/present", nas_present),
+            web.get("/api/nas/upload", nas_upload),
+            web.post("/api/nas/upload", nas_upload),
+            web.delete("/api/nas/upload", nas_upload),
+            web.post("/api/nas/download", nas_download),
+            web.get("/api/lerobot/external", external_detail_handler),
+            web.post("/api/lerobot/external/rename", external_rename),
+            web.post("/api/lerobot/external/delete", external_delete),
+            web.post("/api/lerobot/external/remove-session", external_remove_session),
             web.delete("/api/sessions/{name}", delete_session),
+            web.post("/api/sessions/{name}/rename", rename_session),
+            web.post("/api/datasets/{name}/rename", rename_dataset),
             web.get("/api/datasets", datasets_list),
             web.get("/api/datasets/{name}", datasets_detail),
             web.post("/api/datasets/{name}/export", datasets_export),
