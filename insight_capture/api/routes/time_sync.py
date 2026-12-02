@@ -18,14 +18,15 @@ def elapsed_ms(started):
     return round((time.monotonic() - started) * 1000)
 
 
-def recovery_hosts(clocks):
-    devices = list(clocks.get("devices", {}).values())
-    failed = [device for device in devices if not device.get("ok")]
-    if not failed:
+def recovery_hosts(clocks, invalid_devices):
+    devices = clocks.get("devices", {})
+    failed = [device for device in devices.values() if not device.get("ok")]
+    if not clocks["ok"] and not failed:
         # Both clocks can pass individually while their combined bound fails.
-        failed = sorted(devices, key=lambda device: device.get("offset_bound_ms", 0), reverse=True)[:2]
+        failed = sorted(devices.values(), key=lambda device: device.get("offset_bound_ms", 0), reverse=True)[:2]
+    failed.extend(device for name, device in devices.items() if name.lower().replace(" ", "_") in invalid_devices)
     hosts = sorted({device["host"] for device in failed if device.get("host")})
-    if not hosts:
+    if not hosts and not clocks["ok"]:
         raise RuntimeError("无法识别需校时的 USB 相机。")
     return hosts
 
@@ -48,7 +49,7 @@ class TimeSyncRoutes:
         resync = body.get("resync_cameras", False)
         if type(resync) is not bool:
             raise ValueError("resync_cameras must be a boolean")
-        recover = body.get("recover_cameras", False)
+        recover = body.get("recover_cameras", resync)
         if type(recover) is not bool or (recover and not resync):
             raise ValueError("recover_cameras requires a camera time check")
         if not resync and self.context.phone_time_sync["state"] == "synced":
@@ -111,15 +112,22 @@ class TimeSyncRoutes:
         started = time.monotonic()
         clocks = await asyncio.to_thread(self._measure_camera_clocks)
         timings["initial_clock_check_ms"] = elapsed_ms(started)
+        pipeline = getattr(self.context.node, "_image_pipeline", None)
+        images = pipeline.clock_status() if pipeline is not None else {"ok": True}
+        invalid_streams = {name for name, image in images.get("devices", {}).items()
+                           if image.get("state") == "invalid"}
+        invalid_devices = {(camera.device_name or camera.name).lower().replace(" ", "_")
+                           for camera in getattr(self.context.node, "cameras", ()) if camera.name in invalid_streams}
+        targets = recovery_hosts(clocks, invalid_devices)
         result = {"state": "synced"}
-        if not clocks["ok"]:
+        if targets:
             started = time.monotonic()
             try:
                 result = await asyncio.to_thread(self._host_sync, {
                     "epoch_s": time.time(),
                     "received_monotonic_s": time.monotonic(),
                     "resync_cameras": True,
-                    "camera_hosts": recovery_hosts(clocks),
+                    "camera_hosts": targets,
                 })
             finally:
                 timings["host_recovery_ms"] = elapsed_ms(started)
@@ -141,8 +149,7 @@ class TimeSyncRoutes:
                 await asyncio.sleep(0.5)
 
         started = time.monotonic()
-        pipeline = getattr(self.context.node, "_image_pipeline", None)
-        deadline = started + 4
+        deadline = started + 12
         while pipeline is not None and not pipeline.clock_status()["ok"]:
             if time.monotonic() >= deadline:
                 timings["image_validation_ms"] = elapsed_ms(started)

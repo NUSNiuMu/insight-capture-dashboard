@@ -1,6 +1,7 @@
 """Real clock steps, sample uncertainty, and work after receipt are distinct."""
 import json
 import struct
+from unittest.mock import Mock
 
 import pytest
 
@@ -66,7 +67,7 @@ def test_actual_wall_clock_step_remains_invalid(monkeypatch, step):
 
 
 @pytest.mark.parametrize('fault', [None, 'wrong_id', 'clock_step'])
-def test_ego_http_clock_probe_validates_and_bounds_fresh_sample(monkeypatch, fault):
+def test_http_clock_probe_validates_and_bounds_fresh_sample(monkeypatch, fault):
     elapsed = [0.0]
     monkeypatch.setattr(clocks.time, 'monotonic', lambda: elapsed[0])
     monkeypatch.setattr(clocks.time, 'time',
@@ -109,10 +110,10 @@ def test_ego_http_clock_probe_validates_and_bounds_fresh_sample(monkeypatch, fau
     monkeypatch.setattr(clocks, 'json_request',
                         lambda *args, **kwargs: pytest.fail('The clock probe must connect before timing'))
     if fault:
-        with pytest.raises(ValueError, match='Invalid EgoHalo|wall clock stepped'):
-            clocks.ego_http_clock_sample('169.254.10.1')
+        with pytest.raises(ValueError, match='Invalid camera|wall clock stepped'):
+            clocks.http_clock_sample('169.254.10.1')
     else:
-        result = clocks.ego_http_clock_sample('169.254.10.1')
+        result = clocks.http_clock_sample('169.254.10.1')
         assert result['offset_ms'] == 1
         assert result['round_trip_ms'] == 4
         assert result['offset_bound_ms'] == 3
@@ -120,28 +121,21 @@ def test_ego_http_clock_probe_validates_and_bounds_fresh_sample(monkeypatch, fau
 
 
 @pytest.mark.parametrize('bound,delay,passing', [(2, 4, True), (9.5, 4, False), (6, 12, False)])
-def test_only_ego_prefers_http_and_keeps_recording_limits(monkeypatch, bound, delay, passing):
+def test_http_wall_clock_keeps_recording_limits(monkeypatch, bound, delay, passing):
     ego, wrist = '169.254.10.1', '169.254.20.1'
     config = {'ego_url': f'http://{ego}:8765', 'max_pairwise_clock_bound_ms': 10, 'ntp_samples': 1,
               'clock_devices': [{'name': 'EgoHalo', 'host': ego}, {'name': 'Wrist', 'host': wrist}]}
 
-    def ntp(host):
-        if host == ego:
-            raise ConnectionRefusedError('no UDP listener')
-        return {'host': host, 'offset_bound_ms': 1, 'round_trip_ms': 1}
-
     def http(host):
-        assert host == ego
-        return {'host': host, 'method': 'HTTP', 'offset_bound_ms': bound, 'round_trip_ms': delay}
+        return {'host': host, 'method': 'HTTP', 'offset_bound_ms': bound if host == ego else 1,
+                'round_trip_ms': delay if host == ego else 1}
 
-    monkeypatch.setattr(clocks, 'ntp_sample', ntp)
-    monkeypatch.setattr(clocks, 'ego_http_clock_sample', http)
+    monkeypatch.setattr(clocks, 'ntp_sample', lambda _: pytest.fail('Valid HTTP samples must skip NTP'))
+    monkeypatch.setattr(clocks, 'http_clock_sample', http)
     report = clocks.measure_clocks(config)
     assert report['ok'] is passing
     assert report['devices']['EgoHalo']['method'] == 'HTTP'
     assert report['devices']['Wrist']['ok']
-    monkeypatch.setattr(clocks, 'ntp_sample', lambda host: ntp(ego))
-    assert not clocks.measure_clocks(config)['devices']['Wrist']['ok']
 
 
 def test_failed_ego_fallback_reports_both_transports(monkeypatch):
@@ -152,14 +146,14 @@ def test_failed_ego_fallback_reports_both_transports(monkeypatch):
         raise ValueError('bad timestamp')
 
     monkeypatch.setattr(clocks, 'ntp_sample', no_ntp)
-    monkeypatch.setattr(clocks, 'ego_http_clock_sample', no_http)
+    monkeypatch.setattr(clocks, 'http_clock_sample', no_http)
     report = clocks.measure_clocks({
         'ego_url': 'http://169.254.10.1:8765', 'ntp_samples': 1,
         'clock_devices': [{'name': 'EgoHalo', 'host': '169.254.10.1'}],
     })
     assert not report['ok']
     assert report['devices']['EgoHalo']['error'] == (
-        'UDP NTP unavailable (no UDP listener); EgoHalo OTA clock probe failed: bad timestamp')
+        'UDP NTP unavailable (no UDP listener); camera HTTP clock probe failed: bad timestamp')
 
 
 @pytest.mark.parametrize('failures,passing', [
@@ -185,10 +179,34 @@ def test_older_ego_without_http_probe_falls_back_to_udp(monkeypatch, failures, p
         raise ValueError('HTTP 404')
 
     monkeypatch.setattr(clocks, 'ntp_sample', ntp)
-    monkeypatch.setattr(clocks, 'ego_http_clock_sample', http)
+    monkeypatch.setattr(clocks, 'http_clock_sample', http)
+    monkeypatch.setattr(clocks, 'json_request', lambda *_, **_kw: {'data': {'synced': True}})
     report = clocks.measure_clocks({
         'ego_url': f'http://{host}:8765', 'ntp_samples': 2,
         'clock_devices': [{'name': 'EgoHalo', 'host': host}],
     })
     assert calls == ['http', 'udp', 'udp']
     assert report['ok'] is passing
+
+
+def test_wrist_wall_clock_detects_drift_hidden_by_ntp(monkeypatch):
+    host = '169.254.20.1'
+    monkeypatch.setattr(clocks, 'http_clock_sample', lambda _: {
+        'host': host, 'offset_ms': -246_000, 'offset_bound_ms': 246_002, 'round_trip_ms': 4,
+    })
+    monkeypatch.setattr(clocks, 'ntp_sample', lambda _: {
+        'host': host, 'offset_ms': -.36, 'offset_bound_ms': 1, 'round_trip_ms': 2,
+    })
+    report = clocks.measure_clocks({'clock_devices': [{'name': 'insight3_b', 'host': host}]})
+    assert not report['ok']
+    assert report['devices']['insight3_b']['offset_ms'] == -246_000
+
+
+def test_legacy_ntp_fallback_rejects_unsynchronized_kernel_clock(monkeypatch):
+    host = '169.254.20.1'
+    monkeypatch.setattr(clocks, 'http_clock_sample', Mock(side_effect=ValueError('HTTP 404')))
+    monkeypatch.setattr(clocks, 'ntp_sample', lambda _: {'host': host, 'offset_bound_ms': 1, 'round_trip_ms': 2})
+    monkeypatch.setattr(clocks, 'json_request', lambda *_, **_kw: {'data': {'synced': False}})
+    report = clocks.measure_clocks({'clock_devices': [{'name': 'insight3_b', 'host': host}]})
+    assert not report['ok']
+    assert report['devices']['insight3_b']['error'] == 'Camera system clock is still converging'

@@ -87,8 +87,8 @@ class PhoneClockTest(unittest.IsolatedAsyncioTestCase):
         self.camera_manager(lambda: clock)
         with mock.patch.object(self.route, "_host_sync") as helper:
             response = await self.route.synchronize(Request(epoch_ms=None, resync_cameras=True))
-            self.assertEqual(response.status, 200)
-            self.assertEqual(json.loads(response.text)["clock"], clock)
+            self.assertEqual(response.status, 202)
+            await self.route._task
             self.assertEqual(self.context.camera_time_sync["state"], "synced")
             self.assertEqual(self.context.phone_time_sync["state"], "idle")
             helper.assert_not_called()
@@ -101,7 +101,7 @@ class PhoneClockTest(unittest.IsolatedAsyncioTestCase):
         image_clock = mock.Mock(side_effect=[{"ok": False}, {"ok": True}])
         self.context.node._image_pipeline = SimpleNamespace(clock_status=image_clock)
         with mock.patch.object(self.route, "_host_sync", return_value={"state": "synced"}) as helper:
-            check = await self.route.synchronize(Request(resync_cameras=True))
+            check = await self.route.synchronize(Request(resync_cameras=True, recover_cameras=False))
             self.assertEqual(check.status, 200)
             self.assertEqual(json.loads(check.text)["state"], "needs_recovery")
             helper.assert_not_called()
@@ -121,6 +121,23 @@ class PhoneClockTest(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(args["epoch_s"], time.time(), delta=1)
             self.assertEqual(measure.call_count, 3)
             self.assertEqual(image_clock.call_count, 2)
+
+    async def test_default_camera_action_recovers_wrist_with_bad_frame_clock(self):
+        clock = {"ok": True, "devices": {"insight3_a": {"ok": True, "host": "169.254.30.1"},
+                                           "insight3_b": {"ok": True, "host": "169.254.20.1"}}}
+        self.camera_manager(lambda: clock)
+        self.context.node.cameras = [SimpleNamespace(name="left_ir", device_name="insight3_b")]
+        image_clock = mock.Mock(side_effect=[
+            {"ok": False, "devices": {"left_ir": {"state": "invalid"}}}, {"ok": True},
+        ])
+        self.context.node._image_pipeline = SimpleNamespace(clock_status=image_clock)
+        with mock.patch.object(self.route, "_host_sync", return_value={"state": "synced"}) as helper:
+            response = await self.route.synchronize(Request(resync_cameras=True))
+            self.assertEqual(response.status, 202)
+            await self.route._task
+        self.assertEqual(self.context.camera_time_sync["state"], "synced")
+        helper.assert_called_once()
+        self.assertEqual(helper.call_args.args[0]["camera_hosts"], ["169.254.20.1"])
 
     async def test_recovery_error_preserves_completed_timings(self):
         self.camera_manager(lambda: {"ok": False, "devices": {"egohalo": {"ok": False, "host": "169.254.10.1"}}})
@@ -285,6 +302,7 @@ def test_usb_display_measurement_keeps_recording_profile_gate():
         return {"host": host, "offset_ms": 0.1, "round_trip_ms": 1.0, "offset_bound_ms": 0.6}
 
     with mock.patch.object(clock_sync, "resolved_cameras", return_value=attached) as discovery, \
+         mock.patch.object(clock_sync, "http_clock_sample", side_effect=TimeoutError), \
          mock.patch.object(clock_sync, "ntp_sample", side_effect=sample), \
          mock.patch.object(clock_sync, "json_request", return_value={"data": {"synced": True}}):
         capture_report = clock_sync.measure_clocks(config)

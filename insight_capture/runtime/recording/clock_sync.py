@@ -13,7 +13,6 @@ import socket
 import struct
 import subprocess
 import time
-from urllib.parse import urlsplit
 
 from insight_capture.runtime.discovery import json_request, resolved_cameras, startup_ready
 
@@ -103,7 +102,7 @@ def ssh_ntp_sample(device):
             "offset_bound_ms": round(abs(offset) + max(0, delay) / 2, 4)}
 
 
-def ego_http_clock_sample(host):
+def http_clock_sample(host):
     """Bracket the OTA service's wall timestamp without changing either clock."""
     host = str(ipaddress.IPv4Address(host))
     measurement_id = secrets.randbits(31)
@@ -117,27 +116,27 @@ def ego_http_clock_sample(host):
                                headers={"Content-Type": "application/json"})
             with connection.getresponse() as response:
                 if response.status != 200:
-                    raise ValueError(f"EgoHalo clock probe returned HTTP {response.status}")
+                    raise ValueError(f"Camera clock probe returned HTTP {response.status}")
                 payload = response.read()
                 received, _, after_receive = _wall_clock_sample()
     except HTTPException as exc:
-        raise ValueError(f"Invalid EgoHalo clock probe response: {exc}") from exc
+        raise ValueError(f"Invalid camera clock probe response: {exc}") from exc
     reply = json.loads(payload)
     server_ns = reply.get("serverTimeNanos") if isinstance(reply, dict) else None
     if (type(server_ns) is not int or not 0 < server_ns < 2**63
             or reply.get("measurementId") != measurement_id
             or reply.get("timestamp") != request["clientTime"]):
-        raise ValueError("Invalid EgoHalo clock probe reply")
+        raise ValueError("Invalid camera clock probe reply")
     wall_elapsed = received - sent
     monotonic_elapsed = after_receive - before_send
     if wall_elapsed < 0 or abs(wall_elapsed - monotonic_elapsed) > CLOCK_SAMPLE_TOLERANCE_SEC:
-        raise ValueError("Jetson wall clock stepped during EgoHalo clock probe")
+        raise ValueError("Jetson wall clock stepped during camera clock probe")
     server = server_ns / 1e9
     offset = server - (sent + wall_elapsed / 2)
     delay = max(wall_elapsed, monotonic_elapsed)
     return {
         "host": host, "checked_at_epoch_s": received,
-        "method": "EgoHalo OTA HTTP wall clock; device minus Jetson",
+        "method": "Camera HTTP wall clock; device minus Jetson",
         "offset_ms": round(offset * 1000, 4), "round_trip_ms": round(delay * 1000, 4),
         "offset_bound_ms": round((abs(offset) + delay / 2) * 1000, 4),
     }
@@ -150,7 +149,6 @@ def measure_clocks(config: dict, *, include_usb_devices=False) -> dict:
     peers = resolved_cameras() if config.get('discover_usb') else None
     limit = float(config.get("max_clock_bound_ms", 10))
     rtt_limit = float(config.get("max_ntp_rtt_ms", 10))
-    ego_host = urlsplit(config["ego_url"]).hostname if config.get("ego_url") else None
     ntp_samples = int(config.get("ntp_samples", 3))
 
     def measure(device):
@@ -162,19 +160,18 @@ def measure_clocks(config: dict, *, include_usb_devices=False) -> dict:
             device.update(host=matches[0]['host'], ntp_server=matches[0]['address'])
         samples, errors = [], []
         ssh_ntp = device.get("method") == "ssh_ntpdate"
-        use_ego_http = ego_host is not None and ego_host == device["host"] and not ssh_ntp
         http_errors = []
-        if use_ego_http:
-            # The client-only EgoHalo exposes its actual wall clock over OTA.
-            # Try that first instead of waiting for unanswered UDP 123 probes.
+        if not ssh_ntp:
+            # A camera's NTP server can report corrected time before its kernel clock catches up.
             for _ in range(ntp_samples):
                 try:
-                    samples.append(ego_http_clock_sample(ego_host))
+                    samples.append(http_clock_sample(device["host"]))
                 except (OSError, ValueError) as exc:
                     http_errors.append(str(exc))
                     # Older firmware without the endpoint can fall back to UDP.
                     if not samples:
                         break
+        udp_fallback = not ssh_ntp and not samples
         if not samples:
             for _ in range(1 if ssh_ntp else ntp_samples):
                 try:
@@ -184,21 +181,22 @@ def measure_clocks(config: dict, *, include_usb_devices=False) -> dict:
         if not samples:
             error = "; ".join(dict.fromkeys(map(str, errors)))
             if http_errors:
-                error = f"UDP NTP unavailable ({error}); EgoHalo OTA clock probe failed: {http_errors[-1]}"
+                error = f"UDP NTP unavailable ({error}); camera HTTP clock probe failed: {http_errors[-1]}"
             return device["name"], {"ok": False, "host": device["host"], "error": error}
         best = min(samples, key=lambda sample: sample["round_trip_ms"])
-        if config.get('continuous_camera_clock'):
+        if udp_fallback or config.get('continuous_camera_clock'):
             # chronyd serves its corrected estimate, which can differ from the
             # camera wall clock while slewing. Never accept NTP alone as proof.
             try:
-                sync = json_request(f"http://{device['host']}/api/time-sync-setting")['data']
+                sync = json_request(f"http://{device['host']}/api/time-sync-setting", timeout=0.5)['data']
                 if not sync.get('synced'):
                     return device['name'], {**best, 'ok': False, 'error': 'Camera system clock is still converging'}
             except Exception as exc:
                 return device['name'], {**best, 'ok': False, 'error': str(exc)}
-            best['system_clock_correction_bound_ms'] = 5.0
-            best['offset_bound_ms'] = round(best['offset_bound_ms'] + 5.0, 4)
-            best.setdefault('method', 'UDP NTP estimate plus verified system correction below 5 ms')
+            if udp_fallback:
+                best['system_clock_correction_bound_ms'] = 5.0
+                best['offset_bound_ms'] = round(best['offset_bound_ms'] + 5.0, 4)
+                best['method'] = 'UDP NTP estimate plus verified system correction below 5 ms'
         best.update(ok=best["offset_bound_ms"] <= float(device.get("max_clock_bound_ms", limit))
                     and best["round_trip_ms"] <= float(device.get("max_ntp_rtt_ms", rtt_limit)))
         return device["name"], best
