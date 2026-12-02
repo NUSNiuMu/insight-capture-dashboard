@@ -113,9 +113,14 @@ class ScoringManager:
                     "--topic", topic,
                     "--json", str(output_json),
                 ]
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=300, env=os.environ.copy()
-                )
+                try:
+                    proc = subprocess.run(
+                        cmd, capture_output=True, text=True, timeout=300, env=os.environ.copy()
+                    )
+                except subprocess.TimeoutExpired:
+                    # One slow topic must not discard the scores already computed.
+                    cameras.append({"topic": topic, "error": "scoring timed out after 300s"})
+                    continue
                 if proc.returncode != 0:
                     cameras.append({
                         "topic": topic,
@@ -126,6 +131,13 @@ class ScoringManager:
                 with output_json.open(encoding="utf-8") as fh:
                     data = json.load(fh)
                 cameras.append(data)
+
+            if all("error" in entry for entry in cameras):
+                # Keep any earlier successful summary instead of overwriting it
+                # with a file that contains only errors.
+                raise RuntimeError("; ".join(
+                    f"{entry['topic']}: {entry['error']}" for entry in cameras
+                ))
 
             summary = {"cameras": cameras}
             summary_json = scores_dir / f"{job.result_id}.json"

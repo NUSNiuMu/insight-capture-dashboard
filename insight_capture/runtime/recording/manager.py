@@ -766,7 +766,11 @@ class RecordingManager:
             network_snapshot_start = self._network_snapshot_start
             network_snapshot_end = capture_network_snapshot()
             self._image_writer_active = False
-            if not processes and not image_writer_active and not prior_exit_codes:
+            # Exit codes outlive a successful publish until the next start, so
+            # they only mean "unfinished recorder" while a staging dir remains.
+            if not processes and not image_writer_active and (
+                not prior_exit_codes or staging_dir is None
+            ):
                 return self._status_unlocked()
             self.merge_state = "finalizing"
 
@@ -927,7 +931,16 @@ class RecordingManager:
             )
         manifest = dict(self._recording_manifest or {})
         if getattr(self, "clock_monitor", None):
-            manifest["clock_stop"] = self.clock_monitor.measure()
+            # The stop-time clock check is metadata; a stale USB discovery
+            # snapshot or an unreachable camera must not strand a verified bag
+            # in _staging.
+            try:
+                manifest["clock_stop"] = self.clock_monitor.measure()
+            except Exception as exc:  # noqa: BLE001
+                self._output_lines.append(f"[clock] WARNING: stop-time clock measurement failed: {exc}")
+                manifest["clock_stop"] = {
+                    "ok": False, "error": str(exc), "checked_at_epoch_s": time.time(),
+                }
         manifest.update({
             "message_count": int(info.get("message_count", 0) or 0),
             "topic_count": len(info.get("topics_with_message_count") or []),

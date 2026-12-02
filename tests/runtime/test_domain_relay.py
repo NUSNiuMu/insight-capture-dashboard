@@ -10,20 +10,23 @@ from insight_capture.runtime.discovery import CameraLink
 from insight_capture.runtime.ros import domain_relay
 
 
-@pytest.mark.parametrize(('indices', 'carrier_counts'), [
-    ((3, 3, 7), (1, 1, 1)),
-    ((3, 3, 3), (1, 1, 2)),
+@pytest.mark.parametrize(('indices', 'carrier_counts', 'discovery_gap'), [
+    ((3, 3, 7), (1, 1, 1), False),
+    ((3, 3, 3), (1, 1, 2), False),
+    ((3, 3, 3), (1, 1, 1), True),
 ])
-def test_same_address_after_usb_link_recovery_restarts_relay(
-    tmp_path, monkeypatch, capsys, indices, carrier_counts
+def test_relay_tracks_usb_link_identity_across_scans(
+    tmp_path, monkeypatch, capsys, indices, carrier_counts, discovery_gap
 ):
-    address = '169.254.10.2'
+    configured = '169.254.10.2'
+    address = '169.254.10.3' if discovery_gap else configured
+    name = 'enx020000000a01'
     config = tmp_path / 'cameras.json'
     config.write_text(json.dumps({
         'ros_domain_id': 20,
-        'cameras': [{'ros_domain_id': 0, 'relay_host_address': address}],
+        'cameras': [{'namespace': 'egohalo', 'ros_domain_id': 0, 'relay_host_address': configured}],
     }))
-    links = iter([{CameraLink('enx020000000a01', index, address)} for index in indices])
+    links = iter([{CameraLink(name, index, address)} for index in indices])
     counts = iter(carrier_counts)
     monkeypatch.setattr(domain_relay, 'camera_link_generations',
                         lambda links: frozenset((link, next(counts)) for link in links))
@@ -36,6 +39,9 @@ def test_same_address_after_usb_link_recovery_restarts_relay(
             raise KeyboardInterrupt
 
     monkeypatch.setattr(domain_relay, 'camera_links', camera_links)
+    peer = dict(namespace='egohalo', name=name, index=indices[0], address=address)
+    scans = iter([[peer], [], [peer]]) if discovery_gap else iter([[], [], []])
+    monkeypatch.setattr(domain_relay, 'resolved_cameras', lambda: next(scans))
     monkeypatch.setattr(domain_relay.time, 'sleep', lambda _: None)
     monkeypatch.setattr(domain_relay.signal, 'signal', lambda *_: None)
     monkeypatch.setattr('sys.argv', ['domain_relay', '--config', str(config)])
@@ -62,8 +68,12 @@ def test_same_address_after_usb_link_recovery_restarts_relay(
 
     monkeypatch.setattr(domain_relay.multiprocessing, 'get_context', lambda _: SimpleNamespace(Process=Worker))
     domain_relay.main()
-    assert lifecycle == ['start', 'terminate', 'start', 'terminate']
-    assert 'USB link changed; relay disposed' in capsys.readouterr().out
+    if discovery_gap:
+        assert lifecycle == ['start', 'terminate']
+        assert 'relay disposed' not in capsys.readouterr().out
+    else:
+        assert lifecycle == ['start', 'terminate', 'start', 'terminate']
+        assert 'USB link changed; relay disposed' in capsys.readouterr().out
 
 
 def test_camera_input_renews_after_carrier_recovers_on_same_interface(monkeypatch):
@@ -101,7 +111,8 @@ def test_relay_accepts_new_verified_lease_before_configuration_is_rewritten(monk
     monkeypatch.setattr(domain_relay, "resolved_cameras", lambda: [camera])
     monkeypatch.setattr(domain_relay, "camera_link_generations", frozenset)
 
-    assert domain_relay._active_sources(cameras) == {0: frozenset({renewed})}
+    verified = {}
+    assert domain_relay._active_sources(cameras, verified) == {0: frozenset({renewed})}
 
     camera["namespace"] = "insight3_a"
-    assert domain_relay._active_sources(cameras) == {}
+    assert domain_relay._active_sources(cameras, verified) == {}

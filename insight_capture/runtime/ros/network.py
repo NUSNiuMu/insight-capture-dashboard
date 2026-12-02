@@ -10,13 +10,14 @@ import socket
 import struct
 import tempfile
 import xml.etree.ElementTree as ET
-from insight_capture.runtime.discovery import CameraLink, camera_links, resolved_cameras
+from insight_capture.runtime.discovery import CameraLink, camera_links, resolved_cameras, retain_verified_links
 from insight_capture.core.paths import PROJECT_ROOT
 
 _dynamic_profile = None
 _dynamic_excluded = frozenset()
 _dynamic_namespaces = None
 _dynamic_relay_addresses = {}
+_verified_relay_links = {}
 _transport_library = None
 
 
@@ -37,21 +38,26 @@ def local_ipv4_addresses():
 
 
 def camera_transport_links():
+    global _verified_relay_links
     if _dynamic_namespaces is None:
         return camera_links()
     try:
         cameras = resolved_cameras()
     except (OSError, ValueError, KeyError):
         cameras = []
-    links = {CameraLink(camera["name"], camera["index"], camera["address"])
-             for camera in cameras if camera["namespace"] in _dynamic_namespaces}
-    seen_names = {camera["namespace"] for camera in cameras}
-    seen_addresses = {camera["address"] for camera in cameras}
+    discovered = {camera["namespace"]: CameraLink(camera["name"], camera["index"], camera["address"])
+                  for camera in cameras}
+    links = {link for name, link in discovered.items() if name in _dynamic_namespaces}
+    if not _dynamic_relay_addresses:
+        return links
+    live = camera_links()
+    _verified_relay_links = retain_verified_links(discovered, live, _verified_relay_links, _dynamic_relay_addresses)
+    links.update(_verified_relay_links.values())
+    seen_addresses = {link.address for link in discovered.values()}
     # The configured relay can still be live while its camera HTTP probe is unavailable.
     relay_addresses = {address for namespace, address in _dynamic_relay_addresses.items()
-                       if namespace not in seen_names and address not in seen_addresses}
-    if relay_addresses:
-        links.update(link for link in camera_links() if link.address in relay_addresses)
+                       if namespace not in _verified_relay_links and address not in seen_addresses}
+    links.update(link for link in live if link.address in relay_addresses)
     return links
 
 
@@ -74,11 +80,12 @@ def configure_ros_network(config, *, include_relay_links=False):
         return None
 
     if dynamic:
-        global _dynamic_profile, _dynamic_excluded, _dynamic_namespaces, _dynamic_relay_addresses
+        global _dynamic_profile, _dynamic_excluded, _dynamic_namespaces, _dynamic_relay_addresses, _verified_relay_links
         domain = int(config.get("ros_domain_id", 0))
         cameras = [camera for camera in config.get("cameras", []) if camera.get("enabled", True)]
         _dynamic_namespaces = None
         _dynamic_relay_addresses = {}
+        _verified_relay_links = {}
         if any(int(camera.get("ros_domain_id", domain)) != domain for camera in cameras):
             if include_relay_links:
                 _dynamic_relay_addresses = {

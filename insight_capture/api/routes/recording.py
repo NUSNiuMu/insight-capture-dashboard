@@ -528,7 +528,13 @@ class RecordingRoutes:
         if not bag_name:
             return web.json_response({"error": "bag_name is required"}, status=400)
         topic = str(body.get("topic", "")).strip()
-        started = self.context.scoring_manager.run(bag_name, topic)
+        try:
+            # Resolving a bag walks every storage root, so keep it off the event loop.
+            started = await asyncio.to_thread(self.context.scoring_manager.run, bag_name, topic)
+        except FileNotFoundError:
+            return web.json_response({"error": "Bag not found."}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         if not started:
             return web.json_response({"error": "A scoring job is already running."}, status=409)
         return web.json_response({"status": "started", "bag_name": bag_name})

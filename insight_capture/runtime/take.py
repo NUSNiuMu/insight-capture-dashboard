@@ -82,7 +82,38 @@ class SessionTakeStore:
         self.root = self.sessions_root
         self.takes_root = self.sessions_root / "takes"
         self.operator = str((config or {}).get("operator") or "unknown")
+        self._reconcile_interrupted_takes()
         self._restore_task_session()
+
+    def _reconcile_interrupted_takes(self) -> None:
+        """Close Takes whose recording died with the previous process.
+
+        Nothing in this process can finish a Take left starting/recording/
+        finalizing by a crash or power loss, and such a Take blocks changing,
+        ending and deleting its task. Mark it failed, keeping bag_path so the
+        orphan-recovery copy can still be linked to it. Distributed Takes are
+        skipped: their coordinator resumes its own saved session on startup.
+        """
+        reason = "采集进程在录制过程中中断（崩溃或断电），录制未正常结束。"
+        for takes_root in sorted(self.sessions_root.glob("*/takes")):
+            for path in self._take_paths(takes_root):
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                state = payload.get("state") if isinstance(payload, dict) else None
+                if state not in {"starting", "recording", "finalizing"} or payload.get("distributed"):
+                    continue
+                payload.update({
+                    "state": "start_failed" if state == "starting" else "finalization_failed",
+                    "end_epoch_s": payload.get("end_epoch_s") or time.time(),
+                    "quick_qc": {"state": "fail", "reasons": [reason],
+                                 "image_header_audit": None, "network_audit": None},
+                })
+                try:
+                    self._write_json(path, payload)
+                except OSError:
+                    continue
 
     def _configure_task_session(self, task: CaptureTask, session_id: str) -> None:
         self._active = True
@@ -554,6 +585,10 @@ class SessionTakeStore:
             payload = self.current()
             if payload is None:
                 return None
+            if payload.get("state") in {"complete", "finalization_failed", "start_failed"}:
+                # Already settled: an extra stop request must not turn a failed
+                # Take into a passing one using the idle recorder's status.
+                return payload
             return self._complete(payload, recording_status, self._path(payload["take_id"]))
 
     def complete_distributed(self, recording_status: Dict) -> Optional[Dict]:

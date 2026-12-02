@@ -9,20 +9,29 @@ import multiprocessing
 from pathlib import Path
 
 from insight_capture.core.config import dashboard_streams, enabled_cameras
-from insight_capture.runtime.discovery import camera_link_generations, camera_links, resolved_cameras
+from insight_capture.runtime.discovery import (
+    CameraLink, camera_link_generations, camera_links, resolved_cameras, retain_verified_links,
+)
 from insight_capture.runtime.ros.network import local_ipv4_addresses
 
 
-def _active_sources(groups):
+def _active_sources(groups, verified_links):
     addresses = local_ipv4_addresses()
     links = camera_links()
     try:
-        discovered = {peer["namespace"]: peer["address"] for peer in resolved_cameras()}
+        discovered = {peer["namespace"]: CameraLink(peer["name"], peer["index"], peer["address"])
+                      for peer in resolved_cameras()}
     except (OSError, ValueError, KeyError):
         discovered = {}
+    namespaces = {camera.get("namespace") for cameras in groups.values() for camera in cameras
+                  if camera.get("relay_host_address")}
+    retained = retain_verified_links(discovered, links, verified_links, namespaces)
+    verified_links.clear()
+    verified_links.update(retained)
+    addresses_by_namespace = {name: link.address for name, link in retained.items()}
     active = {}
     for source, cameras in groups.items():
-        required = {discovered.get(camera.get("namespace"), camera["relay_host_address"])
+        required = {addresses_by_namespace.get(camera.get("namespace"), camera["relay_host_address"])
                     for camera in cameras if camera.get("relay_host_address")}
         if required <= addresses:
             active[source] = camera_link_generations(link for link in links if link.address in required)
@@ -156,6 +165,7 @@ def main():
     # Do not fork an initialized DDS runtime; children construct their own contexts.
     context = multiprocessing.get_context("spawn")
     workers = {}
+    verified_links = {}
     if not groups:
         return
     for source, cameras in groups.items():
@@ -165,7 +175,7 @@ def main():
                   "verified discovery takes precedence", flush=True)
     try:
         while True:
-            active = _active_sources(groups)
+            active = _active_sources(groups, verified_links)
             for source, (worker, links) in list(workers.items()):
                 if active.get(source) == links:
                     if worker.exitcode is not None:

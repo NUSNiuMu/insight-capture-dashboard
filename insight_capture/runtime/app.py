@@ -170,9 +170,10 @@ def main() -> None:
         **services.dashboard_dependencies(),
     )
     server = WebDashboardServer(context, args.host, args.port)
-    server.start()
 
     try:
+        # Inside the try so a failed bind still shuts the node down cleanly.
+        server.start()
         while rclpy.ok():
             time.sleep(0.5)
     except KeyboardInterrupt:

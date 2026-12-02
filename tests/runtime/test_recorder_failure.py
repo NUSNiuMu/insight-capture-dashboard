@@ -168,3 +168,68 @@ def test_low_but_nonzero_disk_space_does_not_force_stop(tmp_path, monkeypatch):
         assert manager.status()["recording"]
     finally:
         process.kill();process.wait(timeout=3)
+
+
+def test_repeated_stop_after_a_saved_recording_keeps_the_saved_state(tmp_path, monkeypatch):
+    from insight_capture.runtime.recording import manager as module
+    monkeypatch.setattr(module, "capture_network_snapshot", lambda: None)
+    manager = RecordingManager({}, 20, tmp_path / "bags", 1024, ["/camera"],
+        stop_image_recording=lambda: {}, preview_control=SimpleNamespace(pause=Mock(), resume=Mock()))
+    # State left behind by a successful stop: exit codes survive until the next start.
+    manager.merge_state = "saved"
+    manager.output_path = str(manager.rosbag_root / "bag")
+    manager._process_exit_codes = {"single": 0}
+    manager._staging_dir = None
+    manager._recording_manifest = {}
+    manager.stop()
+    manager.stop()
+    assert manager.merge_state == "saved" and manager.merge_error is None
+
+
+def _store(root):
+    return SessionTakeStore(root, task_catalog=CaptureTaskCatalog(
+        [CaptureTask("qa", "QA", "Take test", "capture")], default_task_id="qa"))
+
+
+def test_take_left_recording_by_a_dead_process_is_closed_on_startup(tmp_path):
+    store = _store(tmp_path / "results")
+    take = store.reserve_take()
+    store.mark_recording(str(tmp_path / "bags" / take["bag_name"]))
+    assert store.current()["state"] == "recording"
+    with pytest.raises(RuntimeError, match="take is active|active"):
+        store.end_task()
+
+    restarted = _store(tmp_path / "results")
+    current = restarted.current()
+    assert current["state"] == "finalization_failed"
+    assert current["quick_qc"]["state"] == "fail"
+    assert current["bag_path"] == str(tmp_path / "bags" / take["bag_name"])
+    restarted.end_task()
+
+
+def test_take_left_starting_is_marked_start_failed_and_distributed_takes_are_left_alone(tmp_path):
+    store = _store(tmp_path / "results")
+    first = store.reserve_take()
+    payload = store._read(first["take_id"])
+    store._write_json(store._path(first["take_id"]), {**payload, "state": "starting"})
+    # A distributed Take resumes through its own coordinator, so it must stay as written.
+    store._write_json(store._path(2), {
+        **payload, "take_id": 2, "state": "recording", "distributed": {"session_id": "s1"},
+    })
+
+    restarted = _store(tmp_path / "results")
+    assert restarted._read(first["take_id"])["state"] == "start_failed"
+    assert restarted._read(2)["state"] == "recording"
+
+
+def test_extra_stop_cannot_turn_a_failed_take_into_a_passing_one(tmp_path):
+    store = _store(tmp_path / "results")
+    take = store.reserve_take()
+    store.mark_recording(str(tmp_path / "bags" / take["bag_name"]))
+    store.complete_current({"merge_state": "error", "merge_error": "writer died"})
+    assert store.current()["state"] == "finalization_failed"
+
+    result = store.complete_current({"merge_state": "idle"})
+    assert result["state"] == "finalization_failed"
+    assert store.current()["state"] == "finalization_failed"
+    assert store.current()["quick_qc"]["state"] == "fail"

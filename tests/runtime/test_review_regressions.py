@@ -1,6 +1,7 @@
 """Ordinary catalog, lifecycle and persistence regressions from the code review."""
 import asyncio
 import json
+import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -293,3 +294,98 @@ def test_raw_capture_still_reports_device_vio_outage(tmp_path, monkeypatch):
         node.camera_input_times['head_stream'].append(now)
         qc.poll()
     assert [event['code'] for event in events] == ['vio_stale:insight9_a']
+
+
+def _scoring_manager(tmp_path, monkeypatch, run):
+    from insight_capture.services import scoring
+    bag = tmp_path / 'bag'
+    bag.mkdir()
+    manager = scoring.ScoringManager(tmp_path, tmp_path / 'results', bag_resolver=lambda _: bag)
+    monkeypatch.setattr(scoring.threading, 'Thread', lambda **kwargs: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(scoring.subprocess, 'run', run)
+    return scoring, manager
+
+
+def test_scoring_where_every_topic_fails_is_an_error_and_keeps_the_old_summary(tmp_path, monkeypatch):
+    scoring, manager = _scoring_manager(tmp_path, monkeypatch, lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout='', stderr='scorer crashed'))
+    assert manager.run('bag', '/dummy/cov')
+    summary = tmp_path / 'results/scores' / f'{manager._current_job.result_id}.json'
+    summary.parent.mkdir(parents=True)
+    summary.write_text('{"cameras": [{"topic": "/earlier"}]}')
+    manager._worker(manager._current_job)
+    assert manager.status['status'] == 'error' and 'scorer crashed' in manager.status['error']
+    assert json.loads(summary.read_text()) == {'cameras': [{'topic': '/earlier'}]}
+
+
+def test_scoring_timeout_on_one_topic_keeps_the_other_scores(tmp_path, monkeypatch):
+    def score(command, **kwargs):
+        if command[command.index('--topic') + 1] == '/slow':
+            raise subprocess.TimeoutExpired(command, 300)
+        Path(command[-1]).write_text(json.dumps({'topic': '/fast'}))
+        return SimpleNamespace(returncode=0)
+    scoring, manager = _scoring_manager(tmp_path, monkeypatch, score)
+    monkeypatch.setattr(manager, '_find_cov_topics', lambda _: ['/slow', '/fast'])
+    assert manager.run('bag')
+    manager._worker(manager._current_job)
+    assert manager.status['status'] == 'done'
+    assert [entry['topic'] for entry in manager.status['result']['cameras']] == ['/slow', '/fast']
+    assert 'error' in manager.status['result']['cameras'][0]
+
+
+@pytest.mark.parametrize('failure', [subprocess.CalledProcessError(1, 'chronyc'), FileNotFoundError('chronyc')])
+def test_chrony_acl_change_failure_is_reported_not_raised(monkeypatch, failure):
+    from insight_capture.runtime import discovery
+    def run(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(discovery.subprocess, 'run', run)
+    assert discovery._chronyc('deny', '169.254.10.2') is False
+    monkeypatch.setattr(discovery.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+    assert discovery._chronyc('allow', '169.254.10.2') is True
+
+
+def test_scoring_run_reports_a_missing_bag_as_404(tmp_path):
+    class Scoring:
+        def run(self, bag_name, topic):
+            raise FileNotFoundError(bag_name)
+    async def body():
+        return {'bag_name': 'gone'}
+    request = SimpleNamespace(can_read_body=True, json=body)
+    routes = RecordingRoutes(SimpleNamespace(scoring_manager=Scoring(), take_store=None))
+    response = asyncio.run(routes._handle_scoring_run(request))
+    assert response.status == 404
+
+
+def test_web_server_start_fails_loudly_when_the_port_is_taken(monkeypatch):
+    import socket
+    from aiohttp import web
+    from insight_capture.api import server as server_module
+    monkeypatch.setattr(server_module, 'create_app', lambda context: web.Application())
+    with socket.socket() as taken:
+        taken.bind(('127.0.0.1', 0))
+        taken.listen()
+        dashboard = server_module.WebDashboardServer(SimpleNamespace(), '127.0.0.1', taken.getsockname()[1])
+        with pytest.raises(RuntimeError, match='failed to start'):
+            dashboard.start()
+        dashboard.stop()
+
+
+def test_gstreamer_probe_does_not_mark_timeouts_as_complete_or_cache_them(monkeypatch):
+    from insight_capture.api.routes import cameras
+    monkeypatch.setattr(cameras.shutil, 'which', lambda name: '/usr/bin/gst-inspect-1.0')
+    def inspect(command, **kwargs):
+        if command[-1] == 'nvjpegenc':
+            raise subprocess.TimeoutExpired(command, 2.0)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(cameras.subprocess, 'run', inspect)
+    elements, complete = cameras.CameraRoutes._probe_gstreamer_elements(['webrtcbin', 'nvjpegenc'])
+    assert elements == {'webrtcbin': True, 'nvjpegenc': False} and complete is False
+
+    context = SimpleNamespace(_image_capabilities_cache=None)
+    routes = cameras.CameraRoutes(context)
+    monkeypatch.setattr(routes, '_build_image_capabilities', lambda elements: {'elements': elements})
+    asyncio.run(routes._handle_image_capabilities(None))
+    assert context._image_capabilities_cache is None
+    monkeypatch.setattr(cameras.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+    asyncio.run(routes._handle_image_capabilities(None))
+    assert context._image_capabilities_cache is not None
