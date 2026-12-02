@@ -74,6 +74,25 @@ def test_raw_capture_does_not_require_global_localization(tmp_path):
     assert not any(event['code'].startswith('localization:') for event in events)
 
 
+def test_qc_monitors_the_configured_insight1_global_poses(tmp_path):
+    events = []
+    manager = SimpleNamespace(is_recording=lambda: True, rosbag_root=tmp_path,
+        status=lambda: {'recording_mode': 'capture', 'output_path': 'dummy'})
+    wrists = ('insight1_a', 'insight1_b')
+    poses = [SimpleNamespace(name=name, topic=f'/insight_global/{name}/pose') for name in wrists]
+    node = SimpleNamespace(cameras=[], poses=poses, build_mapping_payload=lambda: {'statuses': {
+        'insight9': {'online': True}, 'insight1_a': {'online': True, 'localized': True},
+        'insight1_b': {'online': True, 'localized': False},
+    }})
+    qc = ActiveQcMonitor(node, manager, SimpleNamespace(add_anomaly=events.append), {'minimum_free_gb': 0})
+    for stamp in (10, 20):
+        with patch('insight_capture.runtime.anomaly.time.monotonic', return_value=stamp):
+            qc.poll()
+    assert [event['code'] for event in events if event['code'].startswith('localization:')] == [
+        'localization:insight1_b',
+    ]
+
+
 def test_cancelled_stop_keeps_transition_until_finalized():
     async def scenario():
         entered, release = threading.Event(), threading.Event()

@@ -100,6 +100,25 @@ def migrate(root: Path, templates: Path) -> dict:
             if not transport:
                 transport['camera_usb_only'] = True
             write(config / 'cameras.json', cameras)
+    if selected_profile == "jetson-nx-egohalo-insight1" and cameras.get("ros_domain_id") == 0:
+        dual = read(templates / "devices" / selected_profile / "cameras.json", {})
+        wrists = {camera["name"]: camera for camera in dual.get("cameras", [])
+                  if camera.get("wrist_fisheye_vio")}
+        for camera in cameras["cameras"]:
+            wrist = wrists.get(camera.get("name"))
+            streams = camera.get("dashboard_streams", [])
+            if (wrist is None or camera.get("namespace") != wrist["namespace"]
+                    or camera.get("dashboard_pose_stream") or "wrist_fisheye_vio" in camera
+                    or not streams or streams[0].get("type") != "compressed"
+                    or not streams[0].get("camera_info_topic")):
+                continue
+            for key in ("wrist_fisheye_vio", "dashboard_pose_stream", "dashboard_cov_stream"):
+                camera[key] = wrist[key]
+            status = wrist["dashboard_pose_stream"].removesuffix("/pose") + "/status"
+            topics = camera.setdefault("record_topics", [])
+            if status not in topics:
+                topics.append(status)
+        write(config / "cameras.json", cameras)
     if profile == 'jetson-nx' and cameras.get('clock_sync', {}).get('enabled'):
         cameras['ros_transport'] = {'camera_usb_only': True}
         clocks = cameras['clock_sync']

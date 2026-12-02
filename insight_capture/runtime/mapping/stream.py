@@ -56,10 +56,15 @@ class MappingStream:
             "event_callbacks": self.owner.subscription_event_callbacks,
         }
         for pose in self.owner.poses:
-            if getattr(pose, "visual_only", False) and pose.topic:
-                self.status_topics[pose.name] = pose.topic.removesuffix("/pose") + "/status"
-                self._statuses[pose.name] = {"state": "unavailable"}
-                self._last_received[pose.name] = 0.
+            if pose.topic.startswith("/insight_global/") and pose.topic.endswith("/pose"):
+                name = pose.topic.split("/")[-2]
+            elif getattr(pose, "visual_only", False) and pose.topic:
+                name = pose.name
+            else:
+                continue
+            self.status_topics[name] = pose.topic.removesuffix("/pose") + "/status"
+            self._statuses.setdefault(name, {"state": "unavailable"})
+            self._last_received.setdefault(name, 0.)
         for name, topic in self.status_topics.items():
             self._subscriptions.append(
                 self.owner.create_subscription(

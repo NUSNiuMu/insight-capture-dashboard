@@ -144,7 +144,10 @@ class ActiveQcMonitor:
                 mapping = self.node.build_mapping_payload()
                 statuses = mapping.get("statuses") if isinstance(mapping, dict) else {}
                 statuses = statuses if isinstance(statuses, dict) else {}
-                for name in ("insight9", "insight3_a", "insight3_b"):
+                wrists = (pose.name for pose in getattr(self.node, "poses", ())
+                          if getattr(pose, "topic", "").startswith("/insight_global/")
+                          and not getattr(pose, "visual_only", False))
+                for name in ("insight9", *wrists):
                     mapping_status = (
                         statuses.get(name)
                         if isinstance(statuses.get(name), dict)
@@ -154,7 +157,7 @@ class ActiveQcMonitor:
                         not mapping_status.get("online")
                         or mapping_status.get("state") == "error"
                     )
-                    if name.startswith("insight3"):
+                    if name != "insight9":
                         broken = broken or not mapping_status.get("localized")
                     self._observe(
                         f"localization:{name}", broken,

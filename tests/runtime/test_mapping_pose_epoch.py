@@ -52,6 +52,26 @@ def point(node, name="head", *, stamp=11, x=12., live=True):
 def xs(node, name="head"):
     return [p[0] for p in node.raw_traces[name]]
 
+
+def test_mapping_stream_subscribes_to_both_insight1_statuses(display):
+    pytest.importorskip("rclpy")
+    node = display
+    for name, role in (("insight1_a", "right_hand"), ("insight1_b", "left_hand")):
+        node.poses.append(PoseSpec(name, f"/insight_global/{name}/pose", role,
+                                   None, 1., (0., 0., 0.), (0., 0., 0.)))
+    node.ros_callback_group = node.subscription_event_callbacks = None
+    node.dashboard_subscriptions = []
+    subscriptions = {}
+    node.create_subscription = lambda _msg, topic, callback, *args, **kwargs: subscriptions.update({topic: callback})
+    node.create_client = lambda *args, **kwargs: None
+    node.get_logger = lambda: S(info=lambda *args: None)
+
+    node.stream.start()
+    for name in ("insight1_a", "insight1_b"):
+        subscriptions[f"/insight_global/{name}/status"](S(data='{"state":"tracking","localized":true}'))
+        assert node.stream.snapshot()["statuses"][name] == {"state": "tracking", "localized": True, "online": True}
+
+
 @pytest.mark.parametrize("session,generation", [("A",2),("B",1)])
 def test_new_world_clears_common_traces_but_preserves_independent_vio(display, session, generation):
     node = display

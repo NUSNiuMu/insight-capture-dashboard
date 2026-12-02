@@ -116,6 +116,34 @@ def test_dual_insight1_domain_zero_profile_survives_release_migration(tmp_path):
     assert images <= set(build_default_topics(settings))
 
 
+def test_release_enables_insight1_localization_on_the_installed_domain_zero_profile(tmp_path):
+    profile = profiles.DUAL_INSIGHT1
+    templates = profiles.ROOT / "config"
+    config = tmp_path / "config"
+    shutil.copytree(templates / "devices" / profile, config)
+    (config / ".device").write_text(profile + "\n")
+    path = config / "cameras.json"
+    settings = profiles.read_json(path)
+    wrists = [camera for camera in settings["cameras"] if camera.get("wrist_fisheye_vio")]
+    for camera in wrists:
+        camera.pop("wrist_fisheye_vio")
+        camera.pop("dashboard_cov_stream")
+        camera["dashboard_pose_stream"] = ""
+        camera["record_topics"].remove(f"/insight_global/{camera['name']}/status")
+    settings["distributed_recording"]["clock_devices"][1]["host"] = "169.254.50.1"
+    profiles.write_json(path, settings)
+
+    assert "config/cameras.json" in migrate(tmp_path, templates)["changed"]
+    migrated = profiles.read_json(path)
+    assert migrated["distributed_recording"] == settings["distributed_recording"]
+    topics = set(build_default_topics(migrated))
+    for camera in migrated["cameras"][:2]:
+        assert camera["wrist_fisheye_vio"]
+        assert {f"/insight_global/{camera['name']}/{kind}" for kind in ("pose", "status")} <= topics
+        assert f"/{camera['name']}/camera/vio_image_cov" not in topics
+    assert "config/cameras.json" not in migrate(tmp_path, templates)["changed"]
+
+
 def test_dual_insight1_domain_zero_uses_template_without_cross_domain_topics(config, monkeypatch):
     peers = network("egohalo", *profiles.INSIGHT1_WRISTS)
     peers[1]["ros_domain_id"] = 0
@@ -127,6 +155,7 @@ def test_dual_insight1_domain_zero_uses_template_without_cross_domain_topics(con
 
     settings = profiles.pending_settings(config, candidate, 8765)
     assert settings["ros_domain_id"] == 0
+    assert {camera["name"] for camera in settings["cameras"] if camera.get("wrist_fisheye_vio")} == set(profiles.INSIGHT1_WRISTS)
     assert all("relay_host_address" not in camera for camera in settings["cameras"])
     assert {device["name"]: device["host"] for device in settings["distributed_recording"]["clock_devices"]} == {
         peer["namespace"]: peer["host"] for peer in peers

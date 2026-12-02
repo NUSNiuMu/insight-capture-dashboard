@@ -42,6 +42,14 @@ const legacy = {playback: false, cameras: sixCameras.map(camera => ({...camera, 
 assert.equal(cameraGroups(legacy, wristPreviewOptions(legacy), '').length, 3);
 const playback = {...live, playback: true};
 assert.equal(cameraGroups(playback, wristPreviewOptions(playback), '').length, 6);
+const insight1 = {playback: false, cameras: [...['insight1_a', 'insight1_b'].map(name => ({name, device: name})),
+    ...headCameras]};
+const insight1Options = wristPreviewOptions(insight1);
+assert.deepEqual(insight1Options.map(camera => camera.name), ['insight1_b', 'insight1_a']);
+assert.deepEqual(cameraGroups(insight1, insight1Options, '').map(group => group.name), headCameras.map(camera => camera.name));
+for (const wrist of insight1Options) {
+    assert.deepEqual(cameraGroups(insight1, insight1Options, wrist.name).map(group => group.name), [wrist.name]);
+}
 
 const dashboard = {playback:true, cameras:[{name:'head'}, {name:'wrist'}], times:[],
     setPlaybackTime(value) {this.times.push(value)}};

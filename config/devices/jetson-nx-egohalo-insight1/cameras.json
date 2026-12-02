@@ -17,11 +17,13 @@
       "namespace": "insight1_a",
       "enabled": true,
       "dashboard_label": "Insight 1 A",
-      "dashboard_pose_stream": "",
+      "dashboard_pose_stream": "/insight_global/insight1_a/pose",
+      "dashboard_cov_stream": "",
+      "wrist_fisheye_vio": true,
       "dashboard_streams": [
         {
           "name": "insight1_a",
-          "label": "Insight 1 A",
+          "label": "Insight 1 右腕",
           "topic": "/insight1_a/camera/infra1/image_raw/compressed",
           "camera_info_topic": "/insight1_a/camera/infra1/camera_info",
           "type": "compressed",
@@ -38,7 +40,8 @@
         "/insight1_a/camera/imu",
         "/insight1_a/camera/vio_100hz",
         "/insight1_a/camera/vio_image",
-        "/insight1_a/camera/vio_status"
+        "/insight1_a/camera/vio_status",
+        "/insight_global/insight1_a/status"
       ],
       "teleop_role": "right_hand"
     },
@@ -47,11 +50,13 @@
       "namespace": "insight1_b",
       "enabled": true,
       "dashboard_label": "Insight 1 B",
-      "dashboard_pose_stream": "",
+      "dashboard_pose_stream": "/insight_global/insight1_b/pose",
+      "dashboard_cov_stream": "",
+      "wrist_fisheye_vio": true,
       "dashboard_streams": [
         {
           "name": "insight1_b",
-          "label": "Insight 1 B",
+          "label": "Insight 1 左腕",
           "topic": "/insight1_b/camera/infra1/image_raw/compressed",
           "camera_info_topic": "/insight1_b/camera/infra1/camera_info",
           "type": "compressed",
@@ -68,7 +73,8 @@
         "/insight1_b/camera/imu",
         "/insight1_b/camera/vio_100hz",
         "/insight1_b/camera/vio_image",
-        "/insight1_b/camera/vio_status"
+        "/insight1_b/camera/vio_status",
+        "/insight_global/insight1_b/status"
       ],
       "teleop_role": "left_hand"
     },

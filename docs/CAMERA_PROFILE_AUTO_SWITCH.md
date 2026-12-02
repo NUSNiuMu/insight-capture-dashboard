@@ -17,6 +17,8 @@ Jetson 自动发现设备，连续两轮识别到唯一一套完整组合后才�
 
 `./scripts/select_device.sh jetson-nx-egohalo-insight1` 可手动选择。预览包括 EgoHalo 四路和每只腕的第一路红外图像。录制配置包含每腕两路原始 JPEG、相机参数、IMU 和设备 VIO。录制前仍须通过时钟和图像预检。
 
+Qt 和手机均可在 EgoHalo 四路总览与单只腕的画面之间切换。左右腕定位使用各自第一路红外 JPEG、原厂鱼眼 CameraInfo、静态 TF 和同曝光 `vio_image`。匹配到 EgoHalo 公共地图后发布 `/insight_global/insight1_a/pose` 和 `/insight_global/insight1_b/pose`。各腕的 `/status` 可查看等待标定、等待位姿或地图匹配状态。位姿参考点为左右目光学中心的中点。
+
 旧域 20 配置沿用图像话题发现。两腕命名空间重复或报告的 ROS 域不一致时，系统等待。
 
 ## 手动指定 UVC 左右
