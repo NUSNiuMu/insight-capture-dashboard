@@ -9,8 +9,10 @@ with open(sys.argv[1]) as stream:
     config = json.load(stream)
 domain = int(config["ros_domain_id"])
 print(domain)
-if any(c.get("enabled", True) and int(c.get("ros_domain_id", domain)) != domain
-       for c in config["cameras"]):
+if config.get("ros_transport", {}).get("camera_usb_only") or any(
+    c.get("enabled", True) and int(c.get("ros_domain_id", domain)) != domain
+    for c in config["cameras"]
+):
     print("device-domain-relay")
 if config.get("egohalo_rectification"):
     print("egohalo-stereo-rectifier")

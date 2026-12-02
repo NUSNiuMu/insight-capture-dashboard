@@ -10,19 +10,21 @@ from pathlib import Path
 
 from insight_capture.core.config import dashboard_streams, enabled_cameras
 from insight_capture.runtime.discovery import (
-    CameraLink, camera_link_generations, camera_links, resolved_cameras, retain_verified_links,
+    CameraLink, camera_link_generations, camera_links, resolved_camera_peers, resolved_cameras, retain_verified_links,
 )
 from insight_capture.runtime.ros.network import local_ipv4_addresses
 
 
-def _active_sources(groups, verified_links):
+def _active_sources(groups, verified_links, peers=None):
     addresses = local_ipv4_addresses()
     links = camera_links()
-    try:
-        discovered = {peer["namespace"]: CameraLink(peer["name"], peer["index"], peer["address"])
-                      for peer in resolved_cameras()}
-    except (OSError, ValueError, KeyError):
-        discovered = {}
+    if peers is None:
+        try:
+            peers = resolved_cameras()
+        except (OSError, ValueError, KeyError):
+            peers = []
+    discovered = {peer["namespace"]: CameraLink(peer["name"], peer["index"], peer["address"])
+                  for peer in peers}
     namespaces = {camera.get("namespace") for cameras in groups.values() for camera in cameras
                   if camera.get("relay_host_address")}
     retained = retain_verified_links(discovered, links, verified_links, namespaces)
@@ -76,6 +78,7 @@ def _relay_domain(domain, source, cameras):
     output = rclpy.create_node("device_domain_relay_output", context=output_context)
     nodes.append(output)
     last_data, states = {}, {}
+    pending = set()
 
     def forward(publisher, topic):
         def receive(data):
@@ -89,18 +92,24 @@ def _relay_domain(domain, source, cameras):
         contexts.append(context)
         node = rclpy.create_node(f"device_domain_relay_{source}", context=context)
         nodes.append(node)
+
+        def subscribe(topic, kind):
+            cls = get_message(kind)
+            publisher = output.create_publisher(cls, topic, 30)
+            # Image publishers are reliable; preserve complete encoded AUs.
+            qos = 30 if kind.endswith(("Image", "CameraInfo")) else qos_profile_sensor_data
+            callback = publisher.publish
+            if kind.endswith("Image") or topic.endswith("/vio_100hz"):
+                last_data[topic] = None
+                callback = forward(publisher, topic)
+            node.create_subscription(cls, topic, callback, qos, raw=True)
+
         for camera in cameras:
-            for topic, kind in relay_topics(camera).items():
-                cls = get_message(kind)
-                publisher = output.create_publisher(cls, topic, 30)
-                # Image publishers are reliable; preserve complete encoded AUs.
-                qos = 30 if kind.endswith(("Image", "CameraInfo")) else qos_profile_sensor_data
-                # Forward CDR bytes verbatim instead of copying image arrays through Python.
-                callback = publisher.publish
-                if kind.endswith("Image") or topic.endswith("/vio_100hz"):
-                    last_data[topic] = None
-                    callback = forward(publisher, topic)
-                node.create_subscription(cls, topic, callback, qos, raw=True)
+            topics = relay_topics(camera)
+            for topic, kind in topics.items():
+                subscribe(topic, kind)
+            pending.update(topic for topic in camera.get("record_topics", [])
+                           if topic.startswith(f"/{camera['namespace']}/camera/") and topic not in topics)
         prefixes = tuple(str(c["namespace"]) + "_" for c in cameras)
         static_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         publisher = output.create_publisher(TFMessage, "/tf_static", static_qos)
@@ -126,6 +135,11 @@ def _relay_domain(domain, source, cameras):
             if now < next_check:
                 continue
             next_check = now + 2
+            if pending:
+                for topic, types in node.get_topic_names_and_types():
+                    if topic in pending and len(types) == 1:
+                        subscribe(topic, types[0])
+                        pending.remove(topic)
             for topic, last in last_data.items():
                 publishers = node.count_publishers(topic)
                 if last is not None and now - last <= 2:
@@ -149,6 +163,20 @@ def _relay_domain(domain, source, cameras):
             rclpy.try_shutdown(context=context)
 
 
+def _detected_sources(config, peers):
+    domain = int(config['ros_domain_id'])
+    groups, links = {}, {}
+    for camera in enabled_cameras(config):
+        peer = peers.get(camera.get('namespace'))
+        if peer is None:
+            continue
+        source = peer.get('ros_domain_id', int(camera.get('ros_domain_id', domain)))
+        if source != domain:
+            groups.setdefault(source, []).append(camera)
+            links.setdefault(source, set()).add(CameraLink(peer['name'], peer['index'], peer['address']))
+    return groups, {source: camera_link_generations(items) for source, items in links.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -166,18 +194,36 @@ def main():
     context = multiprocessing.get_context("spawn")
     workers = {}
     verified_links = {}
-    if not groups:
+    verified_peers = {}
+    auto = config.get("ros_transport", {}).get("camera_usb_only", False)
+    if not groups and not auto:
         return
-    for source, cameras in groups.items():
+    configured_groups = groups
+    for source, cameras in configured_groups.items():
         required = sorted({camera["relay_host_address"] for camera in cameras if camera.get("relay_host_address")})
         if required:
             print(f"Source domain {source}: configured USB addresses {', '.join(required)}; "
                   "verified discovery takes precedence", flush=True)
     try:
         while True:
-            active = _active_sources(groups, verified_links)
-            for source, (worker, links) in list(workers.items()):
-                if active.get(source) == links:
+            if auto:
+                peers = resolved_camera_peers(verified_peers)
+                groups, active = _detected_sources(config, peers)
+                addresses = {peer["address"] for peer in peers.values()}
+                fallback = {
+                    source: [camera for camera in cameras
+                             if camera.get("namespace") not in peers
+                             and camera.get("relay_host_address") not in addresses]
+                    for source, cameras in configured_groups.items()
+                }
+                fallback = {source: cameras for source, cameras in fallback.items() if cameras}
+                for source, links in _active_sources(fallback, verified_links, peers.values()).items():
+                    groups.setdefault(source, []).extend(fallback[source])
+                    active[source] = active.get(source, frozenset()) | links
+            else:
+                active = _active_sources(groups, verified_links)
+            for source, (worker, links, cameras) in list(workers.items()):
+                if active.get(source) == links and groups.get(source) == cameras:
                     if worker.exitcode is not None:
                         raise RuntimeError(f"Device relay exited unexpectedly: {worker.exitcode}")
                     continue
@@ -193,16 +239,16 @@ def main():
             for source in active.keys() - workers.keys():
                 worker = context.Process(target=_relay_domain, args=(domain, source, groups[source]))
                 worker.start()
-                workers[source] = (worker, active[source])
+                workers[source] = (worker, active[source], groups[source])
             # Disposing a removed link also withdraws its target-domain locators.
             time.sleep(.5)
     except KeyboardInterrupt:
         pass
     finally:
-        for worker, _ in workers.values():
+        for worker, _, _ in workers.values():
             if worker.is_alive():
                 worker.terminate()
-        for worker, _ in workers.values():
+        for worker, _, _ in workers.values():
             worker.join(timeout=6)
             if worker.is_alive():
                 worker.kill()

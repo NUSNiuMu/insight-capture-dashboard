@@ -102,7 +102,17 @@ def discover_camera(link, *, host=None):
     namespace = config['cameraNamespace'].strip('/')
     if not namespace:
         raise ValueError('Camera namespace is empty')
-    return {**vars(link), 'host': host, 'namespace': namespace}
+    camera = {**vars(link), 'host': host, 'namespace': namespace}
+    try:
+        value = get('ros-domain-id')['rosDomainId']
+        if type(value) is int or isinstance(value, str) and value.isascii() and value.isdigit():
+            domain = int(value)
+            if 0 <= domain <= 232:
+                camera['ros_domain_id'] = domain
+    except (OSError, ValueError, TypeError, KeyError):
+        # Older camera firmware can still use the configured default domain.
+        pass
+    return camera
 
 
 def discover_cameras(fallbacks=None):
@@ -134,6 +144,38 @@ def resolved_cameras(path=SNAPSHOT):
     links = camera_links()
     return [camera for camera in payload['cameras']
             if CameraLink(camera['name'], camera['index'], camera['address']) in links]
+
+
+def resolved_camera_peers(previous):
+    """Keep domain information across a transient API miss on the same USB lease."""
+    try:
+        peers = resolved_cameras()
+    except (OSError, ValueError, KeyError):
+        peers = []
+    generations = dict(camera_link_generations(camera_links()))
+    current, duplicates = {}, set()
+    for peer in peers:
+        name = peer['namespace']
+        if name in current:
+            duplicates.add(name)
+        link = CameraLink(peer['name'], peer['index'], peer['address'])
+        if link not in generations:
+            continue
+        generation = (link, generations[link], peer['host'])
+        old = previous.get(name)
+        if 'ros_domain_id' not in peer and old and old[0] == generation:
+            peer = {**old[1], **peer}
+        current[name] = (generation, peer)
+    claimed = {generation[0] for generation, _ in current.values()}
+    for name, (generation, peer) in previous.items():
+        link, carrier, _ = generation
+        if name not in current and link not in claimed and generations.get(link) == carrier:
+            current[name] = (generation, peer)
+    for name in duplicates:
+        current.pop(name, None)
+    previous.clear()
+    previous.update(current)
+    return {name: peer for name, (_, peer) in current.items()}
 
 
 def retain_verified_links(discovered, live, previous, namespaces):

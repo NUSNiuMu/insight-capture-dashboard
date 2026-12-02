@@ -203,30 +203,59 @@ class _H264Reader:
         self.thread.join()
 
 
-def _read_h264(cameras, playback, reliability, connection, parent):
+def _read_h264(cameras, playback, reliability, connection, parent, auto=False):
+    from insight_capture.runtime.discovery import resolved_camera_peers
+
     _die_with_parent()
     if os.getppid() != parent:
         return
-    reader = _H264Reader(cameras, playback, reliability, connection)
+    peers, demand = {}, {}
+    active, reader = None, None
     try:
-        while (command := connection.recv()) is not None:
-            reader.set_demand(*command)
+        while True:
+            routed = cameras
+            if auto:
+                detected = resolved_camera_peers(peers)
+                routed = [
+                    dict(camera, ros_domain_id=detected.get(camera["namespace"], {}).get(
+                        "ros_domain_id", camera["ros_domain_id"]))
+                    for camera in cameras
+                ]
+            if routed != active:
+                if reader is not None:
+                    reader.close()
+                reader = _H264Reader(routed, playback, reliability, connection)
+                active = routed
+                for name, fps in demand.items():
+                    reader.set_demand(name, fps)
+            if auto and not connection.poll(.5):
+                continue
+            command = connection.recv()
+            if command is None:
+                break
+            name, fps = command
+            if fps:
+                demand[name] = fps
+            else:
+                demand.pop(name, None)
+            reader.set_demand(name, fps)
     except (EOFError, OSError):
         pass
     finally:
-        reader.close()
+        if reader is not None:
+            reader.close()
         connection.close()
 
 
 class H264PreviewInput:
     """Pass bounded H.264 queues across a dedicated process boundary."""
 
-    def __init__(self, cameras, playback, reliability, deliver):
+    def __init__(self, cameras, playback, reliability, deliver, *, auto=False):
         ctx = multiprocessing.get_context("spawn")
         self.connection, output = ctx.Pipe()
         self.process = ctx.Process(
             target=_read_h264,
-            args=(cameras, playback, reliability, output, os.getpid()),
+            args=(cameras, playback, reliability, output, os.getpid(), auto),
             name="preview_h264_input",
             daemon=True,
         )
@@ -323,10 +352,13 @@ def main() -> None:
     ipc_server = IpcServer(args.ipc_socket, authkey, camera_topic_types.keys(), log=_log)
     description = preview_description([SimpleNamespace(**c) for c in config["cameras"]],
                                       [SimpleNamespace(**p) for p in config["poses"]])
-    domains = {camera["name"]: int(camera.get("ros_domain_id", args.ros_domain_id))
-               for camera in enabled_cameras(raw_config)}
-    h264_cameras = [dict(camera, ros_domain_id=args.ros_domain_id if args.playback else domains[camera["device_name"]])
-                    for camera in config["cameras"] if camera["type"] == "h264"]
+    devices = {camera["name"]: camera for camera in enabled_cameras(raw_config)}
+    h264_cameras = []
+    for camera in config["cameras"]:
+        if camera["type"] == "h264":
+            device = devices[camera["device_name"]]
+            domain = args.ros_domain_id if args.playback else int(device.get("ros_domain_id", args.ros_domain_id))
+            h264_cameras.append(dict(camera, namespace=device["namespace"], ros_domain_id=domain))
     software_jpeg_sources = frozenset(c["name"] for c in config["cameras"] if c.get("uq2168"))
     streams = WebRtcStreams(description, args.webrtc_port, ipc_server.on_session_state_change, log=_log,
                             passthrough=[camera["name"] for camera in h264_cameras],
@@ -334,7 +366,8 @@ def main() -> None:
     h264 = None
     if h264_cameras:
         reliability = config["trajectory"].get("image_qos_reliability", "best_effort")
-        h264 = H264PreviewInput(h264_cameras, args.playback, reliability, streams.push_resolved_frame)
+        auto = not args.playback and raw_config.get("ros_transport", {}).get("camera_usb_only", False)
+        h264 = H264PreviewInput(h264_cameras, args.playback, reliability, streams.push_resolved_frame, auto=auto)
 
         def session_changed(name, fps):
             h264.set_demand(name, fps)
