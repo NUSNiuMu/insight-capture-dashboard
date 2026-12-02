@@ -241,18 +241,22 @@ def recover_camera_startup():
     while True:
         try:
             recording = recording_status()
-            if recording.get('managed_camera_startup') is False:
-                time.sleep(5)
-                continue
             if capture_busy(recording):
                 time.sleep(2)
                 continue
             status = json_request('http://127.0.0.1:8765/api/mobile/status')
-            if not status.get('system', {}).get('managed_camera_startup'):
-                time.sleep(5)
-                continue
             if status['state'] in {'starting', 'recording', 'saving', 'playback'}:
                 time.sleep(2)
+                continue
+            if (status.get('distributed') or {}).get('enabled'):
+                if status['system']['uptime_s'] > 180:
+                    return
+                recover_distributed_wrists(status, completed)
+                time.sleep(3)
+                continue
+            if (recording.get('managed_camera_startup') is False
+                    or not status.get('system', {}).get('managed_camera_startup')):
+                time.sleep(5)
                 continue
             expected = {d['name'] for d in status['devices']}
             if expected and expected.issubset(completed):
@@ -287,6 +291,48 @@ def recover_camera_startup():
         except Exception as exc:
             print('Camera startup waiting:', str(exc), flush=True)
         time.sleep(2)
+
+
+def recover_distributed_wrists(status, completed):
+    """Recover a lost wrist timestamp epoch during Jetson boot."""
+    image_clocks = status['preflight'].get('image_clocks', {}).get('devices', {})
+    invalid_wrists = {
+        device['name'] for device in status['devices']
+        if device['role'] in {'left_hand', 'right_hand'}
+        and image_clocks.get(device['name'], {}).get('state') == 'invalid'
+        and device['name'] not in completed
+    }
+    if not invalid_wrists:
+        return
+    peers = resolved_cameras()
+    targets = [
+        camera for camera in peers if camera['namespace'] in invalid_wrists
+        and sum(peer['namespace'] == camera['namespace'] for peer in peers) == 1
+    ]
+    if not targets:
+        return
+    with capture_upgrade_lock_path().open('rb') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if capture_busy(recording_status()):
+            return
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            jobs = [(camera, pool.submit(restart_acquisition, camera)) for camera in targets]
+            for camera, job in jobs:
+                try:
+                    job.result()
+                except Exception as error:
+                    print(f"Wrist startup waiting ({camera['namespace']}): {error}", flush=True)
+                    continue
+                name = camera['namespace']
+                completed[name] = {'action': 'acquisition_restarted', 'host': camera['host'],
+                                   'monotonic_s': time.monotonic()}
+                temporary = STARTUP.with_suffix('.tmp')
+                temporary.write_text(json.dumps(completed))
+                os.replace(temporary, STARTUP)
+                print('Camera startup:', name, completed[name], flush=True)
 
 
 @contextmanager
@@ -344,6 +390,24 @@ def recover_camera_clock(camera):
     return timings
 
 
+def capture_upgrade_lock_path():
+    mounts = json.loads(subprocess.run(
+        ['docker', 'inspect', '--format', '{{json .Mounts}}', 'insight-dashboard'],
+        capture_output=True, text=True, check=True, timeout=5).stdout)
+    config = None
+    for mount in mounts:
+        if mount['Type'] != 'bind':
+            continue
+        if mount['Destination'] == '/workspaces/insight_capture/config':
+            config = Path(mount['Source'])
+            break
+        if mount['Destination'] == '/workspaces/insight_capture':
+            config = Path(mount['Source']) / 'config'
+    if config is None:
+        raise RuntimeError('Capture configuration is not mounted')
+    return config / '.capture-upgrade.lock'
+
+
 def synchronize_phone_clock(body):
     """A fixed idle-only operation; never accept commands or paths from a client."""
     epoch, received = body.get('epoch_s'), body.get('received_monotonic_s')
@@ -363,21 +427,7 @@ def synchronize_phone_clock(body):
         raise ValueError('Invalid camera recovery targets')
     timings = {}
     started = time.monotonic()
-    mounts = json.loads(subprocess.run(
-        ['docker', 'inspect', '--format', '{{json .Mounts}}', 'insight-dashboard'],
-        capture_output=True, text=True, check=True, timeout=5).stdout)
-    config = None
-    for mount in mounts:
-        if mount['Type'] != 'bind':
-            continue
-        if mount['Destination'] == '/workspaces/insight_capture/config':
-            config = Path(mount['Source'])
-            break
-        if mount['Destination'] == '/workspaces/insight_capture':
-            config = Path(mount['Source']) / 'config'
-    if config is None:
-        raise RuntimeError('Capture configuration is not mounted')
-    descriptor = os.open(config / '.capture-upgrade.lock', os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    descriptor = os.open(capture_upgrade_lock_path(), os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not resync:
