@@ -7,7 +7,8 @@ import { appActive } from '../lifecycle.js'
 import { guardModalScroll } from '../../modal-scroll.js'
 const props = defineProps({ preview: Object, online: Boolean, recording: Boolean, active: { type: Boolean, default: true } })
 const emit = defineEmits(['notify', 'recovered'])
-const selected = ref(''), video = ref(null), failed = ref(false), ready = ref(false)
+const selected = ref(''), failed = ref(false), ready = ref(false)
+const video = ref(null), overviewVideo = ref(null)
 const failure = ref('')
 const panel = ref(null), inline = ref(null), overlay = ref(null), expanded = ref(false), hidden = ref(document.hidden)
 const stage = ref(null), stageSize = ref({ width: 0, height: 0 })
@@ -19,9 +20,11 @@ const image = ref(placeholder)
 const sources = computed(() => props.preview?.sources || [])
 const overviewSources = computed(() => sources.value.filter(source =>
   overview.value?.regions?.some(region => region.id === source.id)))
+const headOverview = computed(() => overviewSources.value.length === 4 &&
+  overviewSources.value.every(source => source.role === 'head'))
 const rtc = computed(() => props.preview?.transport === 'webrtc')
 const isOverview = computed(() => rtc.value && selected.value === overview.value?.id)
-const sourceSignature = computed(() => sources.value.map(s => `${s.id}:${s.topic}:${s.width}:${s.height}`).join("|"))
+const sourceSignature = computed(() => sources.value.map(s => `${s.id}:${s.topic}:${s.width}:${s.height}:${s.role}`).join("|"))
 const fallbackSource = computed(() => sources.value.find(s => s.id === props.preview?.default_source) || sources.value[0])
 const source = computed(() => sources.value.find(s => s.id === selected.value) || fallbackSource.value)
 const aspect = computed(() => {
@@ -42,8 +45,9 @@ function regionStyle(id) {
 }
 const fullscreenAvailable = Boolean(document.fullscreenEnabled)
 let previousFocus, previousScroll, resizeObserver, releaseModalScroll, returnToOverview = false
-let rtcSession, retryTimer
-let generation = 0, dead = false
+const overviewRetentionMs = 15000
+let current, retainedOverview, retentionTimer, retryTimer
+let dead = false
 try { selected.value = localStorage.getItem('insight-preview-source') || '' } catch { /* storage may be disabled */ }
 watch([sources, () => overview.value?.id], ([list]) => {
   // Status arrives asynchronously; keep the saved selection until sources load.
@@ -52,26 +56,47 @@ watch([sources, () => overview.value?.id], ([list]) => {
   if (!list.some(s => s.id === selected.value)) selected.value =
     overview.value?.id || fallbackSource.value?.id || ''
 }, { immediate: true })
+function releaseOverview() {
+  clearTimeout(retentionTimer)
+  retainedOverview?.rtc.close()
+  retainedOverview = null
+}
 function cleanup() {
   clearTimeout(retryTimer)
-  generation++
-  rtcSession?.close(); rtcSession = null
+  current?.rtc?.close()
+  current = null
+  releaseOverview()
   image.value = placeholder
   ready.value = false
-  if (video.value) {
-    video.value.onerror = null
-    video.value.pause(); video.value.removeAttribute('src'); video.value.load()
-  }
 }
 function start() {
   cleanup()
-  const id = selected.value, gen = generation
+  playSelection()
+}
+function playSelection() {
+  const id = selected.value
+  ready.value = false
   if (!id || !props.online || previewPaused.value || paused.value) return
   failed.value = false; failure.value = ''
   try { localStorage.setItem('insight-preview-source', id) } catch { /* optional */ }
   if (!rtc.value) return
+  if (retainedOverview?.id === id) {
+    clearTimeout(retentionTimer)
+    current = retainedOverview
+    retainedOverview = null
+    ready.value = true
+    emit('recovered')
+    return
+  }
+
+  const next = { id, ready: false, rtc: null }
+  current = next
   const fallback = reason => {
-    if (gen !== generation || dead || previewPaused.value || paused.value) return
+    if (next === retainedOverview) {
+      releaseOverview()
+      return
+    }
+    if (next !== current || dead || previewPaused.value || paused.value) return
     failed.value = true
     failure.value = reason
     cleanup()
@@ -81,20 +106,45 @@ function start() {
     }, 3000)
   }
   if (props.preview?.video_error) { fallback(props.preview.video_error); return }
-  rtcSession = startWebRTC({ video: video.value, source: id, onFailure: fallback,
-    onReady: () => { if (gen === generation) { ready.value = true; emit('recovered') } },
+  next.rtc = startWebRTC({
+    video: isOverview.value ? overviewVideo.value : video.value,
+    source: id,
+    onFailure: fallback,
+    onReady: () => {
+      next.ready = true
+      if (next === current) { ready.value = true; emit('recovered') }
+    },
     // Stats remain internal for decoded-frame stall detection; the capture UI hides them.
     onStats: () => {},
   })
 }
-watch([() => selected.value, () => props.preview?.transport, () => props.preview?.video_error, previewPaused, paused, sourceSignature],
-  () => {
-  failed.value = false; failure.value = ''
-  start()
-}, { flush: 'post' })
+watch([() => selected.value, () => props.preview?.transport, () => props.preview?.video_error,
+  previewPaused, paused, sourceSignature, () => overview.value?.id, headOverview],
+  ([id, ...settings], [previousId, ...previousSettings]) => {
+    failed.value = false; failure.value = ''
+    const overviewId = overview.value?.id
+    const wrist = source.value?.role === 'left_hand' || source.value?.role === 'right_hand'
+    if (!headOverview.value || !rtc.value || !props.online || previewPaused.value || paused.value ||
+        props.preview?.video_error || id === previousId ||
+        settings.some((value, index) => value !== previousSettings[index]) ||
+        (!isOverview.value && !wrist)) {
+      start()
+      return
+    }
+    clearTimeout(retryTimer)
+    if (wrist && current?.id === overviewId && current.rtc &&
+        (current.ready || overviewVideo.value.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA)) {
+      retainedOverview = current
+      retentionTimer = setTimeout(releaseOverview, overviewRetentionMs)
+    } else {
+      current?.rtc?.close()
+    }
+    current = null
+    playSelection()
+  }, { flush: 'post' })
 // A failed status request does not tell us whether the established media stream failed.
 watch(() => props.online, online => {
-  if (online && !rtcSession) start()
+  if (online && !current) start()
 }, { flush: 'post' })
 function openPreview(id) {
   if (!expanded.value) returnToOverview = isOverview.value
@@ -123,7 +173,11 @@ function movePanel(target) {
   if (typeof target.moveBefore === 'function') target.moveBefore(panel.value, null)
   else target.insertBefore(panel.value, null)
   // Traditional DOM moves can pause media in older browsers, including Safari.
-  if (video.value?.srcObject && !previewPaused.value && !paused.value) video.value.play().catch(() => {})
+  if (!previewPaused.value && !paused.value) {
+    for (const element of [video.value, overviewVideo.value]) {
+      if (element?.srcObject) element.play().catch(() => {})
+    }
+  }
 }
 watch(expanded, async value => {
   if (value) {
@@ -202,7 +256,10 @@ onBeforeUnmount(() => {
     <div ref="stage" class="preview-stage" :style="{ '--preview-aspect': aspect }">
       <div class="preview-picture" :style="pictureStyle">
         <img v-show="!rtc" id="preview-image" :src="image" :alt="t(&quot;相机视频预览&quot;)">
-        <video v-show="rtc" id="preview-video" ref="video" muted autoplay playsinline :aria-label="t(&quot;H.264 WebRTC 相机视频预览&quot;)"></video>
+        <video v-show="rtc" :id="!isOverview ? 'preview-video' : undefined" ref="video"
+          :aria-hidden="isOverview" muted autoplay playsinline :aria-label="t(&quot;H.264 WebRTC 相机视频预览&quot;)"></video>
+        <video v-show="rtc" :id="isOverview ? 'preview-video' : undefined" ref="overviewVideo"
+          :aria-hidden="!isOverview" muted autoplay playsinline :aria-label="t(&quot;H.264 WebRTC 相机视频预览&quot;)"></video>
         <div v-if="isOverview" class="preview-tiles">
           <button v-for="item in overviewSources" :key="item.id" type="button" :disabled="!online || previewPaused" :style="regionStyle(item.id)"
             :aria-label="t('放大{0}', t(item.label)) + t(item.publisher_count === 0 && preview?.publishers_checked ? ' · 未连接' : '')" @click="openPreview(item.id)">
