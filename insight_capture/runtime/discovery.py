@@ -136,6 +136,23 @@ def discover_cameras(fallbacks=None):
     return [camera for camera, _ in results if camera], [error for _, error in results if error]
 
 
+def restrict_egohalo_arp(cameras, ipv4_config=Path('/proc/sys/net/ipv4/conf')):
+    """Keep other Jetson addresses from resolving on the dedicated head link."""
+    heads = [camera for camera in cameras if camera['namespace'] == 'egohalo']
+    if len(heads) != 1:
+        return
+    head = heads[0]
+    name = head['name']
+    try:
+        if socket.if_nametoindex(name) != head['index']:
+            return  # USB may have re-enumerated since discovery.
+        arp_ignore = ipv4_config / name / 'arp_ignore'
+        if arp_ignore.read_text().strip() == '0':
+            arp_ignore.write_text('1\n')
+    except OSError as error:
+        print(f'EgoHalo USB ARP on {name}: {error}', flush=True)
+
+
 def resolved_cameras(path=SNAPSHOT):
     """Reject stale discovery or leases replaced since the host's last scan."""
     payload = json.loads(path.read_text())
@@ -617,6 +634,7 @@ def serve_discovery():
             _chronyc('allow', host)
         allowed = current | undenied
         cameras, errors = discover_cameras(recovered)
+        restrict_egohalo_arp(cameras)
         payload = {'monotonic_s': time.monotonic(), 'cameras': cameras, 'errors': errors}
         temporary = SNAPSHOT.with_suffix('.tmp')
         temporary.write_text(json.dumps(payload))

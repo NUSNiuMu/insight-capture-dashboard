@@ -95,6 +95,38 @@ def test_fallback_snapshot_requires_egohalo_api_identity(monkeypatch):
     assert errors[0]["interface"] == link.name
 
 
+def test_head_link_only_answers_arp_for_its_own_addresses(monkeypatch, tmp_path):
+    peers = [
+        {"namespace": "egohalo", "name": "usb-head", "index": 7},
+        {"namespace": "insight3_left", "name": "usb-wrist", "index": 8},
+    ]
+    indexes = {peer["name"]: peer["index"] for peer in peers}
+    monkeypatch.setattr(discovery.socket, "if_nametoindex", indexes.__getitem__)
+    for name in indexes:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "arp_ignore").write_text("0\n")
+    head = tmp_path / "usb-head" / "arp_ignore"
+    wrist = tmp_path / "usb-wrist" / "arp_ignore"
+
+    discovery.restrict_egohalo_arp(peers, tmp_path)
+    assert head.read_text() == "1\n"
+    assert wrist.read_text() == "0\n"
+
+    # Unplugging restores the interface default. A stale scan must not affect
+    # the replacement link before discovery verifies its identity.
+    head.write_text("0\n")
+    indexes["usb-head"] = 11
+    discovery.restrict_egohalo_arp(peers, tmp_path)
+    assert head.read_text() == "0\n"
+    peers[0]["index"] = 11
+    discovery.restrict_egohalo_arp(peers, tmp_path)
+    assert head.read_text() == "1\n"
+
+    head.write_text("2\n")
+    discovery.restrict_egohalo_arp(peers, tmp_path)
+    assert head.read_text() == "2\n"
+
+
 def test_expired_networkmanager_options_are_not_a_lease(monkeypatch):
     monkeypatch.setattr(discovery.time, "time", lambda: 120)
     monkeypatch.setattr(discovery.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(stdout=(
