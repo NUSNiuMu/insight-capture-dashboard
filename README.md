@@ -14,15 +14,15 @@
 | --- | --- |
 | `jetson-nx` | Insight9 + 双 Insight3 |
 | `jetson-nx-egohalo` | EgoHalo + 双 Insight3 |
-| `jetson-nx-egohalo-insight1-single` | EgoHalo + 单 Insight 1，ROS 域 0，手动选择 |
+| `jetson-nx-egohalo-insight1` | EgoHalo + 双 Insight 1，ROS 域 0 |
 
 ```bash
 ./scripts/select_device.sh jetson-nx-egohalo
 ./scripts/select_device.sh jetson-nx
-./scripts/select_device.sh jetson-nx-egohalo-insight1-single
+./scripts/select_device.sh jetson-nx-egohalo-insight1
 ```
 
-单 Insight 1 配置使用 Fast DDS，订阅相机默认命名空间 `camera` 下的两路红外 JPEG。EgoHalo 和 Insight 1 的 USB 网段须不同。模板的相机地址分别是 `169.254.10.1` 和 `169.254.20.1`，可按现场地址更新 `distributed_recording` 中的 `ego_url` 和 `clock_devices`。此配置用于预览联调。正式录制当前仍要求三台设备及通过时钟预检。
+双 Insight 1 配置使用 Fast DDS。右腕设为 `insight1_a`，左腕设为 `insight1_b`。三台设备各用独立 USB 网段，地址与相机端设置见[相机配置说明](docs/CAMERA_PROFILE_AUTO_SWITCH.md#双-insight-1)。
 
 切换会替换 `config/cameras.json` 和 `config/runtime.json`，按配置启停跨域转发、图像校正与编码服务，并重新加载建图定位和后端。录制、保存或手机操作期间拒绝切换。切换后需要重新校准；不要把服务健康检查当作相机有数据的证明。
 

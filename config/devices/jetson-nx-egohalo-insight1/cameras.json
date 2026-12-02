@@ -13,9 +13,68 @@
   },
   "cameras": [
     {
+      "name": "insight1_a",
+      "namespace": "insight1_a",
+      "enabled": true,
+      "dashboard_label": "Insight 1 A",
+      "dashboard_pose_stream": "",
+      "dashboard_streams": [
+        {
+          "name": "insight1_a",
+          "label": "Insight 1 A",
+          "topic": "/insight1_a/camera/infra1/image_raw/compressed",
+          "camera_info_topic": "/insight1_a/camera/infra1/camera_info",
+          "type": "compressed",
+          "width": 1080,
+          "height": 1280,
+          "row": 0,
+          "column": 0
+        }
+      ],
+      "record_topics": [
+        "/insight1_a/camera/infra1/camera_info",
+        "/insight1_a/camera/infra2/image_raw/compressed",
+        "/insight1_a/camera/infra2/camera_info",
+        "/insight1_a/camera/imu",
+        "/insight1_a/camera/vio_100hz",
+        "/insight1_a/camera/vio_image",
+        "/insight1_a/camera/vio_status"
+      ],
+      "teleop_role": "right_hand"
+    },
+    {
+      "name": "insight1_b",
+      "namespace": "insight1_b",
+      "enabled": true,
+      "dashboard_label": "Insight 1 B",
+      "dashboard_pose_stream": "",
+      "dashboard_streams": [
+        {
+          "name": "insight1_b",
+          "label": "Insight 1 B",
+          "topic": "/insight1_b/camera/infra1/image_raw/compressed",
+          "camera_info_topic": "/insight1_b/camera/infra1/camera_info",
+          "type": "compressed",
+          "width": 1080,
+          "height": 1280,
+          "row": 1,
+          "column": 0
+        }
+      ],
+      "record_topics": [
+        "/insight1_b/camera/infra1/camera_info",
+        "/insight1_b/camera/infra2/image_raw/compressed",
+        "/insight1_b/camera/infra2/camera_info",
+        "/insight1_b/camera/imu",
+        "/insight1_b/camera/vio_100hz",
+        "/insight1_b/camera/vio_image",
+        "/insight1_b/camera/vio_status"
+      ],
+      "teleop_role": "left_hand"
+    },
+    {
       "name": "egohalo",
       "namespace": "egohalo",
-      "ros_domain_id": 0,
       "enabled": true,
       "dashboard_label": "EgoHalo",
       "teleop_role": "head",
@@ -41,7 +100,7 @@
           "type": "h264",
           "width": 1200,
           "height": 1600,
-          "row": 0,
+          "row": 2,
           "column": 0
         },
         {
@@ -52,7 +111,7 @@
           "type": "h264",
           "width": 1200,
           "height": 1600,
-          "row": 0,
+          "row": 2,
           "column": 1
         },
         {
@@ -63,7 +122,7 @@
           "type": "h264",
           "width": 1200,
           "height": 1600,
-          "row": 1,
+          "row": 3,
           "column": 0
         },
         {
@@ -74,48 +133,9 @@
           "type": "h264",
           "width": 1200,
           "height": 1600,
-          "row": 1,
+          "row": 3,
           "column": 1
         }
-      ]
-    },
-    {
-      "name": "insight1",
-      "namespace": "camera",
-      "enabled": true,
-      "dashboard_label": "Insight 1",
-      "dashboard_pose_stream": "",
-      "dashboard_streams": [
-        {
-          "name": "insight1_infra1",
-          "label": "Insight 1 红外 1",
-          "topic": "/camera/camera/infra1/image_raw/compressed",
-          "camera_info_topic": "/camera/camera/infra1/camera_info",
-          "type": "compressed",
-          "width": 1080,
-          "height": 1280,
-          "row": 2,
-          "column": 0
-        },
-        {
-          "name": "insight1_infra2",
-          "label": "Insight 1 红外 2",
-          "topic": "/camera/camera/infra2/image_raw/compressed",
-          "camera_info_topic": "/camera/camera/infra2/camera_info",
-          "type": "compressed",
-          "width": 1080,
-          "height": 1280,
-          "row": 2,
-          "column": 1
-        }
-      ],
-      "record_topics": [
-        "/camera/camera/infra1/camera_info",
-        "/camera/camera/infra2/camera_info",
-        "/camera/camera/imu",
-        "/camera/camera/vio_100hz",
-        "/camera/camera/vio_image",
-        "/camera/camera/vio_status"
       ]
     }
   ],
@@ -132,12 +152,16 @@
     "max_video_header_gap_pct": 0.1,
     "clock_devices": [
       {
-        "name": "EgoHalo",
+        "name": "egohalo",
         "host": "169.254.10.1"
       },
       {
-        "name": "Insight 1",
+        "name": "insight1_a",
         "host": "169.254.20.1"
+      },
+      {
+        "name": "insight1_b",
+        "host": "169.254.30.1"
       }
     ],
     "image_topics": [
@@ -145,8 +169,10 @@
       "/egohalo/camera/stereo/right/image_raw/h264",
       "/egohalo/camera/left/image_raw/h264",
       "/egohalo/camera/right/image_raw/h264",
-      "/camera/camera/infra1/image_raw/compressed",
-      "/camera/camera/infra2/image_raw/compressed"
+      "/insight1_a/camera/infra1/image_raw/compressed",
+      "/insight1_a/camera/infra2/image_raw/compressed",
+      "/insight1_b/camera/infra1/image_raw/compressed",
+      "/insight1_b/camera/infra2/image_raw/compressed"
     ]
   },
   "mapping": {

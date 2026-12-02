@@ -6,10 +6,18 @@ Jetson 自动发现设备，连续两轮识别到唯一一套完整组合后才�
 | --- | --- |
 | Insight9 + 双 Insight3 | `insight9_a`、`insight3_a`（右）、`insight3_b`（左） |
 | EgoHalo + 双 Insight3 | EgoHalo 采集服务声明的型号，以及同样两个 Insight3 namespace |
-| EgoHalo + 双 Insight1 | Insight1 固件型号接口，以及 `insight1_a`（右）、`insight1_b`（左）。Jetson 在 ROS 域 20 查找两台设备发布的图像话题和类型。 |
+| EgoHalo + 双 Insight1 | Insight1 固件型号接口，以及 `insight1_a`（右）、`insight1_b`（左）。两腕都报告 ROS 域 0 时使用同域模板。 |
 | EgoHalo + 双单目 UVC | EgoHalo 加自动识别的两台 UQ2168，或已绑定的两台 UVC |
 
-Insight1 使用相机端已有的左右 namespace。两台设备 namespace 重复或没有可用图像发布者时，系统等待。切换到双 UVC 配置后，EgoHalo 前置双目继续在线建图，已登记鱼眼标定的两只腕分别匹配这张地图。时钟和图像预检仍适用。
+切换到双 UVC 配置后，EgoHalo 前置双目继续在线建图，已登记鱼眼标定的两只腕分别匹配这张地图。时钟和图像预检仍适用。
+
+## 双 Insight 1
+
+在两台 Insight 1 的相机设置中选择 Fast DDS 和 ROS 域 `0`，按右 `insight1_a`、左 `insight1_b` 设置命名空间。EgoHalo 同样使用域 `0`。三个 USB 链路使用不同网段。模板的相机地址为 EgoHalo `169.254.10.1`、右腕 `169.254.20.1`、左腕 `169.254.30.1`。可按现场配置修改 `distributed_recording` 的 `ego_url` 和 `clock_devices`，自动发现成功后也会更新这些地址。
+
+`./scripts/select_device.sh jetson-nx-egohalo-insight1` 可手动选择。预览包括 EgoHalo 四路和每只腕的第一路红外图像。录制配置包含每腕两路原始 JPEG、相机参数、IMU 和设备 VIO。录制前仍须通过时钟和图像预检。
+
+旧域 20 配置沿用图像话题发现。两腕命名空间重复或报告的 ROS 域不一致时，系统等待。
 
 ## 手动指定 UVC 左右
 
