@@ -14,8 +14,9 @@ from insight_capture.runtime.ros.network import camera_transport_links, refresh_
 
 
 class CameraInputs:
-    def __init__(self, owner):
+    def __init__(self, owner, *, before_reconnect=None):
         self.owner = owner
+        self.before_reconnect = before_reconnect
         self.domain = owner.context.get_domain_id()
         self.specs = []
         self.preview_fallbacks = {}
@@ -111,6 +112,8 @@ class CameraInputs:
             if self.closed.is_set():
                 return
             self._stop_executor()
+            if self.before_reconnect is not None:
+                self.before_reconnect()
             self._create_node(links)
             for args, kwargs in self.specs:
                 self._subscribe(args, kwargs)

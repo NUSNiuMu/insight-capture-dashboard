@@ -35,11 +35,14 @@ def main():
     configure_ros_network(config, include_relay_links=True)
     import rclpy
     from rclpy.time import Time
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, CompressedImage, Image
     from geometry_msgs.msg import TransformStamped
     from std_msgs.msg import String
-    from tf2_ros import Buffer, TransformListener, StaticTransformBroadcaster
+    from tf2_msgs.msg import TFMessage
+    from tf2_ros import Buffer, StaticTransformBroadcaster
+    from insight_capture.runtime.diagnostics import DiagnosticEvents
+    from insight_capture.runtime.ros_inputs import CameraInputs
     from scipy.spatial.transform import Rotation
 
     rclpy.init()
@@ -57,10 +60,11 @@ def main():
     if shared_sources - set(sources):
         raise ValueError("Shared decode preview requires a configured stereo rectification source")
     buffer = Buffer()
-    _listener = TransformListener(buffer, node)
     broadcaster = StaticTransformBroadcaster(node)
     infos = {name: None for name in sources}
     calibration = [None]
+    input_lock = threading.Lock()
+    input_generation = 0
     queues = {name: queue.Queue(maxsize=8) for name in sources}
     reset = {name: threading.Event() for name in sources}
     stop = threading.Event()
@@ -82,7 +86,39 @@ def main():
             info_publishers[key] = node.create_publisher(CameraInfo, view[side + "_info_topic"], 2)
     status_publisher = node.create_publisher(String, f"/{namespace}/rig/status", 2)
 
+    def clear_inputs():
+        nonlocal buffer, input_generation
+        with input_lock:
+            input_generation += 1
+            calibration[0] = None
+            buffer = Buffer()
+            for source, pending in queues.items():
+                infos[source] = None
+                while True:
+                    try:
+                        pending.get_nowait()
+                    except queue.Empty:
+                        break
+
+    def on_tf(message, *, static=False):
+        with input_lock:
+            apply = buffer.set_transform_static if static else buffer.set_transform
+            for transform in message.transforms:
+                apply(transform, "camera_inputs")
+
+    node.events = DiagnosticEvents(node.get_logger())
+    inputs = CameraInputs(node, before_reconnect=clear_inputs)
+    inputs.create_subscription(TFMessage, "/tf", on_tf, 100)
+    inputs.create_subscription(
+        TFMessage, "/tf_static", lambda message: on_tf(message, static=True),
+        QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+    )
+
     def configure():
+        with input_lock:
+            configure_rig()
+
+    def configure_rig():
         if any(info is None for info in infos.values()):
             return
         try:
@@ -140,6 +176,7 @@ def main():
         headers = {}
         last_output = None
         last_input = None
+        decoder_generation = 0
         sequence = H264ReferenceSequence()
         period = int(1e9 / output_hz)
         def selected(pts):
@@ -163,17 +200,22 @@ def main():
             decoder = open_decoder()
             while not stop.is_set():
                 try:
-                    message = queues[index].get(timeout=.1)
+                    generation, message = queues[index].get(timeout=.1)
                 except queue.Empty:
                     continue
+                if generation != input_generation:
+                    continue
+                reconnected = generation != decoder_generation
+                if reconnected:
+                    sequence = H264ReferenceSequence()
                 stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
                 data = bytes(message.data)
                 contiguous = sequence.observe(data)
                 capture_gap = contiguous is True and last_input is not None and 0 < stamp - last_input < min(8, sequence.modulus - 1) * 1e9 / source_fps
-                if reset[index].is_set() or contiguous is False or (last_input is not None and not 0 < stamp-last_input <= max_gap_ns and not capture_gap):
+                if reconnected or reset[index].is_set() or contiguous is False or (last_input is not None and not 0 < stamp-last_input <= max_gap_ns and not capture_gap):
                     metrics[index]["reference_resets"] += 1
                     decoder.gate.reset()
-                    if last_input is not None and stamp <= last_input:
+                    if reconnected or (last_input is not None and stamp <= last_input):
                         decoder.close()
                         if shared is not None:
                             shared.close()
@@ -181,6 +223,7 @@ def main():
                         decoder = open_decoder()
                         headers.clear()
                         last_output = None
+                        decoder_generation = generation
                     reset[index].clear()
                 last_input = stamp
                 if decoder.push(data, stamp):
@@ -226,8 +269,11 @@ def main():
                         info.p = rectification.projections[eye].flatten().tolist()
                         metrics[index]["message_ms"] += (time.perf_counter() - started) * 1000
                         started = time.perf_counter()
-                        info_publishers[(name, side)].publish(info)
-                        publishers[(name, side)].publish(output)
+                        with input_lock:
+                            if generation != input_generation or calibration[0] is not value:
+                                continue
+                            info_publishers[(name, side)].publish(info)
+                            publishers[(name, side)].publish(output)
                         metrics[index]["publish_ms"] += (time.perf_counter() - started) * 1000
                         key = name + "/" + side
                         published = metrics[index]["published"]
@@ -251,13 +297,14 @@ def main():
     threads = []
     for index in sources:
         def on_info(message, index=index):
-            infos[index] = message
+            with input_lock:
+                infos[index] = message
         def on_image(message, index=index):
             if message.format.lower() != "h264":
                 return
             metrics[index]["received"] += 1
             try:
-                queues[index].put_nowait(message)
+                queues[index].put_nowait((input_generation, message))
             except queue.Full:
                 metrics[index]["queue_resets"] += 1
                 reset[index].set()
@@ -266,11 +313,12 @@ def main():
                         queues[index].get_nowait()
                     except queue.Empty:
                         break
-        node.create_subscription(CameraInfo, streams[index]["camera_info_topic"], on_info, qos_profile_sensor_data)
-        node.create_subscription(CompressedImage, streams[index]["topic"], on_image, 8)
+        inputs.create_subscription(CameraInfo, streams[index]["camera_info_topic"], on_info, qos_profile_sensor_data)
+        inputs.create_subscription(CompressedImage, streams[index]["topic"], on_image, 8)
         thread = threading.Thread(target=worker, args=(index,), daemon=True)
         thread.start()
         threads.append(thread)
+    inputs.start()
     node.create_timer(.5, configure)
     def publish_metrics():
         value = calibration[0]
@@ -286,6 +334,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        inputs.close()
         stop.set()
         for thread in threads:
             thread.join(timeout=3)

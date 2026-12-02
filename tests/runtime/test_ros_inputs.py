@@ -37,7 +37,12 @@ def test_raw_input_has_its_own_executor_across_participant_refresh(monkeypatch):
         get_name=lambda: "dashboard",
         events=Mock(),
     )
-    inputs = ros_inputs.CameraInputs(owner)
+    def clear_before_reconnect():
+        assert all(executor.shutdown.called for executor in executors)
+        assert len(nodes) == 2
+
+    before_reconnect = Mock(side_effect=clear_before_reconnect)
+    inputs = ros_inputs.CameraInputs(owner, before_reconnect=before_reconnect)
     raw_args = (object(), "/head/h264", Mock(), Mock())
     wrist_args = (object(), "/wrist/image", Mock(), Mock())
     group = object()
@@ -55,7 +60,9 @@ def test_raw_input_has_its_own_executor_across_participant_refresh(monkeypatch):
     inputs.set_preview_fallback("/wrist/shared", fallback_args, {})
     assert nodes[0][0].create_subscription.call_args_list.count(call(*fallback_args)) == 1
 
+    before_reconnect.assert_not_called()
     inputs.refresh(frozenset())
+    before_reconnect.assert_called_once_with()
     for previous in executors[:2]:
         previous.shutdown.assert_called_once()
     assert all(value.join.called for value, _ in threads[:2])
