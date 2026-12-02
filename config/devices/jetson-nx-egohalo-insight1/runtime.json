@@ -1,0 +1,25 @@
+{
+  "rosbag_dir": "rosbags",
+  "results_dir": "outputs/results",
+  "max_cache_size": 1073741824,
+  "record_topics": [],
+  "capture_session": {
+    "operator": "unknown"
+  },
+  "preflight": {
+    "camera_stale_sec": 2.0,
+    "pose_stale_sec": 2.0,
+    "minimum_free_gb": 5.0,
+    "require_primary_storage": false,
+    "require_mapping": true,
+    "require_localization": true
+  },
+  "active_qc": {
+    "sustain_sec": 3.0,
+    "camera_stale_sec": 2.0,
+    "minimum_free_gb": 2.0
+  },
+  "localization": {
+    "gripper_mask_height_ratio": 0.0
+  }
+}

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from deploy.migrate_release import migrate
 from insight_capture.runtime import camera_profiles as profiles
 from insight_capture.core.config import build_dashboard_config
 from insight_capture.media.preview_config import preview_description
@@ -77,6 +78,62 @@ def test_insight1_uses_live_topics_and_egohalo_link(config):
     assert set(graph).issubset(build_default_topics(settings))
     assert build_dashboard_config(settings)["cameras"][1]["type"] == "compressed"
     assert all("/insight3_" not in topic for topic in build_default_topics(settings))
+
+
+def test_insight1_probe_keeps_the_discovered_domain(monkeypatch):
+    link = profiles.CameraLink("test-usb", 1, "169.254.20.2")
+    camera = {**vars(link), "host": "169.254.20.1", "namespace": "insight1_a", "ros_domain_id": 0}
+    monkeypatch.setattr(profiles, "discover_camera", lambda link, host: dict(camera))
+    responses = {
+        "participant": {},
+        "product-names": {"success": True, "data": ["insight1"]},
+    }
+    monkeypatch.setattr(profiles, "json_request", lambda url, timeout: responses[url.rsplit("/", 1)[1]])
+
+    assert profiles.probe(link, fallback_host=camera["host"])["ros_domain_id"] == 0
+
+
+def test_dual_insight1_domain_zero_profile_survives_release_migration(tmp_path):
+    profile = profiles.DUAL_INSIGHT1
+    templates = profiles.ROOT / "config"
+    config = tmp_path / "config"
+    shutil.copytree(templates / "devices" / profile, config)
+    (config / ".device").write_text(profile + "\n")
+    settings = profiles.read_json(config / "cameras.json")
+
+    assert migrate(tmp_path, templates)["profile"] == profile
+    assert profiles.read_json(config / "cameras.json") == settings
+    dashboard = build_dashboard_config(settings)
+    assert settings["ros_domain_id"] == 0
+    assert {camera.get("ros_domain_id", settings["ros_domain_id"]) for camera in settings["cameras"]} == {0}
+    assert len(dashboard["cameras"]) == 6
+    wrists = {item["namespace"]: item["teleop_role"] for item in settings["cameras"] if item["name"] != "egohalo"}
+    assert wrists == {"insight1_a": "right_hand", "insight1_b": "left_hand"}
+    images = set(settings["distributed_recording"]["image_topics"])
+    assert {topic for topic in images if topic.startswith("/insight1_")} == {
+        f"/{wrist}/camera/{stream}/image_raw/compressed" for wrist in wrists for stream in ("infra1", "infra2")
+    }
+    assert images <= set(build_default_topics(settings))
+
+
+def test_dual_insight1_domain_zero_uses_template_without_cross_domain_topics(config, monkeypatch):
+    peers = network("egohalo", *profiles.INSIGHT1_WRISTS)
+    peers[1]["ros_domain_id"] = 0
+    peers[2]["ros_domain_id"] = 20
+    assert profiles.detect(peers, {}) is None
+    peers[2]["ros_domain_id"] = 0
+    candidate = profiles.detect(peers, {})
+    monkeypatch.setattr(profiles, "capture_status", lambda *args, **kwargs: pytest.fail("Domain 0 uses the template"))
+
+    settings = profiles.pending_settings(config, candidate, 8765)
+    assert settings["ros_domain_id"] == 0
+    assert all("relay_host_address" not in camera for camera in settings["cameras"])
+    assert {device["name"]: device["host"] for device in settings["distributed_recording"]["clock_devices"]} == {
+        peer["namespace"]: peer["host"] for peer in peers
+    }
+    profiles.write_json(config / "cameras.json", settings)
+    (config / ".device").write_text(candidate["profile"] + "\n")
+    assert profiles.pending_settings(config, candidate, 8765) is None
 
 
 def test_uvc_profile_records_jpeg_without_synthetic_vio(config):

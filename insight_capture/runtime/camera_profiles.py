@@ -26,10 +26,12 @@ UQ2168_DATA = ("frame_timing", "imu_raw", "uvc_metadata")
 UQ2168_LABELS = {"left": "腕部 1", "right": "腕部 2"}
 HEAD = "egohalo"
 BASE_EGO = "jetson-nx-egohalo"
+DUAL_INSIGHT1 = BASE_EGO + "-insight1"
+INSIGHT1_WRISTS = ("insight1_a", "insight1_b")
 PROFILES = {
     "jetson-nx": {"insight9_a", "insight3_a", "insight3_b"},
     BASE_EGO: {HEAD, "insight3_a", "insight3_b"},
-    BASE_EGO + "-insight1": {HEAD, "insight1_a", "insight1_b"},
+    DUAL_INSIGHT1: {HEAD, *INSIGHT1_WRISTS},
     BASE_EGO + "-uvc": {HEAD, "uvc_left", "uvc_right"},
 }
 NAMES = set.union(*PROFILES.values())
@@ -159,9 +161,13 @@ def detect(network, usb):
     if len(matches) != 1 or set(names) != PROFILES[matches[0]]:
         return None
     profile = matches[0]
-    peers = {camera["namespace"]: {key: camera[key] for key in ("host", "address", "index")}
+    peers = {camera["namespace"]: {key: camera[key] for key in ("host", "address", "index", "ros_domain_id")
+                                    if key in camera}
              for camera in network if camera["namespace"] in PROFILES[profile]}
     if len({p["host"] for p in peers.values()}) != len(peers):
+        return None
+    if profile == DUAL_INSIGHT1 and len({peers[name]["ros_domain_id"] for name in INSIGHT1_WRISTS
+                                         if "ros_domain_id" in peers[name]}) > 1:
         return None
     return {"profile": profile, "peers": peers,
             "usb": {role: {key: device[key] for key in ("product", "serial", "port")}
@@ -227,6 +233,11 @@ def mono_stream(namespace, topics):
             "camera_info_topic": info if topics.get(info) == ["sensor_msgs/msg/CameraInfo"] else ""}
 
 
+def insight1_domain_zero(candidate):
+    return candidate["profile"] == DUAL_INSIGHT1 and all(
+        candidate["peers"][name].get("ros_domain_id") == 0 for name in INSIGHT1_WRISTS)
+
+
 def render(config, candidate, status):
     profile, peers = candidate["profile"], candidate["peers"]
     if profile == "jetson-nx":
@@ -240,6 +251,8 @@ def render(config, candidate, status):
 
     active = (config / ".device").read_text().strip()
     cameras = read_json(config / "cameras.json") if active == profile else None
+    if insight1_domain_zero(candidate) and (cameras is None or cameras["ros_domain_id"] != 0):
+        cameras = read_json(config / "devices" / profile / "cameras.json")
     is_uvc = profile.endswith("-uvc")
     uq2168 = is_uvc and all(candidate["usb"][role]["product"] == UQ2168_PRODUCT for role in ROLES)
     if is_uvc and cameras is not None:
@@ -253,8 +266,7 @@ def render(config, candidate, status):
             distributed = cameras["distributed_recording"]
             distributed["image_topics"] = [topic for topic in distributed["image_topics"]
                                            if topic.startswith("/egohalo/")]
-            for index, (role, insight1_name) in enumerate(zip(("right", "left"),
-                                                             ("insight1_a", "insight1_b"))):
+            for index, (role, insight1_name) in enumerate(zip(("right", "left"), INSIGHT1_WRISTS)):
                 if profile.endswith("-uvc"):
                     name = "uvc_" + role
                     stream = {"name": name, "topic": f"/{name}/camera/image_raw/compressed",
@@ -301,7 +313,8 @@ def render(config, candidate, status):
                     camera["uvc_binding"] = bindings.get(role, {})
                     camera["dashboard_label"] = camera["name"]
     head = next(camera for camera in cameras["cameras"] if camera["teleop_role"] == "head")
-    head["relay_host_address"] = peers[HEAD]["address"]
+    if int(head.get("ros_domain_id", cameras["ros_domain_id"])) != int(cameras["ros_domain_id"]):
+        head["relay_host_address"] = peers[HEAD]["address"]
     distributed = cameras["distributed_recording"]
     distributed["ego_url"] = f"http://{peers[HEAD]['host']}:8765"
     prior_devices = {device["name"].lower().replace(" ", "_"): device
@@ -338,7 +351,8 @@ def capture_lock(config):
 def pending_settings(config, candidate, port):
     active = (config / ".device").read_text().strip()
     profile = candidate["profile"]
-    status = capture_status(port, topics=True) if profile.endswith("-insight1") and active != profile else {}
+    needs_topics = profile == DUAL_INSIGHT1 and active != profile and not insight1_domain_zero(candidate)
+    status = capture_status(port, topics=True) if needs_topics else {}
     cameras = render(config, candidate, status)
     if profile == active and cameras == read_json(config / "cameras.json"):
         return None

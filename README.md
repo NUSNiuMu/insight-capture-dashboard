@@ -14,15 +14,19 @@
 | --- | --- |
 | `jetson-nx` | Insight9 + 双 Insight3 |
 | `jetson-nx-egohalo` | EgoHalo + 双 Insight3 |
+| `jetson-nx-egohalo-insight1` | EgoHalo + 双 Insight 1，ROS 域 0 |
 
 ```bash
 ./scripts/select_device.sh jetson-nx-egohalo
 ./scripts/select_device.sh jetson-nx
+./scripts/select_device.sh jetson-nx-egohalo-insight1
 ```
 
 切换会替换 `config/cameras.json` 和 `config/runtime.json`，按配置启停跨域转发、图像校正与编码服务，并重新加载建图定位和后端。录制、保存或手机操作期间拒绝切换。切换后需要重新校准；不要把服务健康检查当作相机有数据的证明。
 
 USB 相机组合按设备报告的命名空间和 ROS Domain 自动接入。同域直接订阅，跨域相机转发到配置中的 Jetson 采集 Domain。更换相机时读取新 USB 设备的 Domain，旧固件缺少读取接口时沿用配置默认值。若头环、双腕与 Jetson 都配置为 Domain 0，则三台相机都直接接入。
+
+双 Insight 1 配置使用 Fast DDS，右腕为 `insight1_a`，左腕为 `insight1_b`。三个 USB 网段与相机端设置见[相机配置说明](docs/CAMERA_PROFILE_AUTO_SWITCH.md#双-insight-1)。
 
 配置模板位于 `config/devices/<profile>/`；现场生成配置、`.env`、录制和处理结果不提交。自定义相机地址、外参或参数需要维护在对应模板中，避免再次选择配置时被默认值覆盖。离线准备配置可以加 `--no-start`，此选项不操作 Docker。
 
