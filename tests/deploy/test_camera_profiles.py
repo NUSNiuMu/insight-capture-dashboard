@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from deploy.migrate_release import migrate
 from insight_capture.runtime import camera_profiles as profiles
 from insight_capture.core.config import build_dashboard_config
 from insight_capture.media.preview_config import preview_description
@@ -77,6 +78,25 @@ def test_insight1_uses_live_topics_and_egohalo_link(config):
     assert set(graph).issubset(build_default_topics(settings))
     assert build_dashboard_config(settings)["cameras"][1]["type"] == "compressed"
     assert all("/insight3_" not in topic for topic in build_default_topics(settings))
+
+
+def test_single_insight1_profile_survives_release_migration(tmp_path):
+    profile = "jetson-nx-egohalo-insight1-single"
+    templates = profiles.ROOT / "config"
+    config = tmp_path / "config"
+    shutil.copytree(templates / "devices" / profile, config)
+    (config / ".device").write_text(profile + "\n")
+    settings = profiles.read_json(config / "cameras.json")
+
+    assert migrate(tmp_path, templates)["profile"] == profile
+    assert profiles.read_json(config / "cameras.json") == settings
+    dashboard = build_dashboard_config(settings)
+    assert settings["ros_domain_id"] == 0
+    assert {camera.get("ros_domain_id", settings["ros_domain_id"]) for camera in settings["cameras"]} == {0}
+    assert {stream["topic"] for stream in dashboard["cameras"] if stream["device_name"] == "insight1"} == {
+        "/camera/camera/infra1/image_raw/compressed", "/camera/camera/infra2/image_raw/compressed",
+    }
+    assert set(settings["distributed_recording"]["image_topics"]) <= set(build_default_topics(settings))
 
 
 def test_uvc_profile_records_jpeg_without_synthetic_vio(config):

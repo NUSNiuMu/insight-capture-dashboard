@@ -64,7 +64,8 @@ def migrate(root: Path, templates: Path) -> dict:
     marker = config / ".device"
     saved_profile = marker.read_text().strip() if marker.is_file() else ""
     if profile == "jetson-nx-egohalo" and saved_profile in {
-            "jetson-nx-egohalo-insight1", "jetson-nx-egohalo-uvc"}:
+            "jetson-nx-egohalo-insight1", "jetson-nx-egohalo-insight1-single",
+            "jetson-nx-egohalo-uvc"}:
         selected_profile = saved_profile
     else:
         selected_profile = profile
