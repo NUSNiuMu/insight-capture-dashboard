@@ -340,3 +340,59 @@ def test_boot_clock_checkpoint_survives_rtc_write_failure(tmp_path):
         else:
             raise AssertionError("Expected RTC write failure to be reported")
     assert path.read_text() == "1796190000\n"
+
+
+def test_usb_ntp_waits_for_trusted_clock_and_revokes_access_on_invalid_time(tmp_path, monkeypatch):
+    from insight_capture.runtime.usb_fallback import UsbFallback
+
+    class EndOfScans(Exception):
+        pass
+
+    host = '169.254.10.1'
+    snapshot = tmp_path / 'cameras.json'
+    boot_clock = tmp_path / 'boot-clock'
+    phone_clock = tmp_path / 'phone-clock.json'
+    now = 92
+    actions = []
+    observed = []
+
+    def next_scan(_delay):
+        nonlocal now
+        observed.append(actions[:])
+        actions.clear()
+        if len(observed) == 1:
+            now = 1609502400  # A plausible factory clock is still untrusted.
+        elif len(observed) == 2:
+            now = 1796190120
+            boot_clock.write_text('1796190000\n')
+        elif len(observed) == 3:
+            now = 92
+        elif len(observed) == 4:
+            now = 1796190240
+            boot_clock.unlink()
+            phone_clock.write_text(json.dumps({'state': 'synced', 'synced_at_epoch_s': now}))
+        else:
+            raise EndOfScans
+
+    monkeypatch.setattr(discovery, 'SNAPSHOT', snapshot)
+    monkeypatch.setattr(discovery, 'BOOT_CLOCK', boot_clock)
+    monkeypatch.setattr(discovery, 'PHONE_CLOCK', phone_clock)
+    monkeypatch.setattr(discovery.threading, 'Thread', lambda **_: SimpleNamespace(start=lambda: None))
+    monkeypatch.setattr(discovery.subprocess, 'run', lambda *a, **k: None)
+    monkeypatch.setattr(discovery, '_chronyc', lambda action, peer: actions.append((action, peer)) or True)
+    monkeypatch.setattr(discovery, 'camera_links', lambda: {discovery.CameraLink('usb0', 1, '169.254.10.2')})
+    monkeypatch.setattr(discovery, 'camera_interfaces', lambda: ())
+    monkeypatch.setattr(discovery, 'dhcp_peer', lambda _: host)
+    monkeypatch.setattr(UsbFallback, 'refresh', lambda *a: [])
+    monkeypatch.setattr(discovery, 'discover_cameras', lambda _: ([{'host': host}], {}))
+    monkeypatch.setattr(discovery, 'restrict_egohalo_arp', lambda _: None)
+    monkeypatch.setattr(discovery.time, 'time', lambda: now)
+    monkeypatch.setattr(discovery.time, 'sleep', next_scan)
+
+    try:
+        discovery.serve_discovery()
+    except EndOfScans:
+        pass
+
+    assert observed == [[], [], [('allow', host)], [('deny', host)], [('allow', host)]]
+    assert json.loads(snapshot.read_text())['cameras'] == [{'host': host}]

@@ -120,11 +120,16 @@ def test_http_clock_probe_validates_and_bounds_fresh_sample(monkeypatch, fault):
     assert elapsed[0] == pytest.approx(.129)
 
 
-@pytest.mark.parametrize('bound,delay,passing', [(2, 4, True), (9.5, 4, False), (6, 12, False)])
-def test_http_wall_clock_keeps_recording_limits(monkeypatch, bound, delay, passing):
+@pytest.mark.parametrize('pairwise_limit,bound,delay,passing', [
+    (10, 2, 4, True), (10, 9.5, 4, False),
+    (None, 19, 4, True), (None, 19.01, 4, False), (None, 6, 12, False),
+])
+def test_http_wall_clock_keeps_recording_limits(monkeypatch, pairwise_limit, bound, delay, passing):
     ego, wrist = '169.254.10.1', '169.254.20.1'
-    config = {'ego_url': f'http://{ego}:8765', 'max_pairwise_clock_bound_ms': 10, 'ntp_samples': 1,
+    config = {'ego_url': f'http://{ego}:8765', 'ntp_samples': 1,
               'clock_devices': [{'name': 'EgoHalo', 'host': ego}, {'name': 'Wrist', 'host': wrist}]}
+    if pairwise_limit is not None:
+        config['max_pairwise_clock_bound_ms'] = pairwise_limit
 
     def http(host):
         return {'host': host, 'method': 'HTTP', 'offset_bound_ms': bound if host == ego else 1,

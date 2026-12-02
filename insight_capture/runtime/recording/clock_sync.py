@@ -19,6 +19,7 @@ from insight_capture.runtime.discovery import json_request, resolved_cameras, st
 
 NTP_EPOCH = 2_208_988_800
 CLOCK_SAMPLE_TOLERANCE_SEC = 0.005
+DEFAULT_CLOCK_BOUND_MS = 20
 
 
 def _wall_clock_sample():
@@ -147,7 +148,7 @@ def measure_clocks(config: dict, *, include_usb_devices=False) -> dict:
     started = time.monotonic()
     devices = config["clock_devices"]
     peers = resolved_cameras() if config.get('discover_usb') else None
-    limit = float(config.get("max_clock_bound_ms", 10))
+    limit = float(config.get("max_clock_bound_ms", DEFAULT_CLOCK_BOUND_MS))
     rtt_limit = float(config.get("max_ntp_rtt_ms", 10))
     ntp_samples = int(config.get("ntp_samples", 3))
 
@@ -211,7 +212,7 @@ def measure_clocks(config: dict, *, include_usb_devices=False) -> dict:
         results = dict(executor.map(timed_measure, devices))
     bounds = sorted((item.get("offset_bound_ms", float("inf")) for item in results.values()), reverse=True)
     pairwise_bound = sum(bounds[:2]) if bounds else None
-    pairwise_limit = float(config.get("max_pairwise_clock_bound_ms", 20))
+    pairwise_limit = float(config.get("max_pairwise_clock_bound_ms", DEFAULT_CLOCK_BOUND_MS))
     boot_ready = not config.get('continuous_camera_clock') or set(results).issubset(startup_ready())
     report = {
         "startup_ready": boot_ready,

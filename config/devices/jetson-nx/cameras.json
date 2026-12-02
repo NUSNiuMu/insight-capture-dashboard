@@ -123,7 +123,7 @@
       }
     ],
     "ntp_samples": 3,
-    "max_clock_bound_ms": 10,
+    "max_clock_bound_ms": 20,
     "max_pairwise_clock_bound_ms": 20,
     "max_ntp_rtt_ms": 10,
     "discover_usb": true,

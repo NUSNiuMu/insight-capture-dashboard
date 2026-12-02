@@ -127,6 +127,10 @@ def test_release_migrates_the_legacy_default_domain_and_preserves_site_settings(
     settings["ros_domain_id"] = 20
     settings["cameras"][0]["ros_domain_id"] = 20
     settings["cameras"][0]["dashboard_label"] = "Site label"
+    section = "clock_sync" if profile == "jetson-nx" else "distributed_recording"
+    assert settings[section]["max_clock_bound_ms"] == settings[section]["max_pairwise_clock_bound_ms"] == 20
+    settings[section]["max_clock_bound_ms"] = 10
+    settings[section]["max_pairwise_clock_bound_ms"] = 10 if profile == "jetson-nx" else 18
     active = config / "cameras.json"
     profiles.write_json(active, settings)
     template = config / "devices" / profile / "cameras.json"
@@ -142,6 +146,9 @@ def test_release_migrates_the_legacy_default_domain_and_preserves_site_settings(
         changed = profiles.read_json(path)
         assert changed["ros_domain_id"] == changed["cameras"][0]["ros_domain_id"] == 0
         assert changed["cameras"][0]["dashboard_label"] == "Site label"
+        assert changed[section]["max_clock_bound_ms"] == 20
+        assert changed[section]["max_pairwise_clock_bound_ms"] == (20 if profile == "jetson-nx" else 18)
+        assert changed[section]["max_ntp_rtt_ms"] == settings[section]["max_ntp_rtt_ms"]
         assert profiles.read_json(Path(result["backup"]) / path.relative_to(tmp_path)) == settings
     assert env.read_text() == 'INSIGHT_VERSION=v2.2.10\nROS_DOMAIN_ID=0 # old default\n'
     assert not migrate(tmp_path, templates)["changed"]

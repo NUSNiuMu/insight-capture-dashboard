@@ -243,12 +243,17 @@ def persist_boot_clock(path=BOOT_CLOCK):
                    check=True, capture_output=True, text=True, timeout=4)
 
 
-def restore_boot_clock(path=BOOT_CLOCK):
+def read_boot_clock(path):
     try:
         epoch = int(path.read_text())
     except (OSError, ValueError):
-        return
-    if MIN_CLOCK_EPOCH <= epoch < MAX_CLOCK_EPOCH and time.time() < epoch:
+        return None
+    return epoch if MIN_CLOCK_EPOCH <= epoch < MAX_CLOCK_EPOCH else None
+
+
+def restore_boot_clock(path=BOOT_CLOCK):
+    epoch = read_boot_clock(path)
+    if epoch is not None and time.time() < epoch:
         time.clock_settime(time.CLOCK_REALTIME, epoch)
         print(f'Restored the last trusted UTC epoch: {epoch}', flush=True)
 
@@ -256,11 +261,30 @@ def restore_boot_clock(path=BOOT_CLOCK):
 def phone_clock_status():
     try:
         result = json.loads(PHONE_CLOCK.read_text())
-        if result.get('state') == 'synced':
+        if isinstance(result, dict) and result.get('state') == 'synced':
             return result
     except (OSError, ValueError, AttributeError):
         pass
     return {'state': 'idle', 'source': 'phone'}
+
+
+def ntp_clock_ready():
+    now = time.time()
+    if not MIN_CLOCK_EPOCH <= now < MAX_CLOCK_EPOCH:
+        return False
+    epoch = read_boot_clock(BOOT_CLOCK)
+    if epoch is not None and epoch <= now:
+        return True
+    epoch = phone_clock_status().get('synced_at_epoch_s')
+    return type(epoch) in (int, float) and MIN_CLOCK_EPOCH <= epoch <= now
+
+
+def publish_phone_clock(result):
+    # /run survives service restarts and is recreated on the next host boot.
+    temporary = PHONE_CLOCK.with_suffix('.tmp')
+    temporary.write_text(json.dumps(result))
+    temporary.chmod(0o644)
+    os.replace(temporary, PHONE_CLOCK)
 
 
 def json_request(url, body=None, timeout=4):
@@ -506,6 +530,9 @@ def synchronize_phone_clock(body):
             time.clock_settime(time.CLOCK_REALTIME, time.time() + offset)
         result = {'state': 'synced', 'synced_at_epoch_s': time.time(), 'correction_s': offset}
         if not resync:
+            result.update(source='phone', adjusted=adjusted)
+            # Start serving NTP before acquisition restarts that may wait for it.
+            publish_phone_clock(result)
             try:
                 persist_boot_clock()
             except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -544,13 +571,7 @@ def synchronize_phone_clock(body):
                 if resync:
                     raise RuntimeError("; ".join(f"{name}: {error}" for name, error in recovery_errors.items()))
                 result["camera_recovery_errors"] = recovery_errors
-        if not resync:
-            # /run survives service restarts, and is recreated on the next host boot.
-            result.update(source='phone', adjusted=adjusted)
-            temporary = PHONE_CLOCK.with_suffix('.tmp')
-            temporary.write_text(json.dumps(result))
-            temporary.chmod(0o644)
-            os.replace(temporary, PHONE_CLOCK)
+                publish_phone_clock(result)
         return result
     finally:
         os.close(descriptor)
@@ -609,7 +630,6 @@ def serve_discovery():
     threading.Thread(target=recover_camera_startup, daemon=True).start()
     threading.Thread(target=serve_phone_clock, daemon=True).start()
     while True:
-        # Permit clock access before the acquisition and camera API are ready.
         leases = {}
         for link in camera_links():
             try:
@@ -625,6 +645,9 @@ def serve_discovery():
             print(f'EgoHalo USB fallback: {error}', flush=True)
             recovered = {}
         current = set(leases.values()) | set(recovered.values())
+        # Chrony's local reference otherwise serves the uninitialized boot clock.
+        if not ntp_clock_ready():
+            current.clear()
         # A chronyd that is restarting or briefly unreachable must not end this
         # daemon: the snapshot would go stale and block recording. Keep the host
         # in `allowed` when a change failed so the next pass retries it.

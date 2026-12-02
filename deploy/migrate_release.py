@@ -56,13 +56,20 @@ def migrate(root: Path, templates: Path) -> dict:
             pass
         write_file(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
-    def migrate_default_domain(path, settings):
-        if not settings or settings.get("ros_domain_id", 0) not in (0, 20):
+    def migrate_camera_defaults(path, settings):
+        if not settings:
             return
-        settings["ros_domain_id"] = 0
-        for camera in settings.get("cameras", []):
-            if camera.get("ros_domain_id") == 20:
-                camera["ros_domain_id"] = 0
+        if settings.get("ros_domain_id", 0) in (0, 20):
+            settings["ros_domain_id"] = 0
+            for camera in settings.get("cameras", []):
+                if camera.get("ros_domain_id") == 20:
+                    camera["ros_domain_id"] = 0
+        for section in ("clock_sync", "distributed_recording"):
+            clocks = settings.get(section)
+            if isinstance(clocks, dict):
+                for key in ("max_clock_bound_ms", "max_pairwise_clock_bound_ms"):
+                    if clocks.get(key) == 10:
+                        clocks[key] = 20
         write(path, settings)
 
     def fill(default, current):
@@ -101,11 +108,11 @@ def migrate(root: Path, templates: Path) -> dict:
             camera["avatar_model"] = model.replace("iron-man_helmet_mk3_clean.glb", "iron-man_helmet_mk3_optimized.glb")
         cameras = upgraded
         write(config / "cameras.json", cameras)
-    migrate_default_domain(config / "cameras.json", cameras)
+    migrate_camera_defaults(config / "cameras.json", cameras)
     for template in (templates / "devices").glob("*/cameras.json"):
         installed = config / template.relative_to(templates)
         if installed.is_file():
-            migrate_default_domain(installed, read(installed, {}))
+            migrate_camera_defaults(installed, read(installed, {}))
     env = root / ".env"
     if cameras.get("ros_domain_id") == 0 and env.is_file():
         content = env.read_text()

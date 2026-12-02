@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from .clock_sync import measure_clocks
+from .clock_sync import DEFAULT_CLOCK_BOUND_MS, measure_clocks
 from .distributed_merge import file_hash, merge_session, write_json
 from .ego_participant import EgoParticipant
 from .storage import valid_recording_subdirectory
@@ -235,7 +235,7 @@ class DistributedRecordingManager:
             self._session.setdefault("clock_samples", []).append(clocks)
             wall, mono = self._baseline or (time.time(), time.monotonic())
             step_ms = abs((time.time() - wall) - (time.monotonic() - mono)) * 1000
-            if not clocks["ok"] or step_ms > float(self.config.get("max_clock_bound_ms", 10)):
+            if not clocks["ok"] or step_ms > float(self.config.get("max_clock_bound_ms", DEFAULT_CLOCK_BOUND_MS)):
                 self._session.setdefault("clock_violations", []).append({"at_epoch_s": time.time(), "reason": "clock check failed or Jetson clock step", "wall_monotonic_delta_ms": step_ms})
             self._save()
 
