@@ -29,6 +29,7 @@ from std_srvs.srv import Empty
 from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformBroadcaster, StaticTransformBroadcaster, TransformException
 
+from insight_capture.core.config import dashboard_streams
 from .geometry import PoseSample, matrix_from_pose, matrix_from_transform
 from .looper_backend import LooperBackend
 from .looper_features import stereo_arrays, query_arrays
@@ -58,10 +59,18 @@ def gray(message):
     return raw[:rows * message.step].reshape(rows, message.step)[:, :message.width].copy()
 
 
+def calibrated_jpeg(message, info):
+    try:
+        image = cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_GRAYSCALE)
+    except cv2.error:
+        return None
+    return image if image is not None and image.shape == (info.height, info.width) else None
+
+
 @dataclass
 class CameraState:
     mono: bool = False
-    mono_maps: tuple | None = None
+    rectification_maps: tuple | None = None
     last_mono_frame: float = 0.
     buffer: PoseBuffer = field(default_factory=PoseBuffer)
     odometry: FrameOdometry = field(default_factory=FrameOdometry)
@@ -108,6 +117,11 @@ class LooperNode(Node):
             "center_left_frame": name + "_camera_left",
             "center_right_frame": name + "_camera_right",
         } for name in self.names[1:]}
+        for name, camera in wrists.items():
+            if camera.get("wrist_fisheye_vio"):
+                stream = dashboard_streams(camera)[0]
+                self.inputs[name].update(left_info_topic=stream["camera_info_topic"],
+                                         left_image_topic=stream["topic"], fisheye_jpeg=True)
         self.inputs[self.head] = config["mapping"]
         self.cameras = {name: CameraState(mono=bool(wrists.get(name, {}).get("local_uvc")))
                         for name in self.names}
@@ -175,7 +189,8 @@ class LooperNode(Node):
                                      lambda m, n=name: self.on_vio(n, m), qos_profile_sensor_data)
             self.camera_inputs.create_subscription(Imu, f"/{name}/camera/imu",
                                      lambda m, n=name: self.on_imu(n, m), qos_profile_sensor_data)
-            if name == self.head:
+            fisheye_jpeg = inputs.get("fisheye_jpeg", False)
+            if name == self.head or fisheye_jpeg:
                 self.camera_inputs.create_subscription(PoseStamped, f"/{name}/camera/vio_image",
                     lambda m, n=name: self.on_frame_pose(n, m.header, m.pose), qos_profile_sensor_data)
             else:
@@ -183,8 +198,11 @@ class LooperNode(Node):
                     lambda m, n=name: self.on_frame_pose(n, m.header, m.pose.pose), qos_profile_sensor_data)
             self.camera_inputs.create_subscription(String, f"/{name}/camera/vio_status",
                                      lambda m, n=name: self.on_tracking(n, m.data), 1)
-            self.camera_inputs.create_subscription(Image, inputs["left_image_topic"],
-                                     lambda m, n=name: self.on_image(n, 0, m), qos_profile_sensor_data)
+            self.camera_inputs.create_subscription(
+                CompressedImage if fisheye_jpeg else Image, inputs["left_image_topic"],
+                lambda m, n=name: self.on_image(n, 0, m),
+                QoSProfile(depth=2, reliability=ReliabilityPolicy.RELIABLE) if fisheye_jpeg else qos_profile_sensor_data,
+            )
         self.camera_inputs.create_subscription(CameraInfo, self.inputs[self.head]["right_info_topic"],
                                  lambda m: setattr(self, "right_info", m), qos_profile_sensor_data)
         self.camera_inputs.create_subscription(Image, self.inputs[self.head]["right_image_topic"],
@@ -210,14 +228,22 @@ class LooperNode(Node):
             for tf in message.transforms:
                 self.tf_buffer.set_transform_static(tf, "camera_inputs")
 
-    def configure(self, name):
+    def configure(self, name, infos=None):
         state = self.cameras[name]
         inputs = self.inputs[name]
-        infos = [state.info, self.right_info] if name == self.head else [state.info]
+        fisheye_jpeg = inputs.get("fisheye_jpeg", False)
+        if infos is None:
+            infos = (state.info, self.right_info) if name == self.head else (state.info,)
         eyes = ("left", "right") if name == self.head else ("left",)
         missing = [f"{name}/{eye}/CameraInfo" for eye, info in zip(eyes, infos)
                    if info is None or not info.header.frame_id or info.width <= 0 or info.height <= 0
-                   or not np.isfinite([*info.p, *info.r]).all() or info.p[0] <= 0 or info.p[5] <= 0]
+                   or (not fisheye_jpeg and (not np.isfinite([*info.p, *info.r]).all()
+                                            or info.p[0] <= 0 or info.p[5] <= 0))]
+        if fisheye_jpeg and not missing:
+            info = infos[0]
+            if (info.distortion_model != "equidistant" or len(info.d) != 4
+                    or not np.isfinite([*info.k, *info.d]).all() or min(info.k[0], info.k[4]) <= 0):
+                missing.append(f"{name}/left/CameraInfo: expected valid equidistant intrinsics")
         if missing:
             self.wait_for_inputs(name, missing)
             return False
@@ -233,29 +259,40 @@ class LooperNode(Node):
         if name != self.head and not self.ready:
             self.wait_for_inputs(name, [self.head + "/geometry"])
             return False
-        models = []
-        for i, info in enumerate(infos):
-            extrinsic = self.lookup(imu, infos[0].header.frame_id)
-            rectified = np.eye(4)
-            rectified[:3, :3] = np.asarray(infos[0].r).reshape(3, 3).T
-            extrinsic = extrinsic @ rectified
-            P = np.asarray(info.p).reshape(3, 4)
-            K = P[:, :3]
-            if i == 1:
-                relative = np.eye(4)
-                relative[:3, 3] = -np.linalg.solve(K, P[:, 3])
-                extrinsic = extrinsic @ relative
-            models.append({"width": info.width, "height": info.height,
-                           "intrinsics": [K[0, 0], K[1, 1], K[0, 2], K[1, 2]],
-                           "imu_from_camera": extrinsic.tolist()})
+        extrinsic = self.lookup(imu, infos[0].header.frame_id)
         left = self.lookup(imu, inputs["center_left_frame"])
         right = self.lookup(imu, inputs["center_right_frame"])
         center = left.copy()
         center[:3, 3] = (left[:3, 3] + right[:3, 3]) / 2
-        identity = tuple((model["width"], model["height"], *np.round(model["intrinsics"], 10),
-                          *np.round(model["imu_from_camera"], 10).ravel()) for model in models)
+        models = []
+        maps = None
+        if fisheye_jpeg:
+            info = infos[0]
+            identity = (info.header.frame_id, info.width, info.height, tuple(info.k), tuple(info.d),
+                        self.head_image_size, tuple(np.round(extrinsic, 10).ravel()))
+        else:
+            rectified = np.eye(4)
+            rectified[:3, :3] = np.asarray(infos[0].r).reshape(3, 3).T
+            rectified_extrinsic = extrinsic @ rectified
+            for i, info in enumerate(infos):
+                P = np.asarray(info.p).reshape(3, 4)
+                K = P[:, :3]
+                camera_extrinsic = rectified_extrinsic
+                if i == 1:
+                    relative = np.eye(4)
+                    relative[:3, 3] = -np.linalg.solve(K, P[:, 3])
+                    camera_extrinsic = rectified_extrinsic @ relative
+                models.append({"width": info.width, "height": info.height,
+                               "intrinsics": [K[0, 0], K[1, 1], K[0, 2], K[1, 2]],
+                               "imu_from_camera": camera_extrinsic.tolist()})
+            identity = tuple((model["width"], model["height"], *np.round(model["intrinsics"], 10),
+                              *np.round(model["imu_from_camera"], 10).ravel()) for model in models)
         identity += (tuple(np.round(center, 10).ravel()),)
         if identity != state.geometry_id:
+            if fisheye_jpeg:
+                model, maps, _ = wrist_rectification(info.k, info.d, np.eye(3), self.head_image_size)
+                model["imu_from_camera"] = extrinsic.tolist()
+                models.append(model)
             with self.processing, self.lock:
                 if name == self.head:
                     self.clear()
@@ -275,7 +312,7 @@ class LooperNode(Node):
                         state.fusion = PoseCorrectionFilter()
                         state.last_match = 0.
                     self.backend.request("camera", camera_id=self.names.index(name) + 1, camera=models[0])
-                state.center = center
+                state.center, state.rectification_maps = center, maps
                 state.geometry_id = identity
             self.events.changed("geometry", name, "ready", "CameraInfo and required TF configured")
         return True
@@ -697,8 +734,9 @@ class LooperNode(Node):
         if state.mono:
             self.prepare_mono(item, state)
             return
+        infos = (state.info, self.right_info) if item.view == self.head else (state.info,)
         try:
-            configured = self.configure(item.view)
+            configured = self.configure(item.view, infos)
         except TransformException as exc:
             self.wait_for_inputs(item.view, [str(exc)])
             return
@@ -707,7 +745,6 @@ class LooperNode(Node):
             return
         if item.view != self.head and not self.wrist_match_allowed(state, item.stamp_ns):
             return
-        infos = (state.info, self.right_info)
         if any(image.header.frame_id != info.header.frame_id
                for image, info in zip(item.images, infos)):
             state.diagnostics = {"state": "waiting_for_inputs", "missing_inputs": [
@@ -726,7 +763,14 @@ class LooperNode(Node):
             if item.view == self.head:
                 self.stats = {**self.stats, **state.diagnostics}
             return
-        item.gray = [gray(m) for m in item.images]
+        if state.rectification_maps is not None:
+            image = calibrated_jpeg(item.images[0], infos[0])
+            if image is None:
+                self.wait_for_inputs(item.view, [f"{item.view}/left/JPEG does not match CameraInfo"])
+                return
+            item.gray = [cv2.remap(image, *state.rectification_maps, cv2.INTER_LINEAR)]
+        else:
+            item.gray = [gray(m) for m in item.images]
         item.odom = matrix_from_pose(pose)
         if item.view == self.head:
             item.arrays = stereo_arrays(*item.gray, self.features.match(*item.gray))
@@ -755,17 +799,14 @@ class LooperNode(Node):
                 if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
                     return
                 self.backend.request("camera", camera_id=self.names.index(item.view) + 1, camera=model)
-                state.geometry_id, state.mono_maps, state.center = identity, maps, center
-        try:
-            image = cv2.imdecode(np.frombuffer(item.images[0].data, np.uint8), cv2.IMREAD_GRAYSCALE)
-        except cv2.error:
-            image = None
-        if image is None or image.shape != (info.height, info.width):
+                state.geometry_id, state.rectification_maps, state.center = identity, maps, center
+        image = calibrated_jpeg(item.images[0], info)
+        if image is None:
             with self.lock:
                 if item.generation == self.generation and item.tracking_epoch == state.tracking_epoch:
                     state.diagnostics = {"state": "waiting_for_inputs", "reason": "uvc_image_calibration_mismatch"}
             return
-        rectified = cv2.remap(image, *state.mono_maps, cv2.INTER_LINEAR)
+        rectified = cv2.remap(image, *state.rectification_maps, cv2.INTER_LINEAR)
         features = self.features.extract(rectified)
         item.gray = [rectified]
         item.arrays = (features.keypoints, features.descriptors)

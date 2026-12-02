@@ -45,3 +45,14 @@ def test_insight9_preview_keeps_head_and_wrists_in_three_view_overview():
     assert [region["id"] for region in preview["overview"]["regions"]] == [
         "insight9_a", "insight3_b", "insight3_a",
     ]
+
+
+def test_insight1_mobile_preview_keeps_both_jpeg_sources():
+    preview = profile_preview("jetson-nx-egohalo-insight1")
+
+    assert preview["default_source"] == "__overview__"
+    assert len(preview["overview"]["regions"]) == 4
+    assert [(s["id"], s["role"], s["topic"]) for s in preview["sources"][-2:]] == [
+        (name, role, f"/{name}/camera/infra1/image_raw/compressed")
+        for name, role in (("insight1_b", "left_hand"), ("insight1_a", "right_hand"))
+    ]

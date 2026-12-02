@@ -320,7 +320,9 @@ void Dashboard::updateLocalization() {
     const auto now = m_clock.elapsed();
     for (auto it = counts.begin(); it != counts.end(); ++it) {
         const auto device = it.key();
-        const bool head = !device.startsWith("insight3_") && !device.startsWith("uvc_");
+        const auto *pose = m_poseByName.value(device);
+        const bool head = pose ? pose->role == "head" :
+            !device.startsWith("insight1_") && !device.startsWith("insight3_") && !device.startsWith("uvc_");
         auto status = statuses.value(head ? "insight9" : device).toMap();
         if (m_lastMappingUpdate < 0 || now - m_lastMappingUpdate > 2500)
             status["online"] = false;

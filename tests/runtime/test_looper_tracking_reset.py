@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 pytest.importorskip("rclpy")
 from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import CameraInfo, CompressedImage
 
 from insight_capture.runtime.diagnostics import DiagnosticEvents
 from insight_capture.runtime.mapping.looper_node import CameraState, LooperNode
@@ -33,6 +34,77 @@ def message(seconds, x=0.):
     value.pose.position.x = x
     value.pose.orientation.w = 1.
     return value
+
+
+def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_path):
+    mapper.names = ("head", "insight1_a", "insight1_b")
+    wrists = mapper.names[1:]
+    mapper.inputs = {name: {"fisheye_jpeg": True, "imu_frame": name + "_camera_imu",
+                            "center_left_frame": name + "_camera_left",
+                            "center_right_frame": name + "_camera_right"} for name in wrists}
+    mapper.cameras = {"head": mapper.cameras["head"],
+                      **{name: CameraState(tracking="TRACKING") for name in wrists}}
+    mapper.status_publishers.update({name: Sink() for name in wrists})
+    mapper.pose_publishers.update({name: Sink() for name in wrists})
+    mapper.frames.update({name: name + "_global" for name in wrists})
+    mapper.work, mapper.prepared = LatestViewQueue(mapper.names), LatestViewQueue(mapper.names)
+    mapper.stop = threading.Event()
+    mapper.head_image_size = (48, 64)
+    mapper.runtime_config = tmp_path / "runtime.json"
+    mapper.runtime_config.write_text('{"localization": {}}')
+    mapper.tf_buffer = S(can_transform=lambda *a: True)
+    mapper.right_info = None
+    mapper.features = S(extract=lambda gray: S(keypoints=np.empty((0, 2)), descriptors=np.empty((0, 256))))
+
+    def lookup(_imu, frame):
+        result = np.eye(4)
+        result[0, 3] = 0.02 if frame.endswith("left") else 0.06
+        return result
+
+    def request(command, **metadata):
+        mapper.backend_calls.append((command, metadata))
+        if command == "localize":
+            result = np.array(metadata["odom_from_imu"])
+            result[1, 3] = 1.
+            return {"localized": True, "verified_relocalization": True, "map_revision": 12,
+                    "map_from_imu": result.tolist(), "inliers": 22}
+
+    mapper.lookup = lookup
+    mapper.backend.request = request
+    jpeg = cv2.imencode(".jpg", np.zeros((48, 64), np.uint8))[1].tobytes()
+    for index, name in enumerate(wrists):
+        state = mapper.cameras[name]
+        state.clock.offset_ns, state.clock.samples = 0, 100
+        info = state.info = CameraInfo(width=64, height=48, distortion_model="equidistant",
+                                      k=[22., 0., 32., 0., 22., 24., 0., 0., 1.],
+                                      d=[-.04, 0., 0., 0.])
+        info.header.frame_id = name + "_camera_left"
+        frame_pose = message(10, x=index + 1.)
+        mapper.on_frame_pose(name, frame_pose.header, frame_pose.pose)
+        image = CompressedImage(header=frame_pose.header, format="jpeg", data=jpeg)
+        image.header.frame_id = info.header.frame_id
+        mapper.on_image(name, 0, image)
+        mapper.prepare(mapper.work.get_nowait())
+        mapper.process(mapper.prepared.get_nowait())
+        assert state.center[0, 3] == pytest.approx(.04)
+
+    assert [command for command, _ in mapper.backend_calls] == ["camera", "localize", "accept"] * 2
+    registered = [args for command, args in mapper.backend_calls if command == "camera"]
+    assert [args["camera_id"] for args in registered] == [2, 3]
+    assert all(args["camera"]["imu_from_camera"][0][3] == .02 for args in registered)
+    queries = [args for command, args in mapper.backend_calls if command == "localize"]
+    assert [args["odom_from_imu"][0][3] for args in queries] == [1., 2.]
+    assert all(args["images"][0].shape == (64, 48) and args["stamp_ns"] == 10**10 for args in queries)
+    mapper.now += 40_000_000
+    for index, name in enumerate(mapper.names):
+        frame_pose = message(10, x=float(index))
+        frame_pose.header.stamp.nanosec = 40_000_000
+        mapper.on_frame_pose(name, frame_pose.header, frame_pose.pose)
+    mapper.publish_poses()
+    mapper.publish_status()
+    for name in wrists:
+        assert mapper.pose_publishers[name].values[-1].header.frame_id == "insight9_map"
+        assert json.loads(mapper.status_publishers[name].values[-1].data)["localized"]
 
 
 def test_two_uvc_wrists_query_the_live_head_map_at_their_exposure_stamps(mapper, tmp_path):

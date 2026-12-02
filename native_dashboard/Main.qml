@@ -136,9 +136,13 @@ ApplicationWindow {
         if (dashboard.playback || dashboard.cameras.length !== 6 ||
                 dashboard.cameras.filter(camera => camera.device === "egohalo").length !== 4)
             return []
-        const wrists = ["uvc_left", "uvc_right"].map(name =>
+        const insight1Wrists = ["insight1_b", "insight1_a"].map(name =>
+            dashboard.cameras.find(camera => camera.name === name))
+        if (insight1Wrists.every(camera => camera))
+            return insight1Wrists
+        const uvcWrists = ["uvc_left", "uvc_right"].map(name =>
             dashboard.cameras.find(camera => camera.uq2168 && camera.name === name))
-        return wrists.every(camera => camera) ? wrists : []
+        return uvcWrists.every(camera => camera) ? uvcWrists : []
     }
     function cameraGroups() {
         if (wristPreviewCameras.length) {
