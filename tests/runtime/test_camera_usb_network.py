@@ -155,6 +155,7 @@ def test_mixed_domain_camera_transport_follows_verified_usb_leases(
     spec.loader.exec_module(network)
     profile = root / 'config/devices/jetson-nx-egohalo/cameras.json'
     config = json.loads(profile.read_text())
+    config['ros_domain_id'] = 20
     peers, configured = [], []
     head = network.CameraLink('usb-head', 11, '192.0.2.2')
     live = {head}
@@ -238,7 +239,9 @@ def test_live_configured_relay_survives_missing_or_stale_discovery(monkeypatch, 
     monkeypatch.setattr(network, "_transport_library", SimpleNamespace(
         insight_set_capture_addresses=lambda value: updates.append(value.decode()) or 0))
     config_path = Path(__file__).resolve().parents[2] / "config/devices/jetson-nx-egohalo/cameras.json"
-    profile = network.configure_ros_network(json.loads(config_path.read_text()), include_relay_links=True)
+    config = json.loads(config_path.read_text())
+    config["ros_domain_id"] = 20
+    profile = network.configure_ros_network(config, include_relay_links=True)
 
     try:
         assert updates[-1] == f"127.0.0.1,{relay.address}"

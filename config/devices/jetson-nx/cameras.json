@@ -1,5 +1,5 @@
 {
-  "ros_domain_id": 20,
+  "ros_domain_id": 0,
   "camera_dds_type": "cyclonedds",
   "dashboard": {
     "trajectory": {

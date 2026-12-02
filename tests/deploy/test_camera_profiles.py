@@ -73,7 +73,7 @@ def test_insight1_uses_live_topics_and_egohalo_link(config):
     assert profiles.render(config, candidate, {}) is None
     settings = profiles.render(config, candidate, {"camera_topics": graph})
     head = settings["cameras"][-1]
-    assert head["relay_host_address"] == candidate["peers"]["egohalo"]["address"]
+    assert head["ros_domain_id"] == settings["ros_domain_id"] == 0
     assert settings["distributed_recording"]["ego_url"] == "http://169.254.1.1:8765"
     assert set(graph).issubset(build_default_topics(settings))
     assert build_dashboard_config(settings)["cameras"][1]["type"] == "compressed"
@@ -114,6 +114,37 @@ def test_dual_insight1_domain_zero_profile_survives_release_migration(tmp_path):
         f"/{wrist}/camera/{stream}/image_raw/compressed" for wrist in wrists for stream in ("infra1", "infra2")
     }
     assert images <= set(build_default_topics(settings))
+
+
+@pytest.mark.parametrize("profile", ["jetson-nx", "jetson-nx-egohalo"])
+def test_release_migrates_the_legacy_default_domain_and_preserves_site_settings(tmp_path, profile):
+    templates = profiles.ROOT / "config"
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / ".device").write_text(profile + "\n")
+    settings = profiles.read_json(templates / "devices" / profile / "cameras.json")
+    assert settings["ros_domain_id"] == 0
+    settings["ros_domain_id"] = 20
+    settings["cameras"][0]["ros_domain_id"] = 20
+    settings["cameras"][0]["dashboard_label"] = "Site label"
+    active = config / "cameras.json"
+    profiles.write_json(active, settings)
+    template = config / "devices" / profile / "cameras.json"
+    template.parent.mkdir(parents=True)
+    profiles.write_json(template, settings)
+    env = tmp_path / ".env"
+    env.write_text('INSIGHT_VERSION=v2.2.10\nROS_DOMAIN_ID="20" # old default\n')
+
+    result = migrate(tmp_path, templates)
+
+    assert result["profile"] == profile
+    for path in (active, template):
+        changed = profiles.read_json(path)
+        assert changed["ros_domain_id"] == changed["cameras"][0]["ros_domain_id"] == 0
+        assert changed["cameras"][0]["dashboard_label"] == "Site label"
+        assert profiles.read_json(Path(result["backup"]) / path.relative_to(tmp_path)) == settings
+    assert env.read_text() == 'INSIGHT_VERSION=v2.2.10\nROS_DOMAIN_ID=0 # old default\n'
+    assert not migrate(tmp_path, templates)["changed"]
 
 
 def test_release_enables_insight1_localization_on_the_installed_domain_zero_profile(tmp_path):

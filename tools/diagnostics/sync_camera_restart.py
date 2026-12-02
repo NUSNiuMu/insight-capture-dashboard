@@ -397,9 +397,9 @@ def measure_image_timestamps(
 def load_ros_domain_id(config_path: Path) -> int:
     try:
         with config_path.open(encoding="utf-8") as stream:
-            return int(json.load(stream).get("ros_domain_id", 20))
+            return int(json.load(stream).get("ros_domain_id", 0))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return 20
+        return 0
 
 
 def print_clock_offsets(title: str, offsets: dict[str, float]) -> None:

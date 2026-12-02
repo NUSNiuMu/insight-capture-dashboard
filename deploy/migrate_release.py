@@ -7,6 +7,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 
 
@@ -28,27 +29,41 @@ def migrate(root: Path, templates: Path) -> dict:
             warnings.append(f"{path}: {exc}; original retained")
             return deepcopy(default)
 
-    def write(path, value):
-        try:
-            if path.is_file() and json.loads(path.read_text()) == value:
-                return
-        except (ValueError, OSError):
-            pass
+    def write_file(path, content):
         previous = path.stat() if path.exists() else None
-        if previous:
+        relative = str(path.relative_to(root))
+        if previous and relative not in changed:
             saved = backup / path.relative_to(root)
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, saved)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name("." + path.name + ".upgrade")
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        temporary.write_text(content)
         if previous:
             os.chmod(temporary, previous.st_mode & 0o777)
         if os.geteuid() == 0:
             owner = previous or root.stat()
             os.chown(temporary, owner.st_uid, owner.st_gid)
         temporary.replace(path)
-        changed.append(str(path.relative_to(root)))
+        if relative not in changed:
+            changed.append(relative)
+
+    def write(path, value):
+        try:
+            if path.is_file() and json.loads(path.read_text()) == value:
+                return
+        except (ValueError, OSError):
+            pass
+        write_file(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+    def migrate_default_domain(path, settings):
+        if not settings or settings.get("ros_domain_id", 0) not in (0, 20):
+            return
+        settings["ros_domain_id"] = 0
+        for camera in settings.get("cameras", []):
+            if camera.get("ros_domain_id") == 20:
+                camera["ros_domain_id"] = 0
+        write(path, settings)
 
     def fill(default, current):
         result = deepcopy(default)
@@ -86,6 +101,18 @@ def migrate(root: Path, templates: Path) -> dict:
             camera["avatar_model"] = model.replace("iron-man_helmet_mk3_clean.glb", "iron-man_helmet_mk3_optimized.glb")
         cameras = upgraded
         write(config / "cameras.json", cameras)
+    migrate_default_domain(config / "cameras.json", cameras)
+    for template in (templates / "devices").glob("*/cameras.json"):
+        installed = config / template.relative_to(templates)
+        if installed.is_file():
+            migrate_default_domain(installed, read(installed, {}))
+    env = root / ".env"
+    if cameras.get("ros_domain_id") == 0 and env.is_file():
+        content = env.read_text()
+        updated = re.sub(r'''(?m)^([ \t]*(?:export[ \t]+)?ROS_DOMAIN_ID[ \t]*=[ \t]*)(?:20|"20"|'20')(?=[ \t]*(?:#|$))''',
+                         r"\g<1>0", content)
+        if updated != content:
+            write_file(env, updated)
     if profile == 'jetson-nx-egohalo':
         relay_addresses = sorted({camera['relay_host_address'] for camera in cameras['cameras']
                                   if camera.get('relay_host_address')})

@@ -27,7 +27,7 @@ services:
     runtime: nvidia
 
     environment:
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-20}  # Must match device firmware settings
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}  # Must match device firmware settings
       # Rosbag names and log timestamps use localtime; without this they'd be
       # 8h behind wall clock on a China-based host (base image is Etc/UTC).
       - TZ=Asia/Shanghai
@@ -132,7 +132,7 @@ services:
     network_mode: host
     ipc: host
     environment:
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-20}
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
       - OPENBLAS_NUM_THREADS=1
     volumes:
       - /run/insight-capture-network:/run/insight-capture-network:ro
@@ -201,7 +201,7 @@ services:
     ipc: host
     init: true
     environment:
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-20}
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
       - DASHBOARD_PORT=${DASHBOARD_PORT:-8765}
     device_cgroup_rules:
       - 'c 81:* rw'
