@@ -301,6 +301,37 @@ class McapRecordingTest(unittest.TestCase):
             self.assertEqual(manager.merge_timings["method"], "single_mcap_publish")
 
 
+    def test_stop_time_clock_failure_does_not_strand_the_bag_in_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staging_root = root / "_staging"
+            staging_root.mkdir()
+            staging = _write_part(
+                staging_root, "capture", "/camera", start_ns=1_000, duration_ns=500, messages=5,
+            )
+            output = root / "capture"
+            manager = object.__new__(RecordingManager)
+            manager._recording_manifest = {
+                "version": 3, "format": "rosbag2", "selected_topics": ["/camera"]
+            }
+            manager._image_header_audit = None
+            manager._network_audit = None
+            manager._lock = threading.Lock()
+            manager._staging_dir = staging
+            manager.merge_state = "finalizing"
+            manager.merge_timings = {}
+            manager._output_lines = deque(maxlen=20)
+            manager._recording_completed_callbacks = []
+            manager.clock_monitor = mock.Mock()
+            manager.clock_monitor.measure.side_effect = ValueError("USB camera discovery is stale")
+
+            manager._publish_single_mcap_session(staging, output)
+
+            self.assertFalse(staging.exists())
+            manifest = json.loads((output / "recording_manifest.json").read_text())
+            self.assertFalse(manifest["clock_stop"]["ok"])
+            self.assertIn("stale", manifest["clock_stop"]["error"])
+
     def test_incomplete_or_mismatched_mcap_is_not_published(self) -> None:
         for fault in ('truncated_footer', 'wrong_count'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:

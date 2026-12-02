@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import shutil
 import subprocess
@@ -70,24 +71,29 @@ class CameraRoutes:
             self.context.node._webrtc_browser_stats[camera_name] = stats
         return web.Response(status=204)
 
-    async def _handle_image_capabilities(self, _request: web.Request) -> web.Response:
-        return web.json_response(self._build_image_capabilities())
+    _GSTREAMER_ELEMENTS = [
+        "webrtcbin",
+        "nice",
+        "nvv4l2h264enc",
+        "nvv4l2h265enc",
+        "nvv4l2decoder",
+        "nvjpegenc",
+        "nvjpegdec",
+        "nvvidconv",
+    ]
 
-    def _build_image_capabilities(self) -> Dict[str, object]:
-        if self.context._image_capabilities_cache is None:
-            self.context._image_capabilities_cache = self._detect_gstreamer_elements(
-                [
-                    "webrtcbin",
-                    "nice",
-                    "nvv4l2h264enc",
-                    "nvv4l2h265enc",
-                    "nvv4l2decoder",
-                    "nvjpegenc",
-                    "nvjpegdec",
-                    "nvvidconv",
-                ]
-            )
+    async def _handle_image_capabilities(self, _request: web.Request) -> web.Response:
         elements = self.context._image_capabilities_cache
+        if elements is None:
+            # gst-inspect can take seconds on a cold registry: keep it off the event loop.
+            elements, complete = await asyncio.to_thread(
+                self._probe_gstreamer_elements, self._GSTREAMER_ELEMENTS
+            )
+            if complete:
+                self.context._image_capabilities_cache = elements
+        return web.json_response(self._build_image_capabilities(elements))
+
+    def _build_image_capabilities(self, elements: Dict[str, bool]) -> Dict[str, object]:
         has_webrtc = self.context.node._webrtc_available_cached
         hardware_encoder = None
         if elements.get("nvv4l2h264enc"):
@@ -137,10 +143,16 @@ class CameraRoutes:
         }
 
     @staticmethod
-    def _detect_gstreamer_elements(elements: List[str]) -> Dict[str, bool]:
+    def _probe_gstreamer_elements(elements: List[str]) -> tuple[Dict[str, bool], bool]:
+        """Return element availability and whether every probe actually completed.
+
+        A timed-out or failed probe says nothing about the element, so callers
+        must not cache an incomplete result as if the element were missing.
+        """
         if shutil.which("gst-inspect-1.0") is None:
-            return {element: False for element in elements}
+            return {element: False for element in elements}, True
         detected = {}
+        complete = True
         for element in elements:
             try:
                 result = subprocess.run(
@@ -153,4 +165,5 @@ class CameraRoutes:
                 detected[element] = result.returncode == 0
             except Exception:
                 detected[element] = False
-        return detected
+                complete = False
+        return detected, complete

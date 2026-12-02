@@ -415,6 +415,15 @@ def serve_phone_clock():
                     pass  # Recovery is complete even when the caller disconnected.
 
 
+def _chronyc(action, host):
+    """Run one chrony ACL change; report whether chronyd accepted it."""
+    try:
+        subprocess.run(['chronyc', action, host], check=True, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def serve_discovery():
     """Publish verified USB peers and reconcile chrony's default-deny ACL."""
     SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
@@ -431,12 +440,14 @@ def serve_discovery():
                 current.add(dhcp_peer(link))
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
-        for host in sorted(allowed - current):
-            subprocess.run(['chronyc', 'deny', host], check=True, capture_output=True)
+        # A chronyd that is restarting or briefly unreachable must not end this
+        # daemon: the snapshot would go stale and block recording. Keep the host
+        # in `allowed` when a change failed so the next pass retries it.
+        undenied = {host for host in allowed - current if not _chronyc('deny', host)}
         # Reapply current peers so a chronyd restart needs no daemon restart.
         for host in sorted(current):
-            subprocess.run(['chronyc', 'allow', host], check=True, capture_output=True)
-        allowed = current
+            _chronyc('allow', host)
+        allowed = current | undenied
         cameras, errors = discover_cameras()
         payload = {'monotonic_s': time.monotonic(), 'cameras': cameras, 'errors': errors}
         temporary = SNAPSHOT.with_suffix('.tmp')
