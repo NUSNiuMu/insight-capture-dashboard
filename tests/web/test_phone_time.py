@@ -152,6 +152,9 @@ class HostClockTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory();self.addCleanup(self.directory.cleanup)
         snapshot = mock.patch.object(discovery, "PHONE_CLOCK", Path(self.directory.name) / "phone-clock.json")
         snapshot.start();self.addCleanup(snapshot.stop)
+        persist = mock.patch.object(discovery, "persist_boot_clock")
+        self.persist = persist.start()
+        self.addCleanup(persist.stop)
         wall = mock.patch.object(discovery.time, 'time', return_value=1700000000.0)
         wall.start();self.addCleanup(wall.stop)
         mounts = [{"Source": self.directory.name, "Destination": "/workspaces/insight_capture/config", "Type": "bind"}]
@@ -166,6 +169,7 @@ class HostClockTest(unittest.TestCase):
         with mock.patch.object(discovery, "json_request", return_value={"state": "idle", "recording": False}), mock.patch.object(discovery, "resolved_cameras", return_value=peers), mock.patch.object(discovery.time, "clock_settime") as setter, mock.patch.object(discovery, "restart_acquisition") as restart:
             result = discovery.synchronize_phone_clock(self.sample())
             setter.assert_called_once();self.assertEqual(restart.call_count, 2)
+            self.persist.assert_called_once_with()
             self.assertEqual(result["state"], "synced")
 
     def test_busy_never_changes_clock(self):
@@ -173,6 +177,7 @@ class HostClockTest(unittest.TestCase):
             with mock.patch.object(discovery, "json_request", return_value={"state": state, "recording": False}), mock.patch.object(discovery.time, "clock_settime") as setter:
                 self.assertEqual(discovery.synchronize_phone_clock(self.sample())["state"], "deferred")
                 setter.assert_not_called()
+        self.persist.assert_not_called()
 
     def test_small_offset_avoids_camera_restart(self):
         with mock.patch.object(discovery, "json_request", return_value={"state": "idle", "recording": False}), mock.patch.object(discovery.time, "clock_settime") as setter, mock.patch.object(discovery, "resolved_cameras") as peers:
@@ -290,3 +295,30 @@ def test_usb_display_measurement_keeps_recording_profile_gate():
     assert not display_report["ok"]
     assert set(display_report["devices"]) == {"configured_head"}
     assert display_report["extra_usb_devices"]["usb_head"]["ok"]
+
+
+def test_boot_clock_restores_only_when_behind(tmp_path):
+    path = tmp_path / "last-trusted-epoch"
+    path.write_text("1796190000\n")
+    with mock.patch.object(discovery.time, "clock_settime") as set_clock:
+        with mock.patch.object(discovery.time, "time", return_value=17):
+            discovery.restore_boot_clock(path)
+        set_clock.assert_called_once_with(discovery.time.CLOCK_REALTIME, 1796190000)
+        set_clock.reset_mock()
+        with mock.patch.object(discovery.time, "time", return_value=1796190120):
+            discovery.restore_boot_clock(path)
+        set_clock.assert_not_called()
+
+
+def test_boot_clock_checkpoint_survives_rtc_write_failure(tmp_path):
+    import subprocess
+    path = tmp_path / "clock" / "last-trusted-epoch"
+    with mock.patch.object(discovery.time, "time", return_value=1796190000.25), \
+            mock.patch.object(discovery.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "hwclock")):
+        try:
+            discovery.persist_boot_clock(path)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("Expected RTC write failure to be reported")
+    assert path.read_text() == "1796190000\n"

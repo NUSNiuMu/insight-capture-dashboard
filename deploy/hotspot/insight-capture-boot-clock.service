@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore Jetson UTC floor before camera services
+After=local-fs.target
+Before=chrony.service docker.service insight-capture-camera-discovery.service time-set.target
+ConditionPathExists=/var/lib/insight-capture-clock/last-trusted-epoch
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/insight-capture-camera-discovery --restore-boot-clock
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

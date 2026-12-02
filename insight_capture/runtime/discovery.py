@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -191,6 +192,48 @@ def retain_verified_links(discovered, live, previous, namespaces):
 
 STARTUP = SNAPSHOT.with_name('startup.json')
 PHONE_CLOCK = SNAPSHOT.with_name('phone-clock.json')
+
+BOOT_CLOCK = Path('/var/lib/insight-capture-clock/last-trusted-epoch')
+MIN_CLOCK_EPOCH = 946684800
+MAX_CLOCK_EPOCH = 4102444800
+
+
+def persist_boot_clock(path=BOOT_CLOCK):
+    # The phone sample has already been validated under the capture lock.
+    epoch = int(time.time())
+    if not MIN_CLOCK_EPOCH <= epoch < MAX_CLOCK_EPOCH:
+        raise ValueError('Cannot persist an invalid system clock')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(f'{epoch}\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    # /dev/rtc is the kernel's boot RTC on Jetson. Keep the saved epoch if
+    # the hardware is missing or rejects writes.
+    subprocess.run(['/usr/sbin/hwclock', '--systohc', '--utc', '--noadjfile'],
+                   check=True, capture_output=True, text=True, timeout=4)
+
+
+def restore_boot_clock(path=BOOT_CLOCK):
+    try:
+        epoch = int(path.read_text())
+    except (OSError, ValueError):
+        return
+    if MIN_CLOCK_EPOCH <= epoch < MAX_CLOCK_EPOCH and time.time() < epoch:
+        time.clock_settime(time.CLOCK_REALTIME, epoch)
+        print(f'Restored the last trusted UTC epoch: {epoch}', flush=True)
 
 
 def phone_clock_status():
@@ -412,7 +455,7 @@ def synchronize_phone_clock(body):
     """A fixed idle-only operation; never accept commands or paths from a client."""
     epoch, received = body.get('epoch_s'), body.get('received_monotonic_s')
     if (type(epoch) not in (int, float) or not math.isfinite(epoch)
-            or not 946684800 <= epoch < 4102444800
+            or not MIN_CLOCK_EPOCH <= epoch < MAX_CLOCK_EPOCH
             or type(received) not in (int, float) or not math.isfinite(received)
             or not 0 <= time.monotonic() - received <= 5):
         raise ValueError('Phone clock sample is invalid or expired')
@@ -445,6 +488,11 @@ def synchronize_phone_clock(body):
         if adjusted:
             time.clock_settime(time.CLOCK_REALTIME, time.time() + offset)
         result = {'state': 'synced', 'synced_at_epoch_s': time.time(), 'correction_s': offset}
+        if not resync:
+            try:
+                persist_boot_clock()
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print(f'Could not persist Jetson clock: {error}', flush=True)
         if adjusted or resync:
             started = time.monotonic()
             recovery_errors = {}
@@ -582,8 +630,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--serve', action='store_true')
     parser.add_argument('--urls', action='store_true')
+    parser.add_argument('--restore-boot-clock', action='store_true')
+    parser.add_argument('--persist-boot-clock', action='store_true')
     args = parser.parse_args()
-    if args.serve:
+    if args.restore_boot_clock:
+        restore_boot_clock()
+    elif args.persist_boot_clock:
+        persist_boot_clock()
+    elif args.serve:
         serve_discovery()
     else:
         cameras, errors = discover_cameras()

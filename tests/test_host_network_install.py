@@ -15,6 +15,7 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 CHRONY = "chrony.service"
 DISCOVERY = "insight-capture-camera-discovery.service"
+BOOT_CLOCK = "insight-capture-boot-clock.service"
 AP = "insight-capture-hotspot.service"
 DHCP = "insight-capture-dhcp.service"
 ISOLATION = "insight-capture-isolation.service"
@@ -125,9 +126,9 @@ def test_existing_hotspot_gets_all_owned_files_and_keeps_site_settings(host):
     before = file_snapshot(root)
     result = apply(host)
     assert result["hotspot"]
-    assert len(result["changed"]) == 10
+    assert len(result["changed"]) == 11
     assert services.active == {CHRONY, DISCOVERY, AP, DHCP, ISOLATION}
-    assert services.enabled == services.active
+    assert services.enabled == services.active | {BOOT_CLOCK}
     after = file_snapshot(root)
     for name, content in before.items():
         if name != "etc/chrony/chrony.conf":
@@ -234,6 +235,7 @@ def test_unconfigured_host_installs_discovery_without_inventing_wifi_profile(hos
     result = apply(host)
     assert not result["hotspot"]
     assert services.active == {CHRONY, DISCOVERY}
+    assert BOOT_CLOCK in services.enabled
     assert not (root / "usr/local/libexec/insight-capture-hotspot").exists()
 
 

@@ -50,9 +50,13 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
         (source / "hotspot/insight-capture-camera-discovery.service",
          "/etc/systemd/system/insight-capture-camera-discovery.service", 0o644,
          "insight-capture-camera-discovery.service"),
+        (source / "hotspot/insight-capture-boot-clock.service",
+         "/etc/systemd/system/insight-capture-boot-clock.service", 0o644,
+         "insight-capture-boot-clock.service"),
         (source / "hotspot/chrony.conf", "/etc/chrony/chrony.conf", 0o644, "chrony.service"),
     ]
-    services = ["chrony.service", "insight-capture-camera-discovery.service"]
+    services = ["insight-capture-boot-clock.service", "chrony.service",
+                "insight-capture-camera-discovery.service"]
     if hotspot:
         run(["bash", "-n", str(source / "hotspot/start.sh")])
         run(["bash", "-n", str(source / "hotspot/isolate.sh")])
@@ -114,8 +118,8 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
         if run(["systemctl", "is-enabled", service], check=False).stdout.strip() != "enabled":
             run(["systemctl", "enable", service])
             report["enabled"].append(service)
-        if defer_start:
-            continue
+        if defer_start or service == "insight-capture-boot-clock.service":
+            continue  # The wall clock floor is only applied during boot.
         # Recheck after each dependency action: restarting chrony can stop its
         # dependent discovery service even when discovery's files are unchanged.
         active = run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
