@@ -14,10 +14,11 @@ ready() {
         systemctl is-active --quiet "insight-capture-$unit.service" ||
             { echo "服务 insight-capture-$unit 尚未就绪"; return 1; }
     done
-    python3 - <<'PY' || { echo '热点已启动，但采集页面尚未返回 HTTP 200'; return 1; }
+    python3 - "${DASHBOARD_PORT:-8765}" <<'PY' || { echo '热点已启动，但采集页面尚未返回 HTTP 200'; return 1; }
+import sys
 from urllib.request import ProxyHandler, build_opener
 try:
-    with build_opener(ProxyHandler({})).open("http://10.77.0.1:8765/mobile", timeout=4) as response:
+    with build_opener(ProxyHandler({})).open(f"http://10.77.0.1:{int(sys.argv[1])}/mobile", timeout=4) as response:
         raise SystemExit(response.status != 200)
 except OSError:
     raise SystemExit(1)
@@ -30,6 +31,7 @@ flock -x 9
 pending="$state/pending-verification"
 [[ -s $pending ]] || exit 0
 dir=$(<"$pending")
+if [[ -s "$dir/port" ]]; then DASHBOARD_PORT=$(<"$dir/port"); fi
 deadline=$((SECONDS + 180))
 until reason=$(ready); do
     if (( SECONDS >= deadline )); then

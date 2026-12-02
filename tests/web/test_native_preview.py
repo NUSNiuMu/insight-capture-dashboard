@@ -70,3 +70,75 @@ def test_default_jetson_head_streams_jpeg_to_local_qt_without_webrtc():
                 assert message.data[HEADER.size:] == JPEG
 
     asyncio.run(check())
+
+
+def test_expired_h264_batch_resets_gate_without_closing_stream(monkeypatch):
+    from insight_capture.media import native_preview
+    from insight_capture.media.native_preview import MAX_FRAME_AGE_NS, NativePreviewClient
+
+    clock = MAX_FRAME_AGE_NS * 3
+    monkeypatch.setattr(native_preview.time, "monotonic_ns", lambda: clock)
+    client = NativePreviewClient(
+        SimpleNamespace(topic_type="h264", width=1200, height=1600), 30, None,
+    )
+    client.h264._gate.waiting = False
+    old = HEADER.pack(b"INPV", 1, FORMATS["H264"], 0, 1200, 1600, 1, clock - MAX_FRAME_AGE_NS - 1)
+    fresh = HEADER.pack(b"INPV", 1, FORMATS["H264"], 0, 1200, 1600, 2, clock)
+
+    assert not client.discard_stale_h264(fresh)
+    assert not client.h264.stats()["waiting_for_idr"]
+    assert client.discard_stale_h264(old)
+    assert client.h264.stats()["waiting_for_idr"]
+    assert not client.closed
+    assert client.stale_h264_batches == 1
+
+
+def test_native_client_coalesces_wakeups_until_packets_are_drained():
+    from insight_capture.media.native_preview import NativePreviewClient
+
+    callbacks = []
+    loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
+    client = NativePreviewClient(
+        SimpleNamespace(topic_type="compressed", width=0, height=0), 30, loop,
+    )
+    stamp = SimpleNamespace(sec=1, nanosec=2)
+    frame = SimpleNamespace(header=SimpleNamespace(stamp=stamp), data=JPEG)
+    client.offer(frame)
+    client.offer(frame)
+
+    assert len(callbacks) == 1
+    assert len(client.packets()) == 1
+    client.offer(frame)
+    assert len(callbacks) == 2
+
+
+def test_shared_preview_session_sends_socket_and_honors_pause(monkeypatch):
+    from insight_capture.api.routes import native
+
+    name = "egohalo_stereo_left"
+    path = Path("/dev/shm/insight-egohalo-nvmm") / f"{name}.sock"
+    monkeypatch.setattr(native, "ready_preview_socket", lambda name: path)
+    from os import devnull, open as open_fd, O_RDONLY
+    monkeypatch.setattr(native, "hold_preview_demand", lambda path: open_fd(devnull, O_RDONLY))
+
+    async def check():
+        hub = NativePreviewHub([SimpleNamespace(name=name, topic_type="h264", width=1200, height=1600)])
+        node = SimpleNamespace(native_preview=hub, shared_decode_sources={name},
+                               _preview_manager=SimpleNamespace(paused=False),
+                               viewer_connected=lambda: None, viewer_disconnected=lambda: None)
+        app = web.Application()
+        app.router.add_get("/ws/native", NativePreviewRoutes(SimpleNamespace(node=node))._handle_stream)
+        async with TestClient(TestServer(app)) as client:
+            async with client.ws_connect(f"/ws/native?camera={name}&fps=30&shared_nvmm=1") as ws:
+                assert await ws.receive_json(timeout=2) == {"type": "shared_nvmm", "socket": str(path)}
+                assert hub.status(name)["shared_sessions"] == 1
+                hub.submit(name, SimpleNamespace())
+                assert hub.status(name)["received"] == 1
+                assert hub.status(name)["sent_packets"] == 0
+                hub.pause()
+                message = await ws.receive(timeout=2)
+                assert message.type == WSMsgType.CLOSE
+            hub.resume()
+            async with client.ws_connect(f"/ws/native?camera={name}&fps=15&shared_nvmm=1"):
+                assert hub.status(name).get("shared_sessions", 0) == 0
+    asyncio.run(check())

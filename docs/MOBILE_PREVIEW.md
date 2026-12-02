@@ -64,6 +64,6 @@ DDS 数据面动态发现当前相机 USB 链路，仅发布这些链路和 loop
 
 新设备接入后的在线校准仍由本项目自己的 LooperVIO 建图/重定位完成。IP 不是校准身份；仅改地址不会改变逻辑角色，但相机采集进程重启、VIO 重置和实际更换/移动相机后，需要重新确认校准结果。当前实现并未增加基于实体序列号的完整自动换机校准流程。
 
-安装/升级独立发现服务使用 `sudo bash deploy/install_camera_discovery.sh`；该入口调用公共安装器，并在本机已有 `/etc/insight-capture-hotspot.conf` 时一并刷新采集热点的实际服务。公共安装器不会凭空创建 SSID、密码或驱动；首次硬件准备仍使用 `install_capture_hotspot.sh DRIVER.ko UPLINK SSID`，驱动须与当前内核匹配，并准备宿主机 chrony、dnsmasq、NetworkManager、iw、wpa_cli 和 iptables。首次驱动安装只写入并启用服务，重启后应用；普通升级按需更新已运行的服务。
+正式 Jetson 安装包统一安装 USB 相机发现、自动切换、校时与采集热点。安装器按当前内核选择驱动，并沿用已有热点名称和密码。维护者可单独运行 `deploy/install_camera_discovery.sh` 刷新已配置的宿主机网络服务。详见 [部署与升级](DEPLOYMENT.md#首次安装与升级)。
 
 客户镜像构建会编译本项目的 Fast DDS 适配库。源码挂载开发部署还需执行 `docker compose run --rm --no-deps insight-dashboard bash deploy/build_dds_network.sh`，将同一份库生成到本项目 `.native-build/`，不访问任何其他项目。

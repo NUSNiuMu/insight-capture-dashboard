@@ -222,15 +222,15 @@ node web_dashboard/build.js
 Qt 源码改动需重建原生程序，手机源码改动需重建静态产物，运行依赖变化需重建镜像。在验证过的干净源码目录中，将 `RELEASE_VERSION` 设为本次批准的发布版本，再执行：
 
 ```bash
-./deploy/build_release.sh "$RELEASE_VERSION"
+./deploy/build_release.sh "$RELEASE_VERSION" "$ARM64_OFFLINE_DEBS" "$RTL8822CE_DRIVERS"
 ```
 
-产物为 `release/insight-dashboard-<版本>.run`。发布清单记录发布版本、完整提交、`jetson-nx` 和包 SHA-256。
+产物为 `release/insight-jetson-<版本>.run`。发布清单记录发布版本、完整提交和包 SHA-256。
 
 升级前停止采集和后处理、等待保存、关闭 Qt，备份配置、标定、任务元数据及原始录制。执行实际发布文件，并指定原安装目录：
 
 ```bash
-bash <实际发布包.run> <原安装目录>
+sudo bash ./insight-jetson-<版本>.run <原安装目录>
 ```
 
 尖括号是待替换项。升级会迁移配置、加载镜像并同步 Qt；成功后可能清理其管理范围内的旧发布包和正式镜像。保留现场配置和原始数据，升级后按下一节验收，再恢复正式采集。

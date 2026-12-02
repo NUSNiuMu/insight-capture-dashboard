@@ -9,7 +9,7 @@ import subprocess
 
 
 VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:[-.][a-zA-Z0-9][a-zA-Z0-9.-]*)?")
-PACKAGE = re.compile(r"insight-dashboard(?:-deploy)?-(v[0-9][a-zA-Z0-9.-]*)\.(?:run|tar\.gz)$")
+PACKAGE = re.compile(r"insight-(?:jetson|dashboard(?:-deploy)?)-(v[0-9][a-zA-Z0-9.-]*)\.(?:run|tar\.gz)$")
 
 
 def version(value):

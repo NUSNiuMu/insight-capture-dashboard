@@ -24,9 +24,9 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
 
     marker = target("/etc/insight-capture-hotspot.conf")
     hotspot = hotspot or marker.exists()
-    required = ["python3", "systemctl", "chronyd", "chronyc", "nmcli"]
+    required = ["python3", "systemctl", "chronyd", "chronyc", "nmcli", "ip"]
     if hotspot:
-        required += ["bash", "ip", "iw", "wpa_cli", "dnsmasq", "iptables"]
+        required += ["bash", "iw", "wpa_cli", "dnsmasq", "iptables"]
     missing = [name for name in required if which(name) is None]
     if missing:
         raise RuntimeError("Missing host network tools: " + ", ".join(missing))
@@ -39,8 +39,12 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
     # Validate the complete selected source set before replacing any host file.
     run(["chronyd", "-p", "-f", str(source / "hotspot/chrony.conf")])
     discovery = source.parent / "insight_capture/runtime/discovery.py"
-    compile(discovery.read_bytes(), str(discovery), "exec")
+    fallback = discovery.with_name("usb_fallback.py")
+    for script in (discovery, fallback):
+        compile(script.read_bytes(), str(script), "exec")
     specs = [
+        (fallback, "/usr/local/libexec/insight_capture_usb_fallback.py", 0o644,
+         "insight-capture-camera-discovery.service"),
         (discovery, "/usr/local/libexec/insight-capture-camera-discovery", 0o755,
          "insight-capture-camera-discovery.service"),
         (source / "hotspot/insight-capture-camera-discovery.service",
