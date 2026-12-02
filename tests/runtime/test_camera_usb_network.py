@@ -156,6 +156,8 @@ def test_mixed_domain_camera_transport_follows_verified_usb_leases(
     profile = root / 'config/devices/jetson-nx-egohalo/cameras.json'
     config = json.loads(profile.read_text())
     peers, configured = [], []
+    head = network.CameraLink('usb-head', 11, '192.0.2.2')
+    live = {head}
     monkeypatch.delenv('FASTRTPS_DEFAULT_PROFILES_FILE', raising=False)
     monkeypatch.delenv('FASTDDS_DEFAULT_PROFILES_FILE', raising=False)
     monkeypatch.setenv('RMW_IMPLEMENTATION', 'rmw_fastrtps_cpp')
@@ -165,10 +167,10 @@ def test_mixed_domain_camera_transport_follows_verified_usb_leases(
     monkeypatch.setattr(network, '_transport_library', SimpleNamespace(
         insight_set_capture_addresses=lambda value: configured.append(value.decode()) or 0))
     monkeypatch.setattr(network, 'resolved_cameras', lambda: peers.copy())
-    monkeypatch.setattr(network, 'camera_links', set)
+    monkeypatch.setattr(network, 'camera_links', lambda: live.copy())
 
     peers.extend([
-        dict(name='usb-head', index=11, address='192.0.2.2', namespace='egohalo'),
+        dict(**vars(head), namespace='egohalo'),
         dict(name='usb-extra', index=20, address='192.0.2.3', namespace='insight9_extra'),
     ])
     options = {'include_relay_links': True} if include_relay_links else {}
@@ -180,7 +182,23 @@ def test_mixed_domain_camera_transport_follows_verified_usb_leases(
         network.refresh_ros_network(network.camera_transport_links())
         assert configured[-1] == ','.join([*head_addresses, '198.51.100.2'])
 
+        peer = peers.pop(0)
+        network.refresh_ros_network(network.camera_transport_links())
+        assert configured[-1] == ','.join([*head_addresses, '198.51.100.2'])
+        live.clear()
+        network.refresh_ros_network(network.camera_transport_links())
+        assert configured[-1] == '127.0.0.1,198.51.100.2'
+
+        live.add(head)
+        peers.insert(0, peer)
+        network.refresh_ros_network(network.camera_transport_links())
+        assert configured[-1] == ','.join([*head_addresses, '198.51.100.2'])
+        peers[0] = {**peer, 'namespace': 'insight9_replacement'}
+        network.refresh_ros_network(network.camera_transport_links())
+        assert configured[-1] == '127.0.0.1,198.51.100.2'
+
         peers.pop(0)
+        live.clear()
         peers[-1].update(name='usb-reconnected', index=13, address='203.0.113.2')
         network.refresh_ros_network(network.camera_transport_links())
         assert configured[-1] == '127.0.0.1,203.0.113.2'
@@ -212,7 +230,8 @@ def test_live_configured_relay_survives_missing_or_stale_discovery(monkeypatch, 
     monkeypatch.delenv("FASTRTPS_DEFAULT_PROFILES_FILE", raising=False)
     monkeypatch.delenv("FASTDDS_DEFAULT_PROFILES_FILE", raising=False)
     monkeypatch.setenv("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp")
-    for name in ("_dynamic_profile", "_dynamic_namespaces", "_dynamic_relay_addresses", "_dynamic_excluded"):
+    for name in ("_dynamic_profile", "_dynamic_namespaces", "_dynamic_relay_addresses", "_verified_relay_links",
+                 "_dynamic_excluded"):
         monkeypatch.setattr(network, name, getattr(network, name))
     monkeypatch.setattr(network, "resolved_cameras", resolved)
     monkeypatch.setattr(network, "camera_links", lambda: links.copy())

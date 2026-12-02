@@ -122,6 +122,17 @@ def resolved_cameras(path=SNAPSHOT):
             if CameraLink(camera['name'], camera['index'], camera['address']) in links]
 
 
+def retain_verified_links(discovered, live, previous, namespaces):
+    """Keep verified USB leases while their link identity is still present."""
+    claimed_addresses = {link.address for link in discovered.values()}
+    retained = {
+        name: link for name, link in previous.items()
+        if name not in discovered and link in live and link.address not in claimed_addresses
+    }
+    retained.update((name, link) for name, link in discovered.items() if name in namespaces)
+    return retained
+
+
 STARTUP = SNAPSHOT.with_name('startup.json')
 PHONE_CLOCK = SNAPSHOT.with_name('phone-clock.json')
 
