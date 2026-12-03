@@ -4760,3 +4760,23 @@ body[data-mode="review"] .context-bar {
 .lr-pick input {
   width: 80px;
 }
+
+/* LeRobot 回放: the 3D view no longer takes the whole column height; the
+   curves under it get a good share of it (about 55 / 45). */
+.lr-scene-col {
+  display: grid;
+  grid-template-rows: minmax(240px, 1.2fr) minmax(200px, 1fr);
+}
+.lr-scene-col .lr-scene-wrap {
+  min-height: 0;
+}
+.lr-chart-box {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.lr-chart-box .lr-chart {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 180px;
+}
