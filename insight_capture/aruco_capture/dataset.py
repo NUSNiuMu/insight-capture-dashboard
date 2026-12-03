@@ -265,6 +265,10 @@ def align(path, extras=None):
                         # No motor replies recorded: the stream's openings.
                         for key in ("width", "width_ok", "width_t", "measured"):
                             robot[side][key] = stream[side][key]
+                    else:
+                        # Replies this host missed but the teleop program got.
+                        merged, _added = teleop.merge_gripper(robot[side], stream[side])
+                        robot[side].update(merged)
             joints = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)
             joints_ok = np.zeros((len(grid), 2), bool)
             commands = np.zeros((len(grid), 2 * teleop.JOINTS), np.float32)

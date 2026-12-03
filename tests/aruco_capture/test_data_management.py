@@ -196,6 +196,21 @@ class VideoTimestampTests(unittest.TestCase):
             self.assertEqual(right, {})
 
 
+class GripperMergeTests(unittest.TestCase):
+    def test_stream_fills_the_replies_this_host_missed(self):
+        import numpy as np
+        from insight_capture.aruco_capture import teleop
+        direct = {"width": np.array([0.01, 0.02, 0.05]), "width_ok": np.array([True, True, True]),
+                  "width_t": np.array([1.00, 1.05, 1.60]), "measured": np.ones(3, bool)}
+        # The teleop program saw the 1.05 reply too (5 ms off), and two this host missed.
+        stream = {"width": np.array([0.02, 0.03, 0.04, 0.09]), "width_ok": np.array([True, True, True, True]),
+                  "width_t": np.array([1.055, 1.25, 1.40, 1.45]), "measured": np.array([True, True, True, False])}
+        merged, added = teleop.merge_gripper(direct, stream)
+        self.assertEqual(added, 2)
+        self.assertEqual(merged["width_t"].tolist(), [1.00, 1.05, 1.25, 1.40, 1.60])
+        self.assertEqual(merged["width"].tolist(), [0.01, 0.02, 0.03, 0.04, 0.05])
+
+
 class DataApiTests(unittest.TestCase):
     def test_folders_rawdata_and_progress(self):
         root = Path(tempfile.mkdtemp())

@@ -289,6 +289,37 @@ def series(rows, config):
     return result
 
 
+def merge_gripper(direct, stream, tolerance_s=0.015):
+    """The motor replies read off the controller link (``direct``), plus the
+    ones the teleop program got that this host missed: the stream carries the
+    teleop program's newest reply with its age, so packet time minus age is
+    when the motor answered. Only measured stream samples count, and only
+    where no direct reply lies within ``tolerance_s``. Returns the merged
+    width / width_ok / width_t / measured arrays and how many were added."""
+    d_t = direct["width_t"][direct["width_ok"]]
+    pick = stream["width_ok"] & stream["measured"].astype(bool)
+    s_t, s_w = stream["width_t"][pick], stream["width"][pick]
+    if len(s_t):
+        unique = np.r_[True, np.diff(np.sort(s_t)) > 1e-6]
+        order = np.argsort(s_t, kind="stable")
+        s_t, s_w = s_t[order][unique], s_w[order][unique]
+    if len(d_t) and len(s_t):
+        sorted_d = np.sort(d_t)
+        at = np.clip(np.searchsorted(sorted_d, s_t), 1, len(sorted_d) - 1) if len(sorted_d) > 1 else np.zeros(len(s_t), int)
+        nearest = np.minimum(np.abs(sorted_d[at] - s_t), np.abs(sorted_d[np.maximum(at - 1, 0)] - s_t))
+        keep = nearest > tolerance_s
+    else:
+        keep = np.ones(len(s_t), bool)
+    added_t, added_w = s_t[keep], s_w[keep]
+    width = np.r_[direct["width"][direct["width_ok"]], added_w]
+    times = np.r_[d_t, added_t]
+    order = np.argsort(times, kind="stable")
+    return {
+        "width": width[order], "width_ok": np.ones(len(order), bool), "width_t": times[order],
+        "measured": np.ones(len(order), bool),
+    }, int(keep.sum())
+
+
 def gripper_series(arm):
     """Gripper samples ordered by when they were measured, one per instant."""
     t, ok = arm["width_t"][arm["width_ok"]], arm["width_ok"]
