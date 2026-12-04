@@ -196,7 +196,11 @@ void BAOptimizerTS::SetConstant(KeyFrame* kf, bool try_add) {
     key_frames_[kf->frame_id()] = kf->stable_pose();
     problem_.AddParameterBlock(key_frames_[kf->frame_id()].data(), 6);
   }
-  problem_.SetParameterBlockConstant(kf->pose_data());
+  // The pose graph optimizes the local copies in key_frames_, not kf->pose_data().
+  // Fix that copy (if it is actually a parameter block) so the gauge is anchored.
+  auto it = key_frames_.find(kf->frame_id());
+  if (it == key_frames_.end() || !problem_.HasParameterBlock(it->second.data())) return;
+  problem_.SetParameterBlockConstant(it->second.data());
   constant_key_frames_.insert(kf->frame_id());
 }
 
