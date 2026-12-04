@@ -2,6 +2,7 @@
 #include "vio/map/local_mapping.h"
 #include <glog/logging.h>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,13 @@ constexpr double kKeyFrameMinParallaxNormal = 70;
 constexpr int kMaxKeyFramesInCurrentLocalMap = 40;
 constexpr int kMaxWaitingCandidateFrame = 0;
 constexpr int kMaxOptimizeConstraint = 5000;
+// Huber scale for the odometry relative-pose prior. Because the edge information is
+// inflated by the projection-constraint count and divided by the time gap, the Huber
+// threshold is scaled by sqrt(constraint_count / delta_time) so that its kick-in point
+// stays at a fixed physical pose error (~5 deg / ~0.25 m) independent of feature count
+// and keyframe spacing. Good odometry keeps its tuned quadratic weight; a faulty VIO
+// segment is clamped instead of dragging the whole local BA.
+constexpr double kRelativePoseHuberScale = 0.8;
 }  // namespace
 
 LocalMapping::LocalMapping() { map_ = new Map(); }
@@ -903,8 +911,10 @@ void LocalMapping::AddRelativePoseToProblem(KeyFrameSet* filtered_fixed_kfs,
     }
     double delta_time = 1e-9 * std::abs(double(opt_frm->timestamp()) - double(parent.kf->timestamp()));
     Eigen::Matrix6d info2 = info / delta_time;
+    double huber_delta = std::max(
+        1e-3, kRelativePoseHuberScale * std::sqrt(std::max(1.0f, pt_constraint_size) / delta_time));
     dm::math::Rigid3d T01 = parent.kf->odo_pose().Inverse() * opt_frm->odo_pose();
-    optimizer->AddRelativePose(parent.kf, opt_frm, T01, {info2, nullptr});
+    optimizer->AddRelativePose(parent.kf, opt_frm, T01, {info2, new ceres::HuberLoss(huber_delta)});
     ++relative_pose_contraints;
   }
   VLOG(2) << "relative_pose_contraints " << relative_pose_contraints;
@@ -916,8 +926,10 @@ void LocalMapping::AddRelativePoseToProblem(KeyFrameSet* filtered_fixed_kfs,
     for (auto& opt_frm : *kfs_actual_in_optimize) {
       double delta_time = 1e-9 * std::abs(double(opt_frm->timestamp()) - double(kf->timestamp()));
       Eigen::Matrix6d info2 = info / delta_time;
+      double huber_delta = std::max(
+          1e-3, kRelativePoseHuberScale * std::sqrt(std::max(1.0f, pt_constraint_size) / delta_time));
       dm::math::Rigid3d T01 = kf->odo_pose().Inverse() * opt_frm->odo_pose();
-      optimizer->AddRelativePose(kf, opt_frm, T01, {info2, nullptr});
+      optimizer->AddRelativePose(kf, opt_frm, T01, {info2, new ceres::HuberLoss(huber_delta)});
       ++relative_pose_contraints;
     }
     fixed_kfs_actual_in_optimize->insert(kf);
