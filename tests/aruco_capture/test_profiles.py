@@ -96,6 +96,9 @@ class SplitOverlayTests(unittest.TestCase):
         base, stereo = show("3c60029"), show("7572ea1")
         if base is None or stereo is None:
             self.skipTest("lsm/StereoCapture history not in this clone")
+        # The current profile additionally names the physical IMU; older
+        # configurations only named the VIO/optical frame.
+        stereo["head"]["physical_imu_frame"] = "c1_camera_imu"
         self.assertEqual(profiles.merge(base, profiles.split_overlay(CONFIG)), stereo)
 
     def test_merge_rules(self):

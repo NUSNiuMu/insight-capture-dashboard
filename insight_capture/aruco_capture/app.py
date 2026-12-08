@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from aiohttp import web
 
-from . import action_table, export_views, lerobot_view, nas, preannotate, profiles, rawdata, segment_settings, subtask_table, teleop
+from . import action_table, camera_frames, export_views, lerobot_view, nas, preannotate, profiles, rawdata, segment_settings, subtask_table, teleop
 from .capture import RECORD_MODES, Capture, write_json
 from .dataset import (
     align,
@@ -837,7 +837,7 @@ def create_app(capture, annotation_url=""):
             # Older sessions have no gravity alignment; their reference is the
             # first head IMU pose, where the camera sits at imu_from_rgb.
             "camera_view": camera_view(
-                meta.get("reference_from_rgb", meta.get("imu_from_rgb")),
+                meta.get("reference_from_rgb", camera_frames.pose_from_rgb(meta)),
                 meta.get("calibration"),
                 "reference_frame" in meta,
             ),
@@ -1141,6 +1141,8 @@ def create_app(capture, annotation_url=""):
             raise ValueError("手部裁剪范围须在 0.05–1 m 之间")
         # LeRobot format of a new folder; an existing one keeps its own.
         version = body.get("version") or None
+        # Pose frame: head (each session's head frame) or robot_base.
+        frame = body.get("frame") or None
         done = []
         export_progress.clear()
         export_progress.update(
@@ -1163,7 +1165,7 @@ def create_app(capture, annotation_url=""):
                 try:
                     done.append(
                         await asyncio.to_thread(
-                            export_to_dataset, path, output_root, views, hand_crop_m, version, progress(index)
+                            export_to_dataset, path, output_root, views, hand_crop_m, version, progress(index), frame
                         )
                     )
                 except sqlite3.Error as exc:

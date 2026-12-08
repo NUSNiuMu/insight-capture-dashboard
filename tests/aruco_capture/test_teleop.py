@@ -36,7 +36,7 @@ def pose(x, yaw_deg=0.0):
     return m
 
 
-def packet(t_ns, x=0.0, yaw=0.0, q=0.0, request=None, joints=None, command=True, seq=0):
+def packet(t_ns, x=0.0, yaw=0.0, q=0.0, request=None, joints=None, command=True, seq=0, gimbal=None):
     joints = joints if joints is not None else [x * 100] * 7
     arm = {
         "joints_deg": joints,
@@ -44,8 +44,12 @@ def packet(t_ns, x=0.0, yaw=0.0, q=0.0, request=None, joints=None, command=True,
         "tip_W": pose(x, yaw).tolist(),
         "gripper": {"cmd_pct": 50.0, "q_rad": q, "torque_nm": 0.0, "feedback_age_s": 0.0},
     }
-    return {"v": 1, "seq": seq, "t_ns": t_ns, "stage": "RUNNING",
-            "arms": {"left": arm, "right": arm}, "record_request": request}
+    value = {"v": 1, "seq": seq, "t_ns": t_ns, "stage": "RUNNING",
+             "arms": {"left": arm, "right": arm}, "record_request": request}
+    if gimbal is not None:   # (pan_deg, tilt_deg)
+        value["gimbal"] = {"pan_deg": gimbal[0], "tilt_deg": gimbal[1], "target_pan_deg": gimbal[0],
+                           "target_tilt_deg": gimbal[1], "age_s": 0.02, "error": None}
+    return value
 
 
 class ConventionTests(unittest.TestCase):
@@ -55,7 +59,7 @@ class ConventionTests(unittest.TestCase):
         config = teleop.settings({})
         tip = pose(0.1, 30)
         model = teleop.model_pose(tip, "left", config)
-        np.testing.assert_allclose(model[:3, :3], tip[:3, :3] @ openpi_intrinsic([90, 90, 0]), atol=1e-12)
+        np.testing.assert_allclose(model[:3, :3], tip[:3, :3] @ openpi_intrinsic([90, -90, 0]), atol=1e-12)
         np.testing.assert_allclose(model[:3, 3], tip[:3, 3])
 
     def test_gripper_width_like_openpi(self):
@@ -69,14 +73,136 @@ class ConventionTests(unittest.TestCase):
     def test_settings_override_merges(self):
         config = teleop.settings({"teleop": {"port": 1, "rotate_to_model_deg": {"left": [0, 0, 0]}}})
         self.assertEqual(config["port"], 1)
-        self.assertEqual(config["rotate_to_model_deg"], {"left": [0, 0, 0], "right": [-90.0, -90.0, 0.0]})
+        self.assertEqual(config["rotate_to_model_deg"], {"left": [0, 0, 0], "right": [90.0, -90.0, 0.0]})
         self.assertEqual(config["gripper"]["open_width_m"], 0.083)
+
+    def test_both_hands_and_umi_share_the_gripper_axes(self):
+        # Fingers pointing forward (measured on the a03 recordings of
+        # 2026-12-03): with the old rotate_to_model the left gripper's axes
+        # read x->-x, y->+y, z->-z in W, the right one's x->-x, y->-y, z->+z;
+        # the hand-held gripper's (cube axes, identity tcp) x right, y down,
+        # z forward. Now all of them read x right, y forward, z up.
+        config = teleop.settings(json.loads(CONFIG.read_text()))
+        old = {"left": [90, 90, 0], "right": [-90, -90, 0]}
+        for side, axes in (("left", np.diag([-1.0, 1, -1])), ("right", np.diag([-1.0, -1, 1]))):
+            tip = np.eye(4)
+            tip[:3, :3] = axes @ openpi_intrinsic(old[side]).T
+            np.testing.assert_allclose(teleop.model_pose(tip, side, config)[:3, :3], np.eye(3), atol=1e-12)
+        umi_old = np.array([[1.0, 0, 0], [0, 0, 1], [0, -1, 0]])
+        for name in ("gripper_left", "gripper_right"):
+            tcp = Rotation.from_quat(json.loads(CONFIG.read_text())["tcp"][name]["rotation_xyzw"]).as_matrix()
+            np.testing.assert_allclose(umi_old @ tcp, np.eye(3), atol=1e-12)
 
     def test_parse_rejects_other_packets(self):
         self.assertIsNone(teleop.parse(b"not json"))
         self.assertIsNone(teleop.parse(json.dumps({"v": 2, "arms": {}, "t_ns": 1}).encode()))
         self.assertIsNone(teleop.parse(json.dumps({"v": 1, "arms": {}}).encode()))
         self.assertEqual(teleop.parse(json.dumps(packet(5)).encode())["t_ns"], 5)
+
+
+def imu_mm(theta, alpha, turns=True):
+    """The user's geometry (2026-12-04 / 12-08): origin -> pivot (0, 69.75,
+    117.25) + link 75 (sin t sin a, -sin t cos a, cos t) + camera -> IMU
+    (-12.46, 8.60, 9.87), the last turned by the gimbal (tilt about x, then
+    pan about z) unless ``turns`` is false."""
+    st, ct, sa, ca = np.sin(theta), np.cos(theta), np.sin(alpha), np.cos(alpha)
+    offset = np.array([-12.46, 8.60, 9.87])
+    if turns:
+        tilt = np.array([[1, 0, 0], [0, ct, -st], [0, st, ct]])
+        pan = np.array([[ca, -sa, 0], [sa, ca, 0], [0, 0, 1]])
+        offset = pan @ tilt @ offset
+    return np.array([0, 69.75, 117.25]) + 75 * np.array([st * sa, -st * ca, ct]) + offset
+
+
+class HeadFrameTests(unittest.TestCase):
+    def test_configured_geometry_matches_the_supplied_formula(self):
+        for config in (teleop.settings({}), teleop.settings(json.loads(CONFIG.read_text()))):
+            head = config["head_frame"]
+            self.assertEqual(head["pivot_W_mm"], [0.0, 69.75, 117.25])
+            self.assertEqual(head["camera_to_imu_W_mm"], [-12.46, 8.60, 9.87])
+            self.assertTrue(head["camera_to_imu_turns"])
+            for tilt in (-90, -40, 0, 30, 90):
+                for pan in (-90, -20, 0, 45, 90):
+                    theta, alpha = np.deg2rad([tilt, pan])
+                    np.testing.assert_allclose(teleop.head_imu_W(config, theta, alpha) * 1000,
+                                               imu_mm(theta, alpha), atol=1e-10)
+
+    def test_the_camera_to_imu_offset_turns_with_the_gimbal(self):
+        config = teleop.settings({})
+        # Level and facing forward both ways agree: (-12.46, 78.35, 202.12).
+        np.testing.assert_allclose(teleop.head_imu_W(config) * 1000, [-12.46, 78.35, 202.12], atol=1e-10)
+        # Looking 40 deg down the IMU drops and moves forward with the camera.
+        np.testing.assert_allclose(teleop.head_imu_W(config, np.deg2rad(-40)) * 1000,
+                                   [-12.46, 130.9, 176.7], atol=0.05)
+        # Level, turned 60 deg left: the IMU swings round the pan axis.
+        np.testing.assert_allclose(teleop.head_imu_W(config, 0.0, np.deg2rad(60)) * 1000,
+                                   [-13.68, 63.30, 202.12], atol=0.05)
+        # camera_to_imu_turns false: the offset added unturned, as first written.
+        fixed = teleop.settings({"teleop": {"head_frame": {**config["head_frame"], "camera_to_imu_turns": False}}})
+        for theta, alpha in ((-0.7, 0.3), (0.5, -0.4)):
+            np.testing.assert_allclose(teleop.head_imu_W(fixed, theta, alpha) * 1000,
+                                       imu_mm(theta, alpha, turns=False), atol=1e-10)
+
+    def test_the_gimbal_gives_the_vio_pose_frame(self):
+        config = teleop.settings({})
+        theta, alpha = np.deg2rad(-40), np.deg2rad(25)
+        pose_from_imu = np.eye(4)
+        pose_from_imu[:3, 3] = [0.01, -0.02, 0.03]
+        head = teleop.W_from_pose_frame(config, theta, alpha, pose_from_imu)
+        # The optical axis (z) points along the camera's heading, 40 deg down;
+        # image x down the vertically mounted image, y horizontal.
+        np.testing.assert_allclose(head[:3, 2], [-np.cos(theta) * np.sin(alpha), np.cos(theta) * np.cos(alpha),
+                                                 np.sin(theta)], atol=1e-12)
+        self.assertAlmostEqual(head[2, 1], 0.0, places=12)
+        self.assertLess(head[2, 0], 0)
+        self.assertAlmostEqual(np.degrees(teleop.head_elevation(head)), -40.0, places=9)
+        # The physical IMU (pose_from_imu's origin) lands on the gimbal geometry's IMU.
+        np.testing.assert_allclose((head @ np.r_[pose_from_imu[:3, 3], 1])[:3],
+                                   teleop.head_imu_W(config, theta, alpha), atol=1e-12)
+
+    def test_recorded_geometry_without_separate_offset_is_preserved(self):
+        head = {"enabled": True, "pivot_W_mm": [-12.46, 78.35, 127.12],
+                "imu_forward_mm": 0.0, "imu_up_mm": 75.0}
+        loaded = teleop.settings({"teleop": {"head_frame": head}})
+        for tilt, pan in ((0, 0), (-0.7, 0.3), (0.5, -0.4)):
+            np.testing.assert_allclose(teleop.head_imu_W(loaded, tilt, pan),
+                                       teleop.head_imu_W({"head_frame": head}, tilt, pan), atol=1e-12)
+
+    def test_imu_position_follows_the_gimbal(self):
+        config = teleop.settings({})
+        level = teleop.head_from_W(config, 0.0)
+        np.testing.assert_allclose(level[:3, :3], np.eye(3))
+        np.testing.assert_allclose(-level[:3, 3], [-0.01246, 0.07835, 0.12712 + 0.075], atol=1e-12)
+        theta, alpha = np.deg2rad(-40), np.deg2rad(20)
+        expected = imu_mm(theta, alpha) / 1000
+        np.testing.assert_allclose(teleop.head_imu_W(config, theta, alpha), expected, atol=1e-12)
+        turned = teleop.head_from_W(config, theta, alpha)
+        np.testing.assert_allclose(turned @ np.r_[expected, 1], [0, 0, 0, 1], atol=1e-12)
+        # y follows the camera's heading: a point straight ahead of it lies on +y.
+        ahead = expected + 0.5 * np.array([-np.sin(alpha), np.cos(alpha), 0])
+        np.testing.assert_allclose((turned @ np.r_[ahead, 1])[:3], [0, 0.5, 0], atol=1e-12)
+
+    def test_elevation_from_the_vio_orientation(self):
+        # Optical axis (IMU z) 40 deg below the horizontal, image x down.
+        x_down = np.array([0, -np.sin(np.deg2rad(40)), -np.cos(np.deg2rad(40))])
+        z_fwd = np.array([0, np.cos(np.deg2rad(40)), -np.sin(np.deg2rad(40))])
+        world_from_imu = np.stack([x_down, np.cross(z_fwd, x_down), z_fwd], 1)
+        self.assertAlmostEqual(np.degrees(teleop.head_elevation(world_from_imu)), -40.0, places=9)
+
+    def test_poses_are_stated_in_the_head_frame(self):
+        config = teleop.settings({})
+        self.assertEqual(config["frame"], teleop.HEAD_FRAME)
+        config["head_from_W"] = teleop.head_from_W(config, 0.0)
+        tip = pose(0.3, 45)
+        expected = config["head_from_W"] @ tip
+        expected[:3, :3] = expected[:3, :3] @ teleop.intrinsic_xyz(config["rotate_to_model_deg"]["left"])
+        np.testing.assert_allclose(teleop.model_pose(tip, "left", config), expected, atol=1e-12)
+        rows = [(1.0, 1_000_000_000, json.dumps(packet(1_000_000_000, x=0.3, yaw=45)))]
+        np.testing.assert_allclose(teleop.series(rows, config)["left"]["tip"][0], expected, atol=1e-12)
+
+    def test_recordings_without_it_stay_in_W(self):
+        config = teleop.settings({"teleop": {"head_frame": {"enabled": False}}})
+        self.assertTrue(config["frame"].startswith("W:"))
 
 
 class InterpolationTests(unittest.TestCase):
@@ -120,9 +246,11 @@ class FakeCapture:
         self.active = None
         self.started = time.monotonic()
         self.submitted = []
+        self.values = []
 
     def submit(self, kind, name, stamp, value, received=None):
         self.submitted.append((kind, name, stamp))
+        self.values.append((kind, name, stamp, value, received))
 
 
 class LinkTests(unittest.TestCase):
@@ -151,9 +279,44 @@ class LinkTests(unittest.TestCase):
         link.ingest(json.dumps(packet(1, x=0.2, q=0.0)).encode(), ("127.0.0.1", 9))
         observation = link.observation()
         self.assertTrue(observation["gripper_right"]["valid"])
-        self.assertAlmostEqual(observation["gripper_left"]["matrix"][0][3], 0.2)
+        # In the head frame (no head VIO here: gimbal level, pan 0).
+        imu = teleop.head_imu_W(link.config, 0.0)
+        self.assertAlmostEqual(observation["gripper_left"]["matrix"][0][3], 0.2 - imu[0])
         self.assertAlmostEqual(link.grippers()["left"]["width_m"], 0.083)
         self.assertTrue(link.grippers()["left"]["measured"])
+
+    def test_live_view_takes_the_gimbal_angles_from_the_stream(self):
+        link = teleop.Link(FakeCapture())
+        link.ingest(json.dumps(packet(1, x=0.2, gimbal=(-20.0, -30.0))).encode(), ("127.0.0.1", 9))
+        matrix = np.array(link.observation()["gripper_left"]["matrix"])
+        transform = teleop.head_from_W(link.config, np.deg2rad(-30), np.deg2rad(-20))
+        np.testing.assert_allclose(matrix[:3, 3], (transform @ np.r_[pose(0.2)[:3, 3], 1])[:3], atol=1e-9)
+
+    def test_each_gimbal_reading_is_recorded_once_with_its_head_pose(self):
+        link = teleop.Link(FakeCapture())
+        address = ("127.0.0.1", 9)
+        for k in range(5):   # 100 Hz packets, the same 20 Hz servo reading in each
+            value = packet(1_000_000_000 + k * 10_000_000, gimbal=(15.0, -30.0))
+            value["gimbal"]["age_s"] = 0.01 + k * 0.01
+            link.ingest(json.dumps(value).encode(), address, now=10.0 + k * 0.01)
+        value = packet(1_050_000_000, gimbal=(16.0, -31.0))
+        link.ingest(json.dumps(value).encode(), address, now=10.05)
+        heads = [v for v in link.capture.values if v[1] == "head"]
+        self.assertEqual(len(heads), 2)
+        kind, _, stamp, sample, read = heads[0]
+        self.assertEqual(kind, "robot")
+        self.assertAlmostEqual(read, 9.99)   # taken when the servos were read
+        self.assertEqual(stamp, 1_000_000_000 - 10_000_000)
+        self.assertEqual((sample["pan_deg"], sample["tilt_deg"]), (15.0, -30.0))
+        self.assertEqual(sample["target_pan_deg"], 15.0)
+        theta, alpha = np.deg2rad(-30), np.deg2rad(15)
+        np.testing.assert_allclose(sample["imu_W_m"], teleop.head_imu_W(link.config, theta, alpha), atol=1e-6)
+        np.testing.assert_allclose(sample["W_from_pose_rotation"],
+                                   teleop.W_from_pose_frame(link.config, theta, alpha)[:3, :3], atol=1e-6)
+        self.assertIsNone(sample["W_from_pose_m"])   # no physical IMU extrinsic on this capture
+        # Packets without the gimbal (older pico) record no head rows.
+        link.ingest(json.dumps(packet(2)).encode(), address)
+        self.assertEqual(len([v for v in link.capture.values if v[1] == "head"]), 2)
 
     def test_udp_request_is_answered(self):
         capture = FakeCapture()
@@ -226,17 +389,24 @@ def jpeg(value):
     return cv2.imencode(".jpg", image)[1].tobytes()
 
 
-def write_session(root, fps=10, seconds=2.0, robot_rate=100):
-    """A stopped teleop recording: head frames at fps, robot packets at robot_rate."""
+def write_session(root, fps=10, seconds=2.0, robot_rate=100, head_quaternion=None, teleop_config=None, gimbal=None,
+                  head_rows=None, extrinsic=False):
+    """A stopped teleop recording: head frames at fps, robot packets at robot_rate;
+    head_rows(t) -> (pan_deg, tilt_deg) adds 'robot/head' rows at 20 Hz."""
     path = root / "Teleop_20261130_120000"
     path.mkdir()
     config = json.loads(CONFIG.read_text())
     config.update(fps=fps, rgb=[], capture_mode="teleop")
     meta = {
         "config": config, "status": "stopped", "duration_s": seconds,
-        "capture_mode": "teleop", "teleop": teleop.settings(config),
+        "capture_mode": "teleop", "teleop": teleop_config or teleop.settings(config),
         "reference_frame": teleop.settings(config)["frame"],
     }
+    if extrinsic:   # RGB at the VIO pose frame, physical IMU 1 cm along its x
+        from insight_capture.aruco_capture.camera_frames import recording_extrinsics
+        imu = np.eye(4)
+        imu[0, 3] = 0.01
+        meta.update(recording_extrinsics({**config["head"], "physical_imu_frame": "imu"}, np.eye(4), imu))
     (path / "session.json").write_text(json.dumps(meta))
     (path / "segments.json").write_text(json.dumps(
         [{"start_s": 0.0, "end_s": seconds, "task": "move", "hands": "both"}]
@@ -247,19 +417,111 @@ def write_session(root, fps=10, seconds=2.0, robot_rate=100):
     for k in range(int(seconds * fps)):
         t = k / fps
         db.execute("INSERT INTO samples VALUES('image','head',?,?,?)", (t + 0.004, base_ns + int(t * 1e9), jpeg(k)))
+        if head_quaternion is not None:
+            db.execute("INSERT INTO samples VALUES('vio','head',?,?,?)", (t + 0.004, base_ns + int(t * 1e9), json.dumps(
+                {"position": [0, 0, 0], "quaternion_xyzw": list(head_quaternion)}).encode()))
     for k in range(int(seconds * robot_rate) + 5):
         t = k / robot_rate
         # x moves 0.1 m/s, gripper closes over the recording; receive latency 2 ms.
         value = packet(base_ns + int(t * 1e9), x=0.1 * t, q=1.286 * t / seconds, seq=k,
-                       command=t > 0.5)
+                       command=t > 0.5, gimbal=gimbal)
         db.execute("INSERT INTO samples VALUES('robot','arms',?,?,?)",
                    (t + 0.002, value["t_ns"], json.dumps(value).encode()))
+    if head_rows is not None:
+        settings = teleop.settings(config)
+        for k in range(int(seconds * 20) + 2):
+            t = k / 20
+            pan, tilt = head_rows(t)
+            sample = teleop.head_sample(packet(0, gimbal=(pan, tilt)), settings)
+            db.execute("INSERT INTO samples VALUES('robot','head',?,?,?)",
+                       (t, base_ns + int(t * 1e9), json.dumps(sample).encode()))
     db.commit()
     db.close()
     return path
 
 
 class TeleopDatasetTests(unittest.TestCase):
+    def test_poses_are_in_the_head_frame_of_the_first_frame(self):
+        # Head looking 40 deg down (IMU x down, z forward-down).
+        e = np.deg2rad(40)
+        x_down = [0, -np.sin(e), -np.cos(e)]
+        z_fwd = [0, np.cos(e), -np.sin(e)]
+        world_from_imu = np.stack([x_down, np.cross(z_fwd, x_down), z_fwd], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_session(Path(tmp), head_quaternion=Rotation.from_matrix(world_from_imu).as_quat())
+            _, grid, state, _, good, report, _ = align(path, {})
+            head = report["pose_trajectory"]["head_frame"]
+            self.assertAlmostEqual(head["elevation_deg"], -40.0, places=2)
+            self.assertTrue(head["from_vio"])
+            imu = -teleop.head_from_W(teleop.settings({}), -e)[:3, 3]
+            np.testing.assert_allclose(head["imu_in_W_m"], imu.round(4))
+            # packet(): fingertips at y 0.4, z 0.1 in W.
+            np.testing.assert_allclose(state[good, 1], 0.4 - imu[1], atol=1e-5)
+            np.testing.assert_allclose(state[good, 2], 0.1 - imu[2], atol=1e-5)
+            self.assertEqual(report["pose_trajectory"]["frame"], teleop.HEAD_FRAME)
+
+    def test_the_gimbal_angles_win_over_the_vio_tilt(self):
+        e = np.deg2rad(40)
+        x_down = [0, -np.sin(e), -np.cos(e)]
+        z_fwd = [0, np.cos(e), -np.sin(e)]
+        world_from_imu = np.stack([x_down, np.cross(z_fwd, x_down), z_fwd], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_session(Path(tmp), head_quaternion=Rotation.from_matrix(world_from_imu).as_quat(),
+                                 gimbal=(10.0, -35.0))
+            _, grid, state, _, good, report, _ = align(path, {})
+            head = report["pose_trajectory"]["head_frame"]
+            self.assertEqual(head["source"], "gimbal")
+            self.assertAlmostEqual(head["elevation_deg"], -35.0, places=6)
+            self.assertAlmostEqual(head["pan_deg"], 10.0, places=6)
+            config = teleop.settings({})
+            transform = teleop.head_from_W(config, np.deg2rad(-35), np.deg2rad(10))
+            # The first good frame's left fingertip (packet(): x = 0.1 t, y 0.4, z 0.1 in W).
+            i = int(np.flatnonzero(good)[0])
+            tip = np.array([0.1 * (grid[i] + 0.002), 0.4, 0.1, 1.0])
+            np.testing.assert_allclose(state[i, 0:3], (transform @ tip)[:3], atol=1e-4)
+
+    def test_the_head_pose_follows_the_recorded_gimbal(self):
+        from insight_capture.aruco_capture.dataset import HeadPose, connect
+
+        def angles(t):   # turning left and looking further down over the recording
+            return 10.0 * t, -30.0 - 5.0 * t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_session(Path(tmp), gimbal=(99.0, 99.0), head_rows=angles, extrinsic=True)
+            meta, grid, state, video, good, report, _ = align(path, {})
+            head = report["pose_trajectory"]["head_frame"]
+            # 'robot/head' rows win over the stream's own gimbal field.
+            self.assertEqual(head["source"], "gimbal")
+            self.assertAlmostEqual(head["pan_deg"], angles(0.004)[0], places=4)
+            with connect(path) as db:
+                pose, gravity, valid = HeadPose(meta, db, video, report).columns(np.arange(len(grid)))
+            self.assertTrue(valid.all())
+            config = teleop.settings(meta["config"])
+            frame = np.array(head["head_from_W"])
+            imu = np.eye(4)
+            imu[0, 3] = 0.01
+            for i in (0, 7, 15):
+                t = grid[i] + 0.004   # the head frame's time
+                pan, tilt = angles(t)
+                camera = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan), imu)
+                np.testing.assert_allclose(pose[i, :3], camera[:3, 3], atol=1e-5)
+                np.testing.assert_allclose(pose[i, 3:], camera[:2, :3].reshape(-1), atol=1e-5)
+                np.testing.assert_allclose(gravity[i], camera[:3, :3].T @ [0, 0, -9.81], atol=1e-4)
+            # The first frame's physical IMU is the head frame's origin.
+            pan, tilt = angles(grid[0] + 0.004)
+            first = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan), imu)
+            np.testing.assert_allclose((first @ np.r_[imu[:3, 3], 1])[:3], 0, atol=1e-4)
+
+    def test_recordings_made_before_the_head_frame_stay_in_W(self):
+        config = dict(teleop.settings(json.loads(CONFIG.read_text())))
+        config.pop("head_frame")
+        config["frame"] = teleop.DEFAULTS["frame"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_session(Path(tmp), teleop_config=config)
+            _, grid, state, _, good, report, _ = align(path, {})
+            np.testing.assert_allclose(state[good, 1], 0.4, atol=1e-5)
+            self.assertNotIn("head_frame", report["pose_trajectory"])
+
     def test_align_interpolates_robot_state_onto_head_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write_session(Path(tmp))
@@ -268,12 +530,13 @@ class TeleopDatasetTests(unittest.TestCase):
             self.assertEqual(report["capture_mode"], "teleop")
             self.assertEqual(report["pose_trajectory"]["source"], "teleop")
             self.assertTrue(good[1:].all())
-            rotation = openpi_intrinsic([90, 90, 0])
+            rotation = openpi_intrinsic([90, -90, 0])
             for i in (3, 10, 17):
                 # Head frame i at 0.1 i s (+4 ms receive): robot packets were
                 # received 2 ms after their stamps, so the frame's robot time
                 # is 0.1 i s + 2 ms ahead of the stamp spacing.
-                expected_x = 0.1 * (grid[i] + 0.002)
+                # In the head frame (no head VIO in this session: gimbal level).
+                expected_x = 0.1 * (grid[i] + 0.002) - teleop.head_imu_W(teleop.settings({}), 0.0)[0]
                 self.assertAlmostEqual(float(state[i, 0]), expected_x, places=4)
                 np.testing.assert_allclose(state[i, 3:9], rotation[:2].reshape(-1), atol=1e-6)
                 self.assertAlmostEqual(float(state[i, 10]), expected_x, places=4)
@@ -331,3 +594,78 @@ class TeleopDatasetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolAxesTests(unittest.TestCase):
+    def test_export_frame_tells_the_gripper_axes_apart(self):
+        from insight_capture.aruco_capture.dataset import _tool_axes
+        identity = {"config": {"tcp": {"gripper_left": {"translation_m": [0, 0, 0], "rotation_xyzw": [0, 0, 0, 1]}}}}
+        self.assertEqual(_tool_axes(identity), "")
+        self.assertEqual(_tool_axes({}), "")
+        turned = {"config": json.loads(CONFIG.read_text())}
+        self.assertIn("gripper axes tcp rotation_xyzw", _tool_axes(turned))
+        self.assertIn("0.7071", _tool_axes(turned))
+
+
+class RobotBaseFrameTests(unittest.TestCase):
+    def test_teleop_export_in_the_robot_base_frame_keeps_W(self):
+        from insight_capture.aruco_capture.dataset import ROBOT_BASE_FRAME
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_session(Path(tmp))
+            out = Path(tmp) / "datasets" / "base"
+            result = export_to_dataset(path, out, [{"id": "head_raw", "key": "head"}], frame="robot_base")
+            self.assertEqual(result["frame"], "robot_base")
+            info = json.loads((out / "meta/info.json").read_text())
+            self.assertTrue(info["coordinate_frame"].startswith(ROBOT_BASE_FRAME))
+            table = pq.read_table(next((out / "data").glob("chunk-*/file-*.parquet")))
+            state = np.array(table["observation.state"].to_pylist())
+            np.testing.assert_allclose(state[:, 1], 0.4, atol=1e-5)   # packet(): y 0.4, z 0.1 in W
+            np.testing.assert_allclose(state[:, 12], 0.1, atol=1e-5)
+            # A head-frame dataset does not take it.
+            head = Path(tmp) / "datasets" / "head"
+            export_to_dataset(path, head, [{"id": "head_raw", "key": "head"}])
+            with self.assertRaises(ValueError):
+                export_to_dataset(path, Path(tmp) / "x", [{"id": "head_raw", "key": "head"}], frame="table")
+
+    def test_hand_held_sessions_move_by_the_head_imu_position(self):
+        from insight_capture.aruco_capture.dataset import umi_robot_base_offset
+        from insight_capture.aruco_capture.pose import GRAVITY_FRAME
+        e = np.deg2rad(55)
+        x_down = [0, -np.sin(e), -np.cos(e)]
+        z_fwd = [0, np.cos(e), -np.sin(e)]
+        world_from_imu = np.stack([x_down, np.cross(z_fwd, x_down), z_fwd], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "umi"
+            path.mkdir()
+            meta = {"config": json.loads(CONFIG.read_text()), "reference_frame": GRAVITY_FRAME}
+            from insight_capture.aruco_capture.camera_frames import recording_extrinsics
+            # This fixture explicitly puts the physical IMU at the pose origin.
+            meta.update(recording_extrinsics(meta["config"]["head"], np.eye(4), np.eye(4)))
+            db = sqlite3.connect(path / "capture.sqlite3")
+            db.execute("CREATE TABLE samples(kind TEXT, name TEXT, t REAL, stamp_ns INTEGER, payload BLOB)")
+            db.execute("INSERT INTO samples VALUES('image','head',0.5,1,x'00')")
+            db.execute("INSERT INTO samples VALUES('vio','head',0.5,1,?)", (json.dumps(
+                {"position": [1, 2, 3], "quaternion_xyzw": Rotation.from_matrix(world_from_imu).as_quat().tolist()}),))
+            db.commit()
+            db.close()
+            offset, info = umi_robot_base_offset(path, meta)
+            self.assertAlmostEqual(info["elevation_deg"], -55.0, places=6)
+            # theta = -55 deg, pan 0 (offset turned with the camera)
+            np.testing.assert_allclose(offset * 1000, imu_mm(-e, 0.0), atol=1e-9)
+            with self.assertRaises(ValueError):   # a table-marker frame is not the head frame
+                umi_robot_base_offset(path, {**meta, "reference_frame": "table marker frame ..."})
+
+    def test_written_positions_take_the_offset(self):
+        from insight_capture.aruco_capture.dataset import _episode_frames
+        state = np.zeros((4, 20), np.float32)
+        state[:, 3] = 1.0
+        offset = np.array([0.1, 0.2, 0.3])
+        spans = [{"text": "t", "index": 0, "start_s": 0.0, "end_s": 0.4}] * 3
+        _, values, _ = _episode_frames(state, np.ones(4, bool), np.arange(4) / 10, 10, np.arange(4),
+                                       {"subtasks": [], "task": "t", "hands": "both", "subtask": None, "task_id": None,
+                                        "subtask_id": None}, spans, 0, 0, {"t": 0}, "s",
+                                       extra={"teleop": False, "position_offset": offset})
+        np.testing.assert_allclose(values["observation.state"][:, 0:3], np.tile(offset, (3, 1)), atol=1e-7)
+        np.testing.assert_allclose(values["action"][:, 10:13], np.tile(offset, (3, 1)), atol=1e-7)
+        np.testing.assert_allclose(values["observation.state"][:, 3], 1.0)   # rotations untouched
+        self.assertEqual(state[0, 0], 0.0)   # the caller's array is not changed

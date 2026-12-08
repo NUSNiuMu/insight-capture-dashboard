@@ -151,6 +151,13 @@ export class DataManager {
     key.value = s.keys.includes(s.key) ? s.key : "";
     $("nasState").textContent = s.configured ? `${s.account}:${s.root}` : "未配置";
     $("nasState").className = "muted";
+    this.renderHint();
+    this.rawSummary();
+    for (const id of ["nasRefresh", "nasMkdir", "nasUp", "nasTest"]) $(id).disabled = !s.configured;
+  }
+  renderHint() {
+    // The saved account, so the ssh-copy-id line follows every save.
+    const s = this.settings;
     const hint = $("nasHint");
     if (!s.tools.ssh || !s.tools.rsync)
       hint.textContent =
@@ -162,8 +169,6 @@ export class DataManager {
         `用这台电脑的 ssh 密钥免密登录 NAS（不保存密码）。第一次使用先在这台电脑上执行一次 ` +
         `ssh-copy-id -p ${s.port || 22} ${s.user || "账号"}@${s.host || "NAS地址"}，输入一次 NAS 密码。` +
         `原始数据上传到「目标目录/${s.raw_dir}」，数据集按格式上传到「目标目录/${s.dataset_dir}」（v3.0）或「目标目录/${s.dataset_dir_v21}」（v2.1）。`;
-    this.rawSummary();
-    for (const id of ["nasRefresh", "nasMkdir", "nasUp", "nasTest"]) $(id).disabled = !s.configured;
   }
   formValues() {
     return {
@@ -193,6 +198,7 @@ export class DataManager {
     try {
       const before = this.settings ? `${this.settings.account}:${this.settings.root}` : "";
       this.settings = await this.api("/api/nas/settings", "POST", values);
+      this.renderHint();
       try {
         localStorage.removeItem("nasDraft");
       } catch {}

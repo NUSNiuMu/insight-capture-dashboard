@@ -22,7 +22,7 @@ import numpy as np
 from insight_capture.runtime.mapping.geometry import PoseSample, matrix_from_transform
 from .devices import local_device, scan_devices, valid_device
 from .capture import RawImage, write_json
-from . import encoder_line, stereo_pose
+from . import camera_frames, encoder_line, stereo_pose
 from .v4l2_reader import HEADER as FRAME_HEADER
 from .v4l2_reader import command_args as reader_args
 
@@ -90,7 +90,8 @@ def _create_ros_node(capture):
             "vio",
             "head",
             stamp(message),
-            {"position": position, "quaternion_xyzw": quaternion},
+            {"position": position, "quaternion_xyzw": quaternion,
+             "frame_id": message.header.frame_id, "pose_frame": head["imu_frame"]},
         )
 
     def vio(message):
@@ -160,6 +161,16 @@ def _create_ros_node(capture):
             }
 
     def extrinsic():
+        physical = head.get("physical_imu_frame")
+        if physical == head["imu_frame"]:
+            capture.pose_from_imu = np.asarray(camera_frames.identity())
+        elif physical:
+            try:
+                value = tf.lookup_transform(head["imu_frame"], physical, Time()).transform
+                t, q = value.translation, value.rotation
+                capture.pose_from_imu = matrix_from_transform([t.x, t.y, t.z], [q.x, q.y, q.z, q.w])
+            except Exception:
+                pass
         try:
             value = tf.lookup_transform(
                 head["imu_frame"], head["rgb_frame"], Time()

@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from .pose_track import _vio_lookup
+from .camera_frames import pose_from_rgb
 
 KEY = re.compile(r"[A-Za-z0-9_.-]+")
 # Physical width a hand crop covers, so the gripper keeps the same size in
@@ -104,7 +105,8 @@ class Renderer:
         calibration = meta.get("calibration") or {}
         self.intrinsic = np.array(calibration["intrinsic"], float) if calibration else None
         self.native = (int(calibration.get("width", 0)), int(calibration.get("height", 0)))
-        self.imu_from_rgb = np.array(meta["imu_from_rgb"], float) if meta.get("imu_from_rgb") else None
+        extrinsic = pose_from_rgb(meta)
+        self.imu_from_rgb = None if extrinsic is None else np.array(extrinsic, float)
         self.reference = np.array(meta.get("reference_from_vio_world", np.eye(4)), float)
         self.vio = _vio_lookup(db) if meta["config"].get("vio_enabled", True) else None
         # Crops centre on the marker cube, whose projection lands exactly on
@@ -217,7 +219,7 @@ def describe_fields(teleop=False):
     """Non-image columns every export writes, for the export page's list."""
     if teleop:
         return [
-            {"key": "observation.state", "label": "双臂状态 20 维：每只手指尖（法兰前 168 mm）在机械臂公共坐标系 W 下的位置 3 + 旋转 6D 6（夹爪轴向按 openpi rotate_to_model 对齐 UMI）+ 夹爪开口 1（电机角度换算，全开 0.083 m）"},
+            {"key": "observation.state", "label": "双臂状态 20 维：每只手指尖（法兰前 168 mm）的位置 3 + 旋转 6D 6（夹爪轴向按 rotate_to_model 对齐 UMI）+ 夹爪开口 1（电机角度换算，全开 0.083 m）；坐标系按导出时的选择：头部坐标系（第一帧头部 IMU 为原点）或机器人基座坐标系 W"},
             {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},
             {"key": "observation.joints", "label": "实测关节角 14 维（左 7 + 右 7，deg）"},
             {"key": "action.joints", "label": "下一帧下发的关节指令 14 维（deg；遥操作未下发时取实测值）"},
@@ -231,7 +233,7 @@ def describe_fields(teleop=False):
             {"key": "meta/stats.json · modality.json · manifest.json", "label": "统计量、模态说明、来源清单"},
         ]
     return [
-        {"key": "observation.state", "label": "双臂状态 20 维：每只手 TCP 位置 3 + 旋转 6D 6 + 夹爪开合 1"},
+        {"key": "observation.state", "label": "双臂状态 20 维：每只手 TCP 位置 3 + 旋转 6D 6 + 夹爪开合 1；坐标系按导出时的选择：头部坐标系（第一帧头部 IMU 为原点），或机器人基座坐标系（按第一帧俯仰角把头部 IMU 放到机器人云台上对应的位置）"},
         {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},
         {"key": "timestamp", "label": "片段内时间（s）"},
         {"key": "source_time_s", "label": "在原录制中的时间（s）"},

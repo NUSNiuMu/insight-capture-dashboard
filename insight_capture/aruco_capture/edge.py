@@ -711,7 +711,7 @@ class EdgeSources:
         config, head = capture.config, capture.config["head"]
         wanted = {
             key: head[key]
-            for key in ("image_topic", "info_topic", "vio_topic", "imu_frame", "rgb_frame", "left_frame")
+            for key in ("image_topic", "info_topic", "vio_topic", "imu_frame", "physical_imu_frame", "rgb_frame", "left_frame")
             if head.get(key)
         }
         if self._imu_wanted():
@@ -876,7 +876,10 @@ class EdgeSources:
             capture.pose.previous.clear()
         self.last_vio = received
         capture.pose.add_vio(PoseSample(stamp, np.array(position), np.array(quaternion)))
-        capture.submit("vio", "head", stamp, {"position": position, "quaternion_xyzw": quaternion}, received)
+        capture.submit("vio", "head", stamp, {
+            "position": position, "quaternion_xyzw": quaternion,
+            "frame_id": h.get("frame_id", ""), "pose_frame": capture.config["head"]["imu_frame"],
+        }, received)
         capture.vio_added()  # wakes frames waiting for this sample
 
     def _info(self, h):
@@ -1006,6 +1009,10 @@ class EdgeSources:
             return
         key = (h.get("target"), h.get("source"))
         self.transforms[key] = matrix
+        if key == (head.get("imu_frame"), head.get("physical_imu_frame")):
+            capture.pose_from_imu = matrix
+        elif head.get("physical_imu_frame") == head.get("imu_frame"):
+            capture.pose_from_imu = np.eye(4)
         if key == (head.get("imu_frame"), head.get("rgb_frame")):
             capture.imu_from_rgb = matrix
         if head.get("left_frame") and key == (head.get("imu_frame"), head["left_frame"]):

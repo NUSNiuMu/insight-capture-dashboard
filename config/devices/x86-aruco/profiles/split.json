@@ -21,6 +21,7 @@
     "vio_topic": "/c1/camera/vio_100hz",
     "imu_topic": "/c1/camera/imu",
     "imu_frame": "c1_camera_imu_optical",
+    "physical_imu_frame": "c1_camera_imu",
     "rgb_frame": "c1_camera_rgb",
     "left_topic": "/c1/camera/infra1/image_rect_raw",
     "right_topic": "/c1/camera/infra2/image_rect_raw",

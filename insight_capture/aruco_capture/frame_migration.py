@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .capture import write_json
+from .camera_frames import pose_from_rgb
 from .pose import GRAVITY_FRAME, gravity_frame
 from .pose_track import OFFLINE_DB
 
@@ -29,12 +30,13 @@ def convert(path):
         raise ValueError("录制未停止，不能转换")
     if not meta["config"].get("vio_enabled", True):
         raise ValueError("关闭 VIO 的旧录制没有记录重力方向，无法转换")
-    if meta.get("reference_from_vio_world") is None or meta.get("imu_from_rgb") is None:
+    extrinsic = pose_from_rgb(meta)
+    if meta.get("reference_from_vio_world") is None or extrinsic is None:
         raise ValueError("录制缺少参考系或 IMU–RGB 外参，无法转换")
     if (Path(path) / OFFLINE_DB).exists():
         raise ValueError(f"旧坐标系的 {OFFLINE_DB} 会与转换后的参考系不一致，请先删除后再转换")
     reference = np.array(meta["reference_from_vio_world"], float)
-    imu_from_rgb = np.array(meta["imu_from_rgb"], float)
+    imu_from_rgb = np.array(extrinsic, float)
     # The legacy reference is inverse(T_world_IMU_start); Insight9's VIO
     # world has z up, so this is the IMU-frame up direction at the start.
     correction = gravity_frame(reference[:3, :3] @ [0.0, 0.0, 1.0], imu_from_rgb[:3, 2])

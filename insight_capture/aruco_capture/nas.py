@@ -30,9 +30,9 @@ from pathlib import Path
 SETTINGS = "_nas.json"
 KNOWN_HOSTS = "_nas_known_hosts"
 DEFAULTS = {
-    "host": "192.168.0.3",
+    "host": "192.168.0.2",
     "port": 22,
-    "user": "",
+    "user": "hzDataCollect",
     "root": "/mnt/nas/share-all/DMManipulationData",
     "raw_dir": "RawData",
     "dataset_dir": "LerobotV3",  # LeRobot v3.0 datasets

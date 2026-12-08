@@ -147,7 +147,9 @@ class LinkDirectTests(unittest.TestCase):
         observation = link.observation()["gripper_left"]
         self.assertTrue(observation["valid"])
         tip = marvin.tip_poses("left", [left], CONFIG)[0]
-        np.testing.assert_allclose(np.array(observation["matrix"])[:3, 3], tip[:3, 3], atol=1e-9)
+        # In the head frame; no head VIO here, so the gimbal counts as level.
+        level = teleop.head_from_W(link.config, 0.0)
+        np.testing.assert_allclose(np.array(observation["matrix"])[:3, 3], (level @ tip)[:3, 3], atol=1e-9)
         grippers = link.grippers()
         self.assertAlmostEqual(grippers["left"]["width_m"], 0.083, places=3)
         self.assertTrue(grippers["left"]["direct"])
@@ -276,8 +278,10 @@ class DirectDatasetTests(unittest.TestCase):
                 # the controller rows carry their own receive times.
                 left = np.array(REFERENCE[0][1]) + [10 * (grid[i] + 0.004), 0, 0, 0, 0, 0, 0]
                 tip = marvin.tip_poses("left", [left], CONFIG)[0]
-                np.testing.assert_allclose(state[i, 0:3], tip[:3, 3], atol=1e-4)
-                rotation = tip[:3, :3] @ openpi_intrinsic([90, 90, 0])
+                # No head VIO in this session: the gimbal counts as level.
+                level = teleop.head_from_W(teleop.settings({}), 0.0)
+                np.testing.assert_allclose(state[i, 0:3], (level @ tip)[:3, 3], atol=1e-4)
+                rotation = tip[:3, :3] @ openpi_intrinsic([90, -90, 0])
                 np.testing.assert_allclose(state[i, 3:9], rotation[:2].reshape(-1), atol=1e-4)
                 self.assertAlmostEqual(float(extras["joints"][i, 0]), left[0], places=2)
                 self.assertAlmostEqual(float(extras["joints"][i, 7]), -left[0], places=2)

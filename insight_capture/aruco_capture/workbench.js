@@ -1020,7 +1020,7 @@ async function pollStatus() {
     document.body.dataset.edge = s.record_mode === "split" ? "1" : "0";
     $("poseSourceNote").innerHTML =
       s.capture_mode === "teleop"
-        ? "遥操作 · 直读机械臂控制器<br />公共坐标系 W（指尖 168 mm）"
+        ? "遥操作 · 直读机械臂控制器<br />头部坐标系（云台 + VIO 俯仰，指尖 168 mm）"
         : "ArUco cube 定位<br />Insight9 VIO 参考系";
     const table = s.table_marker || {},
       recordingNow = !!s.recording || !!s.edge?.record?.recording;
@@ -2059,7 +2059,7 @@ function seek(t) {
 // the first head pose. A review labels its own frame (displayPose).
 function liveFrameLabel() {
   $("frameLabel").textContent = teleopMode()
-    ? "机械臂坐标系 W · 实时 · 米"
+    ? "头部坐标系 · 实时 · 米"
     : `${status?.table_marker?.in_use ? "桌面坐标系" : "重力参考系"} · 实时 · 米`;
 }
 function displayPose(t) {
@@ -4895,6 +4895,7 @@ bind("batchExport", async () => {
       views,
       hand_crop_m: Number($("handCropM").value) || undefined,
       version: $("datasetVersion").value,
+      frame: $("datasetFrame").value,
     });
     const interpolated = r.results.reduce((n, x) => n + (x.interpolated_frames || 0), 0);
     $("exportResult").replaceChildren(

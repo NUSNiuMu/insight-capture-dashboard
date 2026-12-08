@@ -49,7 +49,7 @@ from scipy.signal import butter, filtfilt
 from scipy.spatial.transform import Rotation
 
 from insight_capture.runtime.mapping.geometry import PoseSample, interpolate_pose, matrix_from_pose
-from . import stereo_pose, table_marker
+from . import camera_frames, stereo_pose, table_marker
 from .capture import write_json
 from .pose import GRAVITY_FRAME, DirectPose, marker_detector
 
@@ -431,11 +431,12 @@ def recompute(path, progress=lambda done, total: None, limit=None, fast=False):
         raise ValueError("请先停止录制，再离线重算")
     config = meta["config"]
     calibration = meta.get("calibration")
-    if not calibration or meta.get("imu_from_rgb") is None:
+    recorded_rgb = camera_frames.pose_from_rgb(meta)
+    if not calibration or recorded_rgb is None:
         raise ValueError("录制缺少相机内参或 IMU–RGB 外参，无法离线重算")
     intrinsic = np.array(calibration["intrinsic"], float)
     size = (int(calibration["width"]), int(calibration["height"]))
-    imu_from_rgb = np.array(meta["imu_from_rgb"], float)
+    imu_from_rgb = np.array(recorded_rgb, float)
     vio_enabled = config.get("vio_enabled", True)
     stereo = _stereo_setup(meta)
     database = path / "capture.sqlite3"

@@ -19,7 +19,7 @@ fi
 ssh -o BatchMode=yes -o ConnectTimeout=5 "$BOARD" true 2>/dev/null || ssh-copy-id "$BOARD"
 
 ssh "$BOARD" 'mkdir -p ~/insight_edge'
-scp "$SRC/edge_agent.py" "$SRC/v4l2_reader.py" "$SRC/ros_side.py" "$SRC/devices.py" "$SRC/encoder_line.py" "$SRC/edge_ctl.py" \
+scp "$SRC/edge_agent.py" "$SRC/camera_frames.py" "$SRC/v4l2_reader.py" "$SRC/ros_side.py" "$SRC/devices.py" "$SRC/encoder_line.py" "$SRC/edge_ctl.py" \
   "$ROOT/deploy/rdk_x5/insight-edge.service" "$ROOT/deploy/rdk_x5/install_on_board.sh" \
   "$BOARD:insight_edge/"
 ssh -t "$BOARD" 'sudo bash ~/insight_edge/install_on_board.sh "$USER"'

@@ -86,6 +86,7 @@ sys.path.insert(0, str(HERE))  # the modules below sit next to this file on the 
 import devices  # noqa: E402  (the page's own scan, so the output format is identical)
 import encoder_line  # noqa: E402  (the encoder protocol, parsed as sources.py does)
 import v4l2_reader  # noqa: E402
+import camera_frames  # noqa: E402
 
 VERSION = 3
 BUSY_S = 5.0
@@ -467,6 +468,7 @@ class HeadState:
         self.head = {}
         self.calibration, self.calibration_error = None, None
         self.imu_from_rgb = self.imu_from_left = None
+        self.pose_from_imu = None
         self.rotations = {}  # IMU message frame -> 3x3 rotation into head.imu_frame
         self.gravity, self.gravity_up = None, None
         self.last_image = self.last_vio = self.last_infrared = 0.0
@@ -478,6 +480,10 @@ class HeadState:
 
     def configure(self, head):
         with self.lock:
+            if any(head.get(k) != self.head.get(k) for k in ("imu_frame", "physical_imu_frame")):
+                self.pose_from_imu = None
+            if head.get("physical_imu_frame") and head.get("physical_imu_frame") == head.get("imu_frame"):
+                self.pose_from_imu = camera_frames.identity()
             if head.get("imu_frame") != self.head.get("imu_frame") or head.get("rgb_frame") != self.head.get("rgb_frame"):
                 self.imu_from_rgb, self.rotations, self.gravity, self.gravity_up = None, {}, None, None
             if head.get("imu_frame") != self.head.get("imu_frame") or head.get("left_frame") != self.head.get("left_frame"):
@@ -517,6 +523,8 @@ class HeadState:
         if target != head.get("imu_frame"):
             return
         matrix = matrix_from_transform(translation, rotation)
+        if source == head.get("physical_imu_frame"):
+            self.pose_from_imu = matrix
         if source == head.get("rgb_frame"):
             self.imu_from_rgb = matrix
         if source == head.get("left_frame"):
@@ -2318,7 +2326,7 @@ class Edge:
             )
             tf_target = head.get("imu_frame") or host_head.get("imu_frame")
             tf_sources = {
-                x[k] for x in (head, host_head) for k in ("rgb_frame", "left_frame", "right_frame") if x.get(k)
+                x[k] for x in (head, host_head) for k in ("rgb_frame", "left_frame", "right_frame", "physical_imu_frame") if x.get(k)
             }
             self.ros.configure(self.host["forward"], local, domain, self.host["subscribe_all"], tf_target, tf_sources)
 
@@ -2395,6 +2403,8 @@ class Edge:
             or head.imu_from_rgb is None
         ):
             return head.calibration_error or "等待 Insight9 RGB、CameraInfo 和 IMU→RGB 外参"
+        if head.head.get("physical_imu_frame") and head.pose_from_imu is None:
+            return "等待 VIO 跟踪帧与物理 IMU 之间的 TF 外参"
         if config.get("vio_enabled", True) and now - head.last_vio > 2:
             return "等待 Insight9 VIO"
         if head.gravity_up is None:
@@ -2430,7 +2440,7 @@ class Edge:
             "status": "recording",
             "calibration": self.head.calibration,
             "tracking": tracking,
-            "imu_from_rgb": self.head.imu_from_rgb,
+            **camera_frames.recording_extrinsics(config["head"], self.head.imu_from_rgb, self.head.pose_from_imu),
             "gravity_up": self.head.gravity_up,
             "recorder": "edge",
             "started_by": started_by,
@@ -2461,7 +2471,9 @@ class Edge:
             self.recorder.vio(now)
             self.recorder.add(
                 "vio", "head", now, header.get("stamp_ns", 0),
-                json.dumps({"position": p, "quaternion_xyzw": q}, allow_nan=False).encode(),
+                json.dumps({"position": p, "quaternion_xyzw": q,
+                            "frame_id": header.get("frame_id", ""),
+                            "pose_frame": head.head.get("imu_frame")}, allow_nan=False).encode(),
             )
         elif role == "info_topic":
             head.on_info(header)

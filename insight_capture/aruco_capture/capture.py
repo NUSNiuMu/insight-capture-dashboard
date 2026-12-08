@@ -37,7 +37,8 @@ import numpy as np
 
 from insight_capture.runtime.mapping.geometry import matrix_from_pose
 
-from . import profiles, stereo_pose, table_marker
+from . import camera_frames, profiles, rgb_pick, stereo_pose, table_marker
+from .rgb_pick import NearestToHead
 
 # Recording modes, switched on the page (app.py restarts into the new one):
 # "split" (分离式) — the RDK X5 board records the devices onto its TF card and this
@@ -69,6 +70,9 @@ STALE_RECORDING_S = 2.0
 # processed.
 IDLE_HEAD_PERIOD_S = 0.1
 
+# capture.json "rgb_record": "head" (default) writes, per USB camera, only the
+# frame nearest to each recorded head frame (rgb_pick.py); "all" writes every frame.
+RGB_RECORD_MODES = rgb_pick.MODES
 
 def spread(values):
     """{p50, p90, max, count} of the numbers in `values` (None skipped), or None."""
@@ -124,6 +128,7 @@ def write_json(path, value):
         json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
     )
     temporary.replace(path)
+
 
 
 class Capture:
@@ -182,6 +187,8 @@ class Capture:
             or not 0 < self.config.get("sync_tolerance_ms", 40) <= 100
         ):
             raise ValueError("fps 或同步容差超出范围")
+        if self.config.get("rgb_record", "head") not in RGB_RECORD_MODES:
+            raise ValueError('rgb_record 只能是 "head" 或 "all"')
         # The page's choice (_devices.json) over capture.json's default. It is
         # kept as head.tracking, so every session.json records the one it used.
         # "mono" is what older configs called the RGB option.
@@ -225,6 +232,8 @@ class Capture:
         self.sources = None
         self.source_states = {}
         self.drops = {}
+        # Per recording with rgb_record "head": which USB camera frames to write.
+        self.rgb_pick = None
         self.latest = {}
         self.arrivals = defaultdict(lambda: deque(maxlen=500))
         self.grippers = {}
@@ -246,6 +255,9 @@ class Capture:
         self.observation = {}
         self.intrinsic = None
         self.imu_from_rgb = None
+        # Historical name above means VIO pose frame <- RGB, not necessarily
+        # physical IMU <- RGB. Keep their origins separate.
+        self.pose_from_imu = None
         # Stereo option: rectified pair calibration (stereo_pose.calibration,
         # filled by sources.py from the two infrared CameraInfo) and the TF
         # extrinsic IMU -> left infrared camera.
@@ -883,6 +895,8 @@ class Capture:
                     or self.imu_from_rgb is None
                 ):
                     raise ValueError("等待 Insight9 RGB、CameraInfo 和 IMU→RGB 外参")
+                if self.config["head"].get("physical_imu_frame") and self.pose_from_imu is None:
+                    raise ValueError("等待 VIO 跟踪帧与物理 IMU 之间的 TF 外参")
                 if self.tracking == "stereo" and (
                     time.monotonic() - self.latest.get("stereo/head", 0) > 2
                     or self.stereo is None
@@ -915,6 +929,9 @@ class Capture:
             self.history_epoch += 1
             self.error = None
             self.drops = {}
+            self.rgb_pick = (
+                NearestToHead() if self.config.get("rgb_record", "head") == "head" else None
+            )
             try:
                 self.db = sqlite3.connect(
                     directory / "capture.sqlite3", check_same_thread=False
@@ -936,6 +953,8 @@ class Capture:
                         **({"teleop": self.teleop.config, "reference_frame": self.teleop.config["frame"]}
                            if teleop else {}),
                         "tracking": self.tracking,
+                        # Older recordings (no key) wrote every USB camera frame.
+                        "rgb_record": "head" if self.rgb_pick is not None else "all",
                     },
                 )
                 write_json(directory / "segments.json", [])
@@ -957,7 +976,14 @@ class Capture:
             self.queue.join()
             with self.lock:
                 name = self.active
-                self.active = None
+                try:
+                    if self.rgb_pick is not None:
+                        # Head frames at the very end, still waiting on a later camera frame.
+                        for camera, seconds, (stamp, payload) in self.rgb_pick.flush():
+                            self._save(name, "image", camera, seconds, stamp, payload)
+                        self.rgb_pick = None
+                finally:
+                    self.active = None
                 try:
                     self.db.commit()
                     path = self.root / name / "session.json"
@@ -1056,7 +1082,19 @@ class Capture:
                             if kind == "image"
                             else json.dumps(value, allow_nan=False).encode()
                         )
-                        self._save(session, kind, name, seconds, stamp, payload)
+                        if kind == "image" and self.rgb_pick is not None:
+                            # USB camera frames: only the one nearest to each head frame.
+                            picked = (
+                                self.rgb_pick.head(seconds)
+                                if name == "head"
+                                else self.rgb_pick.frame(name, seconds, (stamp, payload))
+                            )
+                            if name == "head":
+                                self._save(session, kind, name, seconds, stamp, payload)
+                            for camera, t, (camera_stamp, camera_payload) in picked:
+                                self._save(session, "image", camera, t, camera_stamp, camera_payload)
+                        else:
+                            self._save(session, kind, name, seconds, stamp, payload)
                     if kind == "image" and (name == "head" or converted):
                         self.preview[name] = display_value
                         if small:
@@ -1195,7 +1233,9 @@ class Capture:
                                     reference_frame=GRAVITY_FRAME,
                                     reference_from_vio_world=self.pose.reference.tolist(),
                                     reference_from_rgb=reference_rgb.tolist(),
-                                    imu_from_rgb=self.imu_from_rgb.tolist(),
+                                    **camera_frames.recording_extrinsics(
+                                        self.config["head"], self.imu_from_rgb, self.pose_from_imu
+                                    ),
                                     tracking=self.tracking,
                                 )
                                 table = table_marker.settings(self.config)
@@ -1336,6 +1376,7 @@ class Capture:
                 "calibration": {
                     "intrinsic": self.intrinsic is not None,
                     "extrinsic": self.imu_from_rgb is not None,
+                    "physical_imu_extrinsic": self.pose_from_imu is not None,
                     "stereo_intrinsic": self.stereo is not None,
                     "stereo_extrinsic": self.imu_from_left is not None,
                 },
@@ -1354,6 +1395,7 @@ class Capture:
                 },
                 "calibrated": self.intrinsic is not None
                 and self.imu_from_rgb is not None
+                and (not self.config["head"].get("physical_imu_frame") or self.pose_from_imu is not None)
                 and (not stereo or (self.stereo is not None and self.imu_from_left is not None)),
                 "arms": self.observation
                 if now - self.latest.get("stereo/head" if stereo else "image/head", 0) < 1

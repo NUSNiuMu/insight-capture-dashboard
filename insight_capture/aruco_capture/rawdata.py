@@ -89,6 +89,7 @@ def detail(folder):
         "腕部相机": ", ".join(x.get("name", "?") for x in config.get("rgb") or []),
         "编码器": ", ".join(str(x.get("name") or x.get("device") or "?") for x in config.get("serial") or []),
         "同步容差(ms)": config.get("sync_tolerance_ms"),
+        "腕部相机落盘": "仅最接近头部帧的一帧" if value.get("rgb_record") == "head" else "全部帧",
         "队列丢帧": sum((value.get("queue_drops") or {}).values()) if isinstance(value.get("queue_drops"), dict) else None,
         "期望帧数": quality.get("expected_frames"),
         "错误": value.get("error"),

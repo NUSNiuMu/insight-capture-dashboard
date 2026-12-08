@@ -249,6 +249,8 @@ class DirectPose(MultiCubeMarkerEstimator):
     def observe(
         self, gray, intrinsic, head_pose, imu_from_rgb, seconds, detections=None
     ):
+        # Legacy parameter name: T_pose_rgb. head_pose is T_world_pose;
+        # pose is the configured VIO frame, not necessarily physical IMU.
         # head_pose is None when VIO is disabled (camera rigidly mounted): the
         # IMU frame is then treated as coinciding with world, so the cube's
         # pose is tracked purely relative to the fixed camera, with no VIO

@@ -43,7 +43,7 @@ from insight_capture.postprocess.datasets.lerobot import (
 )
 from insight_capture.runtime.mapping.geometry import rotation_distance_deg
 from .capture import write_json
-from . import export_views, teleop
+from . import camera_frames, export_views, teleop
 from .pose_track import OFFLINE_DB, pose_settings, smooth_arm
 
 # LeRobot dataset formats export_to_dataset() writes; a dataset folder keeps
@@ -249,11 +249,48 @@ def align(path, extras=None):
         reasons = {"left": [None] * len(grid), "right": [None] * len(grid)}
         robot = None
         if teleop_mode:
-            settings = teleop.settings({"teleop": meta.get("teleop") or (config.get("teleop") or {})})
+            head_info = None
+            given = dict(meta.get("teleop") or (config.get("teleop") or {}))
+            # Recorded before the head frame: their poses stay in W.
+            given.setdefault("head_frame", {"enabled": False})
+            if extras is not None and extras.get("robot_base"):
+                given["head_frame"] = {**given["head_frame"], "enabled": False}  # W is the robot base frame
+            settings = teleop.settings({"teleop": given})
             rows_of = lambda name: db.execute(  # noqa: E731
                 "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name=? ORDER BY t", (name,)
             ).fetchall()
             stream = teleop.series(rows_of("arms"), settings)
+            if settings["head_frame"].get("enabled"):
+                # Like the hand-held reference: the head pose at the first
+                # synchronized head frame, from the gimbal's own pan / tilt
+                # when the stream carries them, else its VIO tilt and pan 0.
+                first = reference[hf][0] if hf.any() else grid[0]
+                head_rows = rows_of("head")
+                angles = teleop.gimbal_at(
+                    teleop.head_rows(head_rows) if head_rows else stream["gimbal"], float(first)
+                )
+                vio = db.execute(
+                    "SELECT payload FROM samples WHERE kind='vio' AND name='head' ORDER BY abs(t - ?) LIMIT 1", (float(first),)
+                ).fetchone()
+                elevation, pan, source = 0.0, 0.0, "level"
+                if angles is not None:
+                    pan, elevation = angles
+                    source = "gimbal"
+                elif vio is not None:
+                    value = json.loads(vio[0])
+                    elevation = teleop.head_elevation(
+                        Rotation.from_quat(value["quaternion_xyzw"]).as_matrix()
+                    )
+                    source = "vio"
+                settings["head_from_W"] = teleop.head_from_W(settings, elevation, pan)
+                head_info = {"elevation_deg": round(float(np.degrees(elevation)), 2),
+                             "pan_deg": round(float(np.degrees(pan)), 2),
+                             "source": source,
+                             "from_vio": source == "vio",
+                             "imu_in_W_m": teleop.head_imu_W(settings, elevation, pan).round(4).tolist(),
+                             "head_from_W": np.round(settings["head_from_W"], 6).tolist()}
+            if settings.get("head_from_W") is not None:
+                stream = teleop.series(rows_of("arms"), settings)  # again: now in the head frame
             direct_rows = rows_of("marvin")
             # The controller's own state when the session has it (read off the
             # controller link); recordings made before that use the stream.
@@ -414,6 +451,8 @@ def align(path, extras=None):
         report["pose_trajectory"].update(
             tool=settings["tool"], frame=settings["frame"], rotate_to_model_deg=settings["rotate_to_model_deg"],
         )
+        if head_info is not None:
+            report["pose_trajectory"]["head_frame"] = head_info
         report["teleop"] = {
             "robot_source": "controller" if direct else "teleop_stream",
             "robot_samples": int(len(times)),
@@ -612,6 +651,21 @@ def _coordinate_frame(meta):
     return meta.get("reference_frame", "first synchronized head IMU pose")
 
 
+def _tool_axes(meta):
+    """The UMI gripper axes when capture.json's tcp turns them (since
+    2026-12-03: +90 deg about x, x right / y forward / z up with the fingers
+    forward); "" for the old identity, so older datasets still compare equal."""
+    tcp = (meta.get("config") or {}).get("tcp") or {}
+    turned = {
+        name: [round(float(v), 4) for v in value.get("rotation_xyzw", (0, 0, 0, 1))]
+        for name, value in sorted(tcp.items())
+        if isinstance(value, dict)
+    }
+    if all(np.allclose(q, (0, 0, 0, 1)) or np.allclose(q, (0, 0, 0, -1)) for q in turned.values()):
+        return ""
+    return f"; gripper axes tcp rotation_xyzw {turned}"
+
+
 def _rotation_matrix_from_6d(row01):
     row0, row1 = row01[:3], row01[3:6]
     return np.array([row0, row1, np.cross(row0, row1)])
@@ -804,9 +858,10 @@ class HeadPose:
     pose = reference_from_vio_world @ world_from_imu(head image stamp) @ imu_from_rgb (the chain
     export_views.Renderer.project uses). The reference frame is z up, so gravity there is (0, 0, -9.81).
     Sessions without VIO or the IMU extrinsic give NaN with valid=False.
+    Teleop sessions: from the recorded gimbal angles instead (see _teleop).
     """
 
-    def __init__(self, meta, db, video):
+    def __init__(self, meta, db, video, report=None):
         from insight_capture.runtime.mapping.geometry import matrix_from_pose
 
         from .pose_track import _vio_lookup
@@ -814,19 +869,69 @@ class HeadPose:
         self.matrix_from_pose = matrix_from_pose
         self.db = db
         self.rowids, self.found = video.get("head", (None, None))
+        self.gimbal = None
+        if is_teleop(meta):
+            self._teleop(meta, report)
         self.reference = np.array(meta.get("reference_from_vio_world", np.eye(4)), float)
-        self.imu_from_rgb = np.array(meta["imu_from_rgb"], float) if meta.get("imu_from_rgb") else None
-        # Teleop states are in the robot frame W, not the head VIO frame: no head pose to pair them with.
+        extrinsic = camera_frames.pose_from_rgb(meta)
+        self.imu_from_rgb = None if extrinsic is None else np.array(extrinsic, float)
+        # Teleop states are in W / its head frame, not the head VIO frame: the head
+        # pose comes from the gimbal's angles instead (_teleop), not from VIO.
         usable = (
             self.imu_from_rgb is not None and self.rowids is not None
             and meta["config"].get("vio_enabled", True) and not is_teleop(meta)
         )
         self.vio = _vio_lookup(db) if usable else None
 
+    def _teleop(self, meta, report):
+        """Teleop: the head camera's pose from the gimbal's own angles at each
+        head frame ('robot/head' rows, else the stream's "gimbal"), in the
+        export's frame (the head frame of the first frame, or W)."""
+        given = dict(meta.get("teleop") or (meta["config"].get("teleop") or {}))
+        self.settings = teleop.settings({"teleop": given})
+        head = ((report or {}).get("pose_trajectory") or {}).get("head_frame") or {}
+        self.frame = np.array(head["head_from_W"], float) if head.get("head_from_W") else np.eye(4)
+        rgb = camera_frames.pose_from_rgb(meta)
+        if rgb is None or self.rowids is None:
+            return
+        self.pose_from_rgb = np.array(rgb, float)
+        try:
+            self.pose_from_imu = np.array(camera_frames.pose_from_physical_imu(meta), float)
+        except ValueError:
+            self.pose_from_imu = None  # the pose frame's origin taken to be the IMU's
+        rows = self.db.execute(
+            "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name='head' ORDER BY t"
+        ).fetchall()
+        if rows:
+            gimbal = teleop.head_rows(rows)
+        else:
+            arms = self.db.execute(
+                "SELECT t,payload FROM samples WHERE kind='robot' AND name='arms' ORDER BY t"
+            ).fetchall()
+            gimbal = teleop.gimbal_series([json.loads(r[1]) for r in arms], [r[0] for r in arms])
+        self.gimbal = gimbal if len(gimbal["t"]) else None
+
+    def _teleop_columns(self, indices, pose, gravity, valid):
+        for k, i in enumerate(indices):
+            if not self.found[i]:
+                continue
+            t = self.db.execute("SELECT t FROM samples WHERE rowid=?", (int(self.rowids[i]),)).fetchone()[0]
+            angles = teleop.gimbal_at(self.gimbal, t, max_gap=0.05)
+            if angles is None:
+                continue
+            pan, tilt = angles
+            camera = self.frame @ teleop.W_from_pose_frame(self.settings, tilt, pan, self.pose_from_imu) @ self.pose_from_rgb
+            pose[k] = np.r_[camera[:3, 3], camera[:2, :3].reshape(-1)]
+            gravity[k] = camera[:3, :3].T @ GRAVITY_REFERENCE
+            valid[k] = True
+        return pose, gravity, valid
+
     def columns(self, indices):
         pose = np.full((len(indices), 9), np.nan, np.float32)
         gravity = np.full((len(indices), 3), np.nan, np.float32)
         valid = np.zeros(len(indices), bool)
+        if self.gimbal is not None:
+            return self._teleop_columns(indices, pose, gravity, valid)
         if self.vio is None:
             return pose, gravity, valid
         for k, i in enumerate(indices):
@@ -1019,7 +1124,7 @@ def export(path):
                 "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
                 "features": features,
                 "action_semantics": ACTION_SEMANTICS,
-                "coordinate_frame": "recording " + _coordinate_frame(meta),
+                "coordinate_frame": "recording " + _coordinate_frame(meta) + _tool_axes(meta),
                 "rotation_6d": "first two rotation matrix rows",
                 "gravity": {"frame": "head RGB camera", "units": "m/s^2", "reference_frame_gravity": GRAVITY_REFERENCE.tolist()},
             },
@@ -1620,6 +1725,17 @@ def _episode_frames(state, good, grid, fps, run, label, spans, episode, first_in
             values["observation.gravity"],
             values["valid.head_pose"],
         ) = head_pose.columns(indices)
+    offset = None if extra is None else extra.get("position_offset")
+    if offset is not None:
+        offset = np.asarray(offset, np.float32)
+        for key in ("observation.state", "action"):
+            shifted = values[key].copy()
+            shifted[:, 0:3] += offset
+            shifted[:, 10:13] += offset
+            values[key] = shifted
+        if "observation.head_pose" in values:
+            values["observation.head_pose"] = values["observation.head_pose"].copy()
+            values["observation.head_pose"][:, 0:3] += offset
     if extra is not None and extra["teleop"]:
         # Measured joints at this frame; the joints commanded at the next
         # one, like action = next state.
@@ -1809,7 +1925,64 @@ def _progress_tick():
         state["callback"](min(0.99, state["done"] / state["total"]))
 
 
-def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None, progress=None):
+FRAMES = ("head", "robot_base")
+ROBOT_BASE_FRAME = (
+    "robot base frame W (x right, y forward, z up; origin midway between the two arm bases, at their height)"
+)
+
+
+def umi_robot_base_offset(path, meta):
+    """Where a hand-held session's reference frame sits in the robot base
+    frame W: place the physical IMU at the configured gimbal position,
+    subtracting its offset from the recording's actual reference origin
+    (often camera_imu_optical / left camera). Axes are W's (pan 0, z up,
+    y the head's horizontal
+    forward). Returns (offset_m, info); raises ValueError if the session's
+    frame is not that gravity frame or has no head VIO."""
+    from .pose import GRAVITY_FRAME, gravity_frame
+
+    if meta.get("reference_frame") != GRAVITY_FRAME:
+        raise ValueError(
+            f"{path.name} 的位姿不在头部重力参考系（{_coordinate_frame(meta)[:40]}…），不能换算到机器人基座坐标系"
+        )
+    with connect(path) as db:
+        first = db.execute("SELECT min(t) FROM samples WHERE kind='image' AND name='head'").fetchone()[0]
+        row = db.execute(
+            "SELECT payload FROM samples WHERE kind='vio' AND name='head' ORDER BY abs(t - ?) LIMIT 1",
+            (float(first or 0.0),),
+        ).fetchone()
+    if row is None:
+        raise ValueError(f"{path.name} 没有头部 VIO，不能换算到机器人基座坐标系")
+    pose_from_imu = np.array(camera_frames.pose_from_physical_imu(meta), float)
+    rgb = camera_frames.pose_from_rgb(meta)
+    pose_from_rgb = np.eye(4) if rgb is None else np.array(rgb, float)
+    value = json.loads(row[0])
+    world_from_pose = np.eye(4)
+    world_from_pose[:3, :3] = Rotation.from_quat(value["quaternion_xyzw"]).as_matrix()
+    world_from_pose[:3, 3] = value["position"]
+    if meta.get("reference_from_rgb") is not None and rgb is not None:
+        reference_from_pose = np.array(meta["reference_from_rgb"], float) @ np.linalg.inv(pose_from_rgb)
+    elif meta.get("reference_from_vio_world") is not None:
+        reference_from_pose = np.array(meta["reference_from_vio_world"], float) @ world_from_pose
+    else:
+        reference_from_pose = gravity_frame(world_from_pose[:3, :3].T @ [0, 0, 1], pose_from_rgb[:3, 2])
+    imu_in_reference = (reference_from_pose @ pose_from_imu)[:3, 3]
+    settings = teleop.settings(meta["config"])
+    # Use the exact saved first camera orientation when available, rather
+    # than a nearby VIO sample's slightly different tilt.
+    elevation = teleop.head_elevation(reference_from_pose @ pose_from_rgb)
+    imu_in_W = teleop.head_imu_W(settings, elevation, 0.0)
+    offset = imu_in_W - imu_in_reference
+    return offset, {
+        "elevation_deg": round(float(np.degrees(elevation)), 2),
+        "head_imu_in_W_m": imu_in_W.round(4).tolist(),
+        "physical_imu_in_reference_m": imu_in_reference.round(6).tolist(),
+        "reference_origin_in_W_m": offset.round(6).tolist(),
+        "head_frame": settings["head_frame"],
+    }
+
+
+def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None, progress=None, frame=None):
     """Append this session's episodes into a persistent, growing LeRobot
     dataset at ``output_root``. A new folder is created in ``version``
     (LEROBOT_VERSIONS: v3.0 by default, or v2.1); an existing one keeps the
@@ -1820,9 +1993,16 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
     state layout (can't be accumulated together)."""
     if version is not None and version not in LEROBOT_VERSIONS:
         raise ValueError("LeRobot 格式只能是 v3.0 或 v2.1")
-    extras = {}
+    frame = frame or "head"
+    if frame not in FRAMES:
+        raise ValueError("坐标系只能是 head（头部坐标系）或 robot_base（机器人基座坐标系）")
+    extras = {"robot_base": frame == "robot_base"}
     meta, grid, state, video, good, report, _reasons = align(path, extras)
     teleop_mode = is_teleop(meta)
+    position_offset = None
+    if frame == "robot_base" and not teleop_mode:
+        position_offset, base_info = umi_robot_base_offset(path, meta)
+        report["pose_trajectory"]["robot_base"] = base_info
     if teleop_mode:
         # Joints are required too: the exported rows carry them.
         good = good & extras["joints_ok"] & extras["joint_commands_ok"]
@@ -1886,18 +2066,32 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
                     f"目标数据集 fps/状态维度与本次不一致（已有 {existing_info['fps']}Hz/"
                     f"{state_dim} 维，本次 {fps}Hz/20 维），不能累加到同一目录"
                 )
-        coordinate_frame = (
-            f"teleop robot frame {meta['teleop']['frame']}; tool {meta['teleop']['tool']}; "
-            f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
-            if teleop_mode
-            else f"each session's own {_coordinate_frame(meta)} (not shared across sessions)"
-        )
+        if frame == "robot_base":
+            head = teleop.settings(meta["config"])["head_frame"]
+            coordinate_frame = (
+                f"{ROBOT_BASE_FRAME}; teleop: the robot's own fingertip poses; tool {meta['teleop']['tool']}; "
+                f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
+                if teleop_mode
+                else f"{ROBOT_BASE_FRAME}; hand-held: physical IMU placement with pose-origin compensation v1; "
+                f"each session's {_coordinate_frame(meta)} placed using the robot head IMU "
+                f"(pivot {head['pivot_W_mm']} mm + {head.get('imu_forward_mm', 0.0)} mm along "
+                f"the optical axis + {head.get('imu_up_mm', 0.0)} mm along the camera's up "
+                f"+ camera connection to IMU {head.get('camera_to_imu_W_mm', [0.0, 0.0, 0.0])} mm in W, at the first frame's VIO "
+                f"tilt, pan 0){_tool_axes(meta)}"
+            )
+        else:
+            coordinate_frame = (
+                f"teleop robot frame {meta['teleop']['frame']}; tool {meta['teleop']['tool']}; "
+                f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
+                if teleop_mode
+                else f"each session's own {_coordinate_frame(meta)} (not shared across sessions){_tool_axes(meta)}"
+            )
         if (
             existing_info is not None
             and existing_info.get("coordinate_frame") != coordinate_frame
         ):
             raise ValueError(
-                "目标数据集与本次录制的位姿坐标系不一致（遥操作参数、重力对齐坐标系或旧的相机 IMU 坐标系不同），"
+                "目标数据集与本次录制的位姿坐标系不一致（头部 / 机器人基座坐标系、遥操作参数、夹爪轴约定、重力对齐/桌面坐标系或旧的相机 IMU 坐标系不同），"
                 "不能累加到同一目录"
             )
         manifest_path = output_root / "meta/manifest.json"
@@ -1920,6 +2114,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
             # of a dataset keeps the same columns.
             "with_head": existing_info is None
             or "observation.head_pose" in existing_info.get("features", {}),
+            # Hand-held into the robot base frame: added to every position written.
+            "position_offset": position_offset,
         }
         append = _append_v21 if lerobot_version == "v2.1" else _append_v30
         if existing_info is not None and lerobot_version != "v2.1":
@@ -1929,6 +2125,9 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
             selection, existing_info, coordinate_frame, source_datasets, hand_crop_m, extra,
         )
         result["interpolated_frames"] = int(sum((~good[run[:-1]]).sum() for run, _ in runs))
+        result["frame"] = frame
+        if position_offset is not None:
+            result["robot_base"] = report["pose_trajectory"]["robot_base"]
         return result
     finally:
         _export_progress.state = None
@@ -1978,7 +2177,7 @@ def _append_v30(
             path, meta, db, video, grid, state,
             **({"hand_crop_m": hand_crop_m} if hand_crop_m else {}),
         )
-        head_pose = HeadPose(meta, db, video) if extra["with_head"] else None
+        head_pose = HeadPose(meta, db, video, report) if extra["with_head"] else None
         try:
             for local_episode, (run, label) in enumerate(runs):
                 episode = episode_offset + local_episode
@@ -2182,7 +2381,7 @@ def _append_v21(
             path, meta, db, video, grid, state,
             **({"hand_crop_m": hand_crop_m} if hand_crop_m else {}),
         )
-        head_pose = HeadPose(meta, db, video) if extra["with_head"] else None
+        head_pose = HeadPose(meta, db, video, report) if extra["with_head"] else None
         for local_episode, (run, label) in enumerate(runs):
             episode = episode_offset + local_episode
             spans = run_spans[local_episode]

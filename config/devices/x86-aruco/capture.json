@@ -2,6 +2,7 @@
   "ros_domain_id": 0,
   "fps": 30,
   "sync_tolerance_ms": 10,
+  "rgb_record": "head",
   "pose_filter_hz": 6,
   "head": {
     "image_topic": "/base_insight9/camera/color/image_rect_raw/compressed",
@@ -9,6 +10,7 @@
     "vio_topic": "/base_insight9/camera/vio_100hz",
     "imu_topic": "/base_insight9/camera/imu",
     "imu_frame": "base_insight9_camera_imu_optical",
+    "physical_imu_frame": "base_insight9_camera_imu",
     "rgb_frame": "base_insight9_camera_rgb",
     "rectified": true
   },
@@ -24,10 +26,10 @@
         -0.10475
       ],
       "rotation_xyzw": [
+        0.7071067811865476,
         0.0,
         0.0,
-        0.0,
-        1.0
+        0.7071067811865476
       ]
     },
     "gripper_left": {
@@ -37,10 +39,10 @@
         -0.10475
       ],
       "rotation_xyzw": [
+        0.7071067811865476,
         0.0,
         0.0,
-        0.0,
-        1.0
+        0.7071067811865476
       ]
     }
   },
@@ -90,7 +92,7 @@
       "left": {
         "scale_m": 1,
         "offset_m": 0,
-        "max_width_m": 0.10
+        "max_width_m": 0.1
       }
     },
     {
@@ -100,7 +102,7 @@
       "right": {
         "scale_m": 1,
         "offset_m": 0,
-        "max_width_m": 0.10
+        "max_width_m": 0.1
       }
     }
   ],
@@ -418,11 +420,11 @@
     "rotate_to_model_deg": {
       "left": [
         90.0,
-        90.0,
+        -90.0,
         0.0
       ],
       "right": [
-        -90.0,
+        90.0,
         -90.0,
         0.0
       ]
@@ -433,6 +435,22 @@
       "open_width_m": 0.083,
       "closed_width_m": 0.0
     },
-    "source": "openpi_dm configs/deploy/inference.local.json on 229 (tool 168 mm, rotate_to_model, policy_gripper_open_m 0.083); TJ_teleoperation_pico gripper q_open 0 / q_closed 1.286 rad"
+    "source": "openpi_dm configs/deploy/inference.local.json on 229 (tool 168 mm, policy_gripper_open_m 0.083); rotate_to_model aligned with the UMI gripper axes 2026-12-03; TJ_teleoperation_pico gripper q_open 0 / q_closed 1.286 rad",
+    "head_frame": {
+      "enabled": true,
+      "pivot_W_mm": [
+        0.0,
+        69.75,
+        117.25
+      ],
+      "imu_forward_mm": 0.0,
+      "imu_up_mm": 75.0,
+      "camera_to_imu_W_mm": [
+        -12.46,
+        8.60,
+        9.87
+      ],
+      "camera_to_imu_turns": true
+    }
   }
 }

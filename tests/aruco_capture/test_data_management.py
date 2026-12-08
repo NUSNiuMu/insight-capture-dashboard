@@ -233,6 +233,7 @@ class DataApiTests(unittest.TestCase):
                 raw = await (await client.get("/api/rawdata")).json()
                 progress = await (await client.get("/api/export/progress")).json()
                 settings = await (await client.get("/api/nas/settings")).json()
+                await client.post("/api/nas/settings", json={"user": ""})
                 unconfigured = await client.get("/api/nas/list")
                 return added, again, bad.status, removed, raw, progress, settings, unconfigured.status, await unconfigured.json()
 
@@ -245,7 +246,8 @@ class DataApiTests(unittest.TestCase):
         self.assertEqual(raw["entries"], [])
         self.assertIn("free_bytes", raw["disk"])
         self.assertEqual(progress, {"running": False})
-        self.assertFalse(settings["configured"])
+        self.assertTrue(settings["configured"])
+        self.assertEqual(settings["account"], "hzDataCollect@192.168.0.2")
         self.assertEqual(status, 400)
         self.assertIn("NAS 连接", body["error"])
 

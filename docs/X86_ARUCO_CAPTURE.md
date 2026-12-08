@@ -73,6 +73,38 @@ python3 -m insight_capture.aruco_capture.app --config config/devices/x86-aruco/c
 
 依赖见 `deploy/aruco/Dockerfile`。镜像使用 ROS Humble/Ubuntu 22.04 的多架构基础镜像，不包含 Jetson、TensorRT、模型权重或浏览器。相机发现使用 host 网络；设备须与主机网络互通，`ros_domain_id` 须与 Insight9 一致。
 
+## 各采集流程与相机外参
+
+| 流程 | 定位来源 | 原点及配置 | 运行位置 |
+| --- | --- | --- | --- |
+| X86 二维码／RGB 定位 | 头部 RGB 观察夹爪 ArUco 立方体，再接 TCP 偏移 | `capture.json` 的 `head`、`tcp`、标记几何；输出为首帧重力参考系或桌面码参考系 | `aruco_capture.app`，本机采集、定位、录制 |
+| 分离式二维码采集 | RGB 或红外双目观察相同类型的标记 | `profiles/split.json` 叠加配置，话题前缀 `/c1`；标记尺寸、鱼眼设备、帧率和桌面码设置可与一体式不同 | RDK X5 原始录制，主机实时／离线定位；复用同一套外参逻辑 |
+| 遥操作采集 | Marvin 实测关节角正运动学及夹爪反馈 | 原始指尖在机器人 W；按安装公式换算物理 IMU 位置 | `teleop.py`、`marvin.py`，与 ArUco 解算来源不同 |
+| 主 Dashboard／建图采集 | 各 Insight 相机 VIO、稀疏建图／全局定位 | `config/devices/*/cameras.json` 的相机、双目中心及 `camera_center_to_tcp`；不是 X86 的首帧二维码参考系 | `insight_capture.runtime`，可运行于 Jetson／其他主机 |
+
+**2026-12-08 外参约定修正**：`A_from_B` 表示把 B 中的点转换到 A。`head.imu_frame` 是历史配置名，表示配合 VIO 位姿使用的跟踪帧；X86 当前配置为 `camera_imu_optical`，在已读取的设备 TF 中与左目重合。新增 `head.physical_imu_frame` 明确安装公式所用的 IMU 帧 `camera_imu`，两者通过设备 TF 连接，不能当作同一个原点。保留现有 VIO 跟踪帧，不根据名称猜测或平移原始 VIO 数据。
+
+新录制在 `session.json` 保存版本化的 `camera_frames`：`pose_frame`、`physical_imu_frame`、`rgb_frame`，以及 `pose_from_rgb`、`pose_from_imu`（平移单位 m）。同时保存方向明确的 `imu_to_rgb`：
+
+```text
+p_rgb = imu_to_rgb × p_physical_imu
+imu_to_rgb = inverse(pose_from_rgb) × pose_from_imu
+world_from_rgb = world_from_pose × pose_from_imu × inverse(imu_to_rgb)
+```
+
+旧字段 `imu_from_rgb` 保留用于兼容，其原义是 `pose_from_rgb`。实时定位保持这个方向；离线重算、回放、头部位姿导出、手部图像投影和旧参考系迁移由 `camera_frames.py` 统一解析，新格式中矩阵方向不一致会报错。相机原始标定文件的轴向可能与校正图像使用的 TF 不同，本程序使用匹配输入图像的设备 TF，不写入 holder/CAD 偏移或固定的 50 mm 外参。
+
+导出 UMI 到机器人 W 时，设 G 是录制的重力参考系、I 是物理 IMU，且按 pan = 0 将 G 轴与 W 对齐：
+
+```text
+p_W_G = p_W_I（安装公式）− p_G_I（由录制参考系和 pose_from_imu 计算）
+p_W_tip = p_G_tip + p_W_G
+```
+
+G 原点在左目／`imu_optical` 时，不能直接用安装公式的物理 IMU 位置平移全部指尖。旧录制仍按旧外参回放和重算；缺少跟踪原点到物理 IMU 的关系时，机器人 W 导出会报错，需补充对应设备的明确标定关系。W 导出版本标记也已更新，避免与使用旧原点算法的数据集混合累加。桌面参考系不适用此 W 假设。
+
+一体式和分离式都要求配置的物理 IMU TF 就绪后才能开始新的 UMI 录制。分离式需用 `deploy/rdk_x5/deploy_edge.sh` 更新板端，脚本会一并部署共享的 `camera_frames.py`。本次代码验证包括非零旋转／平移、已读取的设备 TF 数值、板端与主机一致性、RGB 投影、W 原点补偿和旧数据读取；2026-12-08 设备未连通，现场 VIO 参考点与设备标定的核验仍需在连接后进行。
+
 ## 录制方式：分离式 / 一体式
 
 - **分离式**：Insight9、鱼眼和编码器接在 RDK X5 板子上，板子把数据录到它的 TF 卡上（见下一节）；这台电脑负责检测、解算和可视化，停止录制后录制自动拷过来。
@@ -124,6 +156,7 @@ Insight9、4 路鱼眼和 2 个编码器都接在 RDK X5 上。**板子负责采
 - `serial`：编码器输入列表，`hands` 字段取 `"left"`/`"right"`（一个串口只对应一只手的单通道编码器）或 `"both"`（同一个串口输出双手数据）。
 - `fps`：导出与 QC 的统一采样率，同时也是实时页视频预览与状态轮询的节奏（页面右上角可直接改，改完立即生效；仅影响下次开始录制起的导出网格，不影响已录数据）。原始输入按实际收到的数据保存。
 - `fps` 和 `sync_tolerance_ms` 要和最慢的必需数据源相配。对齐时每个源样本最多对上一个网格帧，且只取离网格时刻不超过容差的样本。Insight9 的彩色和红外（也就是 cube 位姿）现在是 20 fps：在 30 Hz 网格上它们最多占 2/3 的帧，而且相邻两帧不可能都有，回放的红绿条就整条红、3D 轨迹一段也画不出来（按实测帧率模拟：30 Hz、10 ms 时全部有效 1.4%）。容差小于半个网格间隔时，各自运行的相机能不能对上网格取决于相位，也会成段缺失。所以接 RDK 板子时用 `fps` 20、`sync_tolerance_ms` 25（同一模拟 98–99%）。板子开始录制时自己再核一遍（`edge_agent.py` 的 `fit_grid`）：页面「采样」高于最慢的必需数据源（按 Insight9 时间戳实测的帧率、各路鱼眼配置的帧率）时降到它，容差不小于它帧间隔的一半，结果写进这条录制 `session.json` 的 `config` 和 `grid`（配置值、Insight9 实测帧率、实际用的值），板子日志里有一行「录制网格按 Insight9 实际 … fps 定为 … Hz、容差 … ms」；所以页面上「采样」忘了改，录出来也对得上。更早录的录制保留录制时的网格，改它用 `deploy/rdk_x5/set_grid.py`（在容器里运行：`docker compose -f deploy/aruco/compose.yml exec -T aruco-capture python3 -u - < deploy/rdk_x5/set_grid.py`；只改 `session.json` 里这两项，原文件留作 `session.json.grid-backup`，`--undo` 恢复；双目录制的离线结果若还是按红外帧写的旧格式，先就地重算；打印改前改后的有效率和 Insight9 帧到板子的额外延迟，延迟的 p90 超过 10 ms 左右就会丢网格帧）。
+- 腕部相机落盘（`capture.json` 的 `rgb_record`，默认 `"head"`）：一体式下 DECXIN 鱼眼 1280×720 MJPEG 只有 60 fps 一档，相机照样跑 60 fps，但每路只写入离每个头部帧最近的那一帧（`rgb_pick.py` 的 `NearestToHead`；分离式（板子录制）还是隔帧取 30 fps，按头部帧挑帧在分支 `feat/split-rgb-pick` 上，板子实测通过后再合并），约一半，导出取的正是这些帧。不直接让相机出 30 fps，是因为鱼眼和 Insight9 没有硬件同步：60 fps 时最近的一帧最多差 8.3 ms，在 10 ms 容差内；30 fps 时最多差 16.7 ms，约 40% 的头部帧会配不上。腕部帧按 V4L2 采集时间、头部帧按到达时间比较（同一个 monotonic 时钟）；某路有了不早于头部帧的帧，就在它和前一帧里取近的，离头部帧超过 0.1 s（这路相机断了）不写，停止录制时补齐最后几帧。用 229 上 78 条旧录制按原写入顺序回放：保留 50.1% 的腕部帧，各路导出的对齐率与保留全部帧时完全相同。每小时录制约从 80 GB 降到 55 GB。`"all"` 恢复每帧都写。`session.json` 记录这条录制用的方式（没有这一项的旧录制是每帧都写），数据管理页详情显示为「腕部相机落盘」。
 
 USB RGB 示例，替换 `rgb` 中对应项：
 
@@ -325,7 +358,7 @@ Docker 使用 `/dev:/host-dev:ro` 和设备 cgroup 规则允许视频（81）、
 
 ## 位姿与有效性
 
-每次录制以**第一帧能够与头部 VIO 同步的 RGB 所对应的 IMU 位姿**建立固定参考系。双臂共用该参考系；不同录制的原点独立。
+每次录制以**第一帧能够与头部 VIO 同步的 RGB 所对应的 VIO 跟踪帧位姿**建立固定参考系（配置名 `head.imu_frame`；`camera_imu_optical` 不等于物理 `camera_imu`）。双臂共用该参考系；不同录制的原点独立。
 
 ```text
 T_reference_TCP = inverse(T_world_IMU_start)
@@ -335,6 +368,8 @@ T_reference_TCP = inverse(T_world_IMU_start)
                 × T_cube_camera_center
                 × T_camera_center_TCP
 ```
+
+**夹爪轴约定（2026-12-03 起）**：`capture.json` 的 `tcp.*.rotation_xyzw` 为 `[0.7071, 0, 0, 0.7071]`，即在 cube 坐标轴上绕 x 轴逆时针转 90°：手指朝前时 x 朝右、y 朝前、z 朝上（之前是单位阵：x 右、y 下、z 前）。位置不变，只是旋转换了约定，和遥操作的 `rotate_to_model` 一致，两种采集的 6D 旋转可以直接比较。离线重算用录制自己 `session.json` 里的 `config.tcp`，旧录制保持旧约定；导出时坐标系说明带上这个旋转，旧约定的数据集不能累加新约定的录制（反之亦然）。世界坐标系仍是上面的重力参考系（原点在第一帧的 VIO 跟踪帧，z 朝上，y 是头部光轴的水平方向，x 朝右），遥操作头部原点由物理 IMU 安装公式确定；两者转入 W 时通过外参补偿原点差异（见「遥操作采集」）。
 
 头部 VIO 在图像源时间戳处插值，不外推；其累计漂移不会被 cube 定位消除。检测到头部时间回退或大幅 VIO 跳变后，本次录制后续位姿标为无效，须停止并重新录制。
 
@@ -409,7 +444,15 @@ RGB/串口跨设备同步首版使用**主机接收时间**最近邻，默认容
 ```
 
 - `tip_W`：指尖（法兰前 168 mm，与 229 上 openpi 部署的 `tool_kine_params` 一致）在遥操作公共坐标系 W 下的位姿：X 右、Y 前、Z 上，原点在两臂基座中点。
-- 采集系统再右乘每条臂的 `rotate_to_model`（内旋 x-y-z 角度，左 `[90, 90, 0]`、右 `[-90, -90, 0]`，取自 229 `openpi_dm/configs/deploy/inference.local.json`），使夹爪轴向与手持 UMI / openpi 部署一致。
+- 采集系统再右乘每条臂的 `rotate_to_model`（内旋 x-y-z 角度），使夹爪轴向与手持 UMI 一致。2026-12-03 起两手都是 `[90, -90, 0]`：手指朝前时 x 右、y 前、z 上，和手持 UMI 的新约定（见「位姿与有效性」）相同；之前是取自 229 `openpi_dm/configs/deploy/inference.local.json` 的左 `[90, 90, 0]`、右 `[-90, -90, 0]`，两手绕 x 差 180°，和 UMI 也差约 175°。旧录制的 `session.json` 里存着当时的值，导出照旧。**注意**：用新约定数据训练的模型，openpi 部署配置里的 `rotate_to_model` 要改成同样的值。
+- **头部坐标系**：位姿最后从 W 换算到头部坐标系，轴向与手持 UMI 的重力参考系一致，但原点需用外参区分：遥操作原点在录制第一帧（能和 VIO 同步的那一帧）时头部 IMU 的位置（按用户给定的安装偏移计算），z 朝上，y 水平朝前，x 朝右。Insight9 装在两自由度云台上（pan 绕竖直轴，tilt 绕水平轴，相机竖装），跟随操作员头部转动，所以 IMU 的位置随云台转角变化：
+  - IMU 在 W 里的位置（mm，2026-12-04 用户给定，2026-12-08 确认第三段随云台转）：记 pan 为 α（+ 向左）、tilt 为 θ（+ 向上），三段相加：原点到支点 `(0, 69.75, 117.25)` + 连杆偏移 `75 (sinθ sinα, −sinθ cosα, cosθ)` + 相机连接点到 IMU 偏移 `Rz(α) Rx(θ) (−12.46, 8.60, 9.87)`。IMU 固定在相机机身上，所以第三段和连杆一样跟着云台转（先绕 x 轴 tilt，再绕 z 轴 pan；`(−12.46, 8.60, 9.87)` 是云台 0/0 时的值）。θ = α = 0 时 IMU 为 `(−12.46, 78.35, 202.12)` mm；低头 40° 为 `(−12.46, 130.9, 176.7)`，平视左转 60° 为 `(−13.7, 63.3, 202.1)`。最初写法是第三段不转、直接加在 W 里：`(75 sinθ sinα − 12.46, 78.35 − 75 sinθ cosα, 127.12 + 75 cosθ)`，常见姿态下差 5～16 mm（平视转头时 IMU 根本不动）。
+  - 参数在 `capture.json` 的 `teleop.head_frame`：`pivot_W_mm = [0, 69.75, 117.25]` 是真实支点，`imu_up_mm = 75` 是连杆长度，`imu_forward_mm = 0`，`camera_to_imu_W_mm = [−12.46, 8.60, 9.87]` 是云台 0/0 时相机连接点到 IMU 的偏移，`camera_to_imu_turns = true` 让它随云台转（`false` 是最初那种直接相加）。旧录制中只有合并后的 `pivot_W_mm`、没有 `camera_to_imu_W_mm` 时，仍按原参数计算，避免重复添加偏移。
+  - α、θ 取录制第一帧时云台舵机回读的实测角：TJ_teleoperation_pico 2026-12-04 起在状态包里带 `"gimbal": {"pan_deg", "tilt_deg", "target_pan_deg", "target_tilt_deg", "age_s", "error"}`（头部角，pan + 向左、tilt + 向上，20 Hz 回读）。坐标轴：z 朝上，y 是相机朝向的水平方向（W 的 y 绕 z 转 α），x 朝右。没有这个字段的录制（旧版 pico）θ 取第一帧头部 VIO 的光轴俯仰角、α 取 0。导出报告 `pose_trajectory.head_frame` 写明来源（`source`: gimbal / vio）。
+  - **录制时记下头部位姿和云台角**（2026-12-08 起，要 pico 带 `gimbal` 字段）：每个新的舵机读数（约 20 Hz）写一行 `kind='robot', name='head'`，`t` 是舵机读数的时刻（收到时间减 `age_s`），payload 为 `{"pan_deg", "tilt_deg", "target_pan_deg", "target_tilt_deg", "age_s", "error", "imu_W_m", "W_from_pose_rotation", "W_from_pose_m"}`：`imu_W_m` 是按上面公式算的物理 IMU 在 W 里的位置；`W_from_pose_rotation` 是 Insight9 的 VIO 跟踪帧（`camera_imu_optical`：x 沿竖装图像向下、y 向左、z 光轴）在 W 里的朝向，即 `Rz(α) Rx(θ) · R0`，云台 0/0 时 `R0` 的三列是 W 的 `(0,0,−1)`、`(−1,0,0)`、`(0,1,0)`（用 12-03 的 a03 录制的 VIO 核对过：x、z 两列随低头转、y 列保持水平）。完整的 `W ← 跟踪帧 = [R | imu_W_m − R·t]`，t 是 `session.json` 的 `camera_frames.pose_from_imu` 里物理 IMU 在跟踪帧中的位置；录制时已知这个外参就直接存在 `W_from_pose_m`。所以录制之后随时能按云台角恢复头部相机在 W（或头部坐标系）里的位姿，不依赖 VIO。
+  - 导出：第一帧云台角优先取 `robot/head`，没有再取状态包里的 `gimbal`，再没有用 VIO 俯仰；两个读数之间（≤ 0.15 s）线性插值。遥操作数据集的 `observation.head_pose` / `observation.gravity` 现在也有值：每个头部帧时刻按云台角算出的头部 RGB 相机位姿（导出坐标系里：头部坐标系，或选了机器人基座时的 W），以前遥操作这两列全是 NaN。导出报告的 `pose_trajectory.head_frame` 里多了 `head_from_W`。
+  - 参数随录制写进 `session.json`。导出报告的 `pose_trajectory.head_frame` 给出第一帧俯仰角和 IMU 在 W 里的位置。实时画面用最新的 VIO 俯仰角。
+  - 2026-12-04 之前的遥操作录制 `session.json` 里没有 `head_frame`，导出时仍在 W 里，夹爪轴也是旧的 `rotate_to_model`；两种录制不能累加进同一个数据集。
 - 夹爪开口按 openpi 换算：开度 = (q − 1.286) / (0 − 1.286)，开口 = 开度 × 0.083 m；没有电机反馈时用 `cmd_pct`（质量报告里 `gripper_measured_ratio` 给出实测占比）。
 - 以上参数都在 `capture.json` 的 `teleop` 段，录制时整段写进 `session.json`。
 
@@ -425,7 +468,11 @@ RGB/串口跨设备同步首版使用**主机接收时间**最近邻，默认容
 
 **接口**：`POST /api/teleop/record {"action": "start"|"stop"|"toggle"}`（与手柄同一套逻辑，没有手柄时也能用命令行触发），`GET /api/teleop/status`（状态流频率、阶段、最近的请求与结果）。`python3 tools/teleop_sim.py --host <采集机> --port 63950` 按同一协议模拟状态流，回车相当于按一次 Y 键，用于不上真机联调。
 
-**导出**：遥操作录制导出时 `observation.state` / `action` 仍是 20 维（指尖位置 3 + 旋转 6D 6 + 夹爪开口 1，坐标系 W），并多两列：
+**导出坐标系**：导出页「坐标系」可选：
+- 头部坐标系（默认）：手持以首帧 VIO 跟踪原点为原点，遥操作以安装公式中的物理 IMU 为原点；二者同为 z 上、y 水平朝前，原点差异用外参区分（见上）。
+- 机器人基座坐标系：原点在两臂基座中点（W：x 右、y 前、z 上）。遥操作直接用机械臂的指尖位姿；手持 UMI 把每条录制的重力参考系整体平移到 W：通过 `pose_from_imu` 把物理 IMU 放到安装公式的位置，再反算首帧录制原点在 W 的位置（θ 取首帧相机光轴俯仰角，α = 0），轴向不变。`observation.state`、`action`、`observation.head_pose` 的位置都加上这个偏移，旋转不变；偏移写在 manifest 的 `pose_trajectory.robot_base`。这相当于假设操作员头部相对手臂的位置和机器人云台相对两臂基座一样，录制中身体移动不跟踪。只用于重力参考系的录制（桌面坐标系、旧的 IMU 坐标系的录制会被拒绝）。两种坐标系不能累加进同一个数据集。
+
+**导出**：遥操作录制导出时 `observation.state` / `action` 仍是 20 维（指尖位置 3 + 旋转 6D 6 + 夹爪开口 1，头部坐标系；旧录制为 W），并多两列：
 
 - `observation.joints`：14 维实测关节角（deg，左 7 + 右 7）；
 - `action.joints`：下一帧下发的关节指令（遥操作没有下发时取实测值）。
@@ -474,7 +521,7 @@ v2.1 的文件名就是 episode 编号，所以删除某条录制时除了删掉
 
 左侧栏的“数据管理”页（“回放与标注 / 处理与导出 / 数据管理”三页顶部都有标题、说明和“采集 → 标注 → 导出 → 管理”流程条，可点击跳转）：
 
-- **NAS 连接**：`账号 @ 地址 端口`、rsync 目标目录，以及目标目录下的三个子目录：原始数据 `RawData`、v3.0 数据集 `LerobotV3`、v2.1 数据集 `LerobotV2.1`（默认值按公司 NAS 的 `/mnt/nas/share-all/DMManipulationData`，地址默认 `192.168.0.3`）。填写内容随填随存：账号、地址、目录都填了就在停下约 1 秒后自动保存到 `outputs/aruco-capture/_nas.json`，没填完的先记在浏览器里，下次打开自动带出。登录用这台电脑自己的 ssh 密钥，不保存密码：第一次使用先在这台电脑上执行一次 `ssh-copy-id -p <端口> <账号>@<地址>`。容器把宿主机的 `~/.ssh` 只读挂载到 `/host-ssh`（`ARUCO_SSH_DIR` 可改），ssh 以 `-F /dev/null`、`BatchMode=yes` 运行，主机密钥第一次连接时记下（`_nas_known_hosts`），之后变了就拒绝连接，确认 NAS 重装过后点“重新信任主机密钥”。镜像里需要 `openssh-client` 和 `rsync`。
+- **NAS 连接**：`账号 @ 地址 端口`、rsync 目标目录，以及目标目录下的三个子目录：原始数据 `RawData`、v3.0 数据集 `LerobotV3`、v2.1 数据集 `LerobotV2.1`（默认值按公司 NAS 的 `/mnt/nas/share-all/DMManipulationData`，账号默认 `hzDataCollect`，地址默认 `192.168.0.2`，IP 输入框下拉可选 `192.168.0.2`、`192.168.0.3`，也可手动输入其他地址）。填写内容随填随存：账号、地址、目录都填了就在停下约 1 秒后自动保存到 `outputs/aruco-capture/_nas.json`，没填完的先记在浏览器里，下次打开自动带出。登录用这台电脑自己的 ssh 密钥，不保存密码：第一次使用先在这台电脑上执行一次 `ssh-copy-id -p <端口> <账号>@<地址>`。容器把宿主机的 `~/.ssh` 只读挂载到 `/host-ssh`（`ARUCO_SSH_DIR` 可改），ssh 以 `-F /dev/null`、`BatchMode=yes` 运行，主机密钥第一次连接时记下（`_nas_known_hosts`），之后变了就拒绝连接，确认 NAS 重装过后点“重新信任主机密钥”。镜像里需要 `openssh-client` 和 `rsync`。
 - **左栏：本机原始数据 / LeRobot 数据集**（标签切换，记住上次的选择）。原始数据每行是一条录制（开始时间、时长、采样频率、相机路数、采集方式、片段数、导出去向、大小），点一行在下方展开详细参数、有效帧比例和文件清单；LeRobot 数据集每行是 `outputs/lerobot_datasets/` 下的一个数据集（格式、episode 数、帧数、来源录制数、大小），点一行在下方展开它包含的各条录制（可以移除某条录制的导出数据）。每行可以重命名、删除（数据集还能回放），也可以勾选后批量删除。重命名录制时，已导出过的数据集里仍记旧名。正在录制、导出、离线重算、跑模型任务或上传中的不能重命名。
 - **右栏：NAS 文件**：浏览目标目录（只能在目标目录之内），新建文件夹、重命名、移动、删除，文件夹大小点“计算大小”才算。删除是永久的：弹窗列出要删除的内容，必须输入 `账号@地址` 才能确认，服务端也会核对。切换左栏标签时右栏自动打开对应的子目录（`RawData` / `LerobotV3`）。
 - **中间的箭头**：**→ 上传**把左栏勾选的录制或数据集用 `rsync -a --partial` 传到右栏当前打开的文件夹（同名文件夹只补传变化的文件，不删 NAS 上多出来的）；**← 下载**把右栏勾选的文件夹下载到本机：原始数据标签下作为录制下载到录制目录（必须带 `session.json`），LeRobot 标签下作为数据集下载到 `lerobot_datasets/`（必须带 `meta/info.json`）。下载先写进隐藏的 `.<名称>.part`，完成后才改成正式名称，中断后再下载会续传；本机已有同名的会拒绝。上传和下载共用一条进度条（总进度、当前条目、速度，可取消），箭头上也显示百分比。同一时间只能有一个传输。
