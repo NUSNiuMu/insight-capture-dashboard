@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploys the RDK X5 capture agent (edge_agent.py and the modules it runs with:
-# v4l2_reader.py, ros_side.py, devices.py, encoder_line.py, plus edge_ctl.py to control
+# camera_frames.py, rgb_pick.py, v4l2_reader.py, ros_side.py, devices.py, encoder_line.py, plus edge_ctl.py to control
 # recording on the board) and installs it as the autostarting insight-edge
 # service. Recordings on the board (~/aruco-capture) are left alone.
 # Run on the capture host, from the repository root:
@@ -19,7 +19,7 @@ fi
 ssh -o BatchMode=yes -o ConnectTimeout=5 "$BOARD" true 2>/dev/null || ssh-copy-id "$BOARD"
 
 ssh "$BOARD" 'mkdir -p ~/insight_edge'
-scp "$SRC/edge_agent.py" "$SRC/camera_frames.py" "$SRC/v4l2_reader.py" "$SRC/ros_side.py" "$SRC/devices.py" "$SRC/encoder_line.py" "$SRC/edge_ctl.py" \
+scp "$SRC/edge_agent.py" "$SRC/camera_frames.py" "$SRC/rgb_pick.py" "$SRC/v4l2_reader.py" "$SRC/ros_side.py" "$SRC/devices.py" "$SRC/encoder_line.py" "$SRC/edge_ctl.py" \
   "$ROOT/deploy/rdk_x5/insight-edge.service" "$ROOT/deploy/rdk_x5/install_on_board.sh" \
   "$BOARD:insight_edge/"
 ssh -t "$BOARD" 'sudo bash ~/insight_edge/install_on_board.sh "$USER"'

@@ -102,3 +102,74 @@ class NearestToHeadTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+class BoardRecorderTests(unittest.TestCase):
+    """The RDK X5 recorder (edge_agent.Recorder) keeps the same fisheye frames."""
+
+    def record(self, rgb_record, seconds=3.0, head_fps=20):
+        import sqlite3
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from insight_capture.aruco_capture import edge_agent
+
+        class Store:
+            config = {"rgb_record": rgb_record}
+
+        class Edge:
+            store = Store()
+
+            def recording_problem(self):
+                return None
+
+            def session_meta(self, started_by):
+                return {"config": self.store.config, "status": "recording"}
+
+            def record_changed(self):
+                pass
+
+            def reconfigure(self):
+                pass
+
+        rng = np.random.default_rng(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            recorder = edge_agent.Recorder(Edge(), tmp, 0, 0)
+            name = recorder.start("test", "board")
+            t0 = recorder.active["started_t"]
+            # Fisheye frames reach the recorder 10 ms after they were taken,
+            # head frames as they arrive.
+            heads = t0 + 0.05 + np.arange(0, seconds, 1 / head_fps)
+            events = [(h, "head", h) for h in heads]
+            cameras = {}
+            for camera in ("rgb_left_up", "rgb_right_up"):
+                times = t0 + 0.001 + rng.uniform(0, 1 / 60) + np.arange(0, seconds + 0.1, 1 / 60)
+                cameras[camera] = times - t0
+                events += [(t + 0.01, camera, t) for t in times]
+            for _, kind, t in sorted(events):
+                if kind == "head":   # not a real image: its encoding fails, the pick stands
+                    recorder.add_image("head", {}, b"", t, int(t * 1e9))
+                else:
+                    recorder.add_camera(kind, t, int(t * 1e9), b"jpeg")
+            time.sleep(0.01)
+            recorder.stop()
+            db = sqlite3.connect(Path(tmp) / name / "capture.sqlite3")
+            written = {
+                camera: np.array([r[0] for r in db.execute(
+                    "SELECT t FROM samples WHERE kind='image' AND name=? ORDER BY t", (camera,))])
+                for camera in cameras
+            }
+            db.close()
+        return heads - t0, cameras, written
+
+    def test_head_mode_keeps_the_frame_nearest_each_head_frame(self):
+        heads, cameras, written = self.record("head")
+        for camera, times in cameras.items():
+            index, valid = nearest(times, heads, TOLERANCE, unique=True)
+            np.testing.assert_allclose(written[camera], times[index[valid]], atol=1e-9)
+            self.assertEqual(valid.sum(), len(heads))   # a third of the 60 fps frames, all matched
+
+    def test_all_mode_keeps_every_frame(self):
+        heads, cameras, written = self.record("all")
+        for camera, times in cameras.items():
+            np.testing.assert_allclose(written[camera], times, atol=1e-9)

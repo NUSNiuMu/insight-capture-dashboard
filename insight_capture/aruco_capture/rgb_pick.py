@@ -2,10 +2,12 @@
 nearest in time to each head frame (capture.json "rgb_record": "head", the
 default) instead of every frame ("all").
 
-Standard library only, so the RDK X5 board's recorder can use it too.
+Standard library only: the capture host (capture.py) and the RDK X5 board's
+recorder (edge_agent.py) both use it.
 """
 
 import bisect
+import threading
 from collections import deque
 
 MODES = ("head", "all")
@@ -102,3 +104,25 @@ class NearestToHead:
         while len(frames) > 1 and frames[1][0] <= camera["done"]:
             frames.popleft()
         return out
+
+
+
+class SharedNearestToHead(NearestToHead):
+    """NearestToHead for several threads: the board's ROS thread gives the
+    head frames, one thread per camera the camera frames."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lock = threading.Lock()
+
+    def head(self, t):
+        with self.lock:
+            return super().head(t)
+
+    def frame(self, name, t, item):
+        with self.lock:
+            return super().frame(name, t, item)
+
+    def flush(self):
+        with self.lock:
+            return super().flush()

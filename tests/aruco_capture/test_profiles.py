@@ -99,6 +99,10 @@ class SplitOverlayTests(unittest.TestCase):
         # The current profile additionally names the physical IMU; older
         # configurations only named the VIO/optical frame.
         stereo["head"]["physical_imu_frame"] = "c1_camera_imu"
+        # And runs the fisheyes at their native 60 fps (rgb_record "head":
+        # only the frame nearest each head frame is recorded).
+        for item in stereo["rgb"]:
+            item["fps"] = 60
         self.assertEqual(profiles.merge(base, profiles.split_overlay(CONFIG)), stereo)
 
     def test_merge_rules(self):

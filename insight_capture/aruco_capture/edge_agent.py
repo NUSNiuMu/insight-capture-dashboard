@@ -7,8 +7,10 @@ camera's own JPEG with its kernel capture time) and the encoder serial lines.
 
 All of that shares one Python interpreter, so one GIL, on Cortex-A55 cores:
 whatever can run in a process of its own does. Each fisheye has its reader
-process, which also drops the frames above the asked rate (60 fps cameras
-asked for 30); Insight9's IMU and CameraInfo topics are read by ros_side.py.
+process, which also drops the frames above the asked rate; with rgb_record
+"head" (rgb_pick.py) the fisheyes run at their native 60 fps and a recording
+keeps only each one's frame nearest to every head frame. Insight9's IMU and
+CameraInfo topics are read by ros_side.py.
 
 Recording happens here, on the board's own storage, in the capture host's
 session format (Recorder), whether or not a capture host is connected: a board
@@ -47,8 +49,8 @@ disconnecting each other; a silent connection is replaced. Only hosts on the
 --allow networks may connect (default: the direct cable's 192.168.127.0/24
 and this board itself).
 
-Runs from a directory that also holds devices.py, v4l2_reader.py, ros_side.py
-and encoder_line.py:
+Runs from a directory that also holds devices.py, v4l2_reader.py, ros_side.py,
+encoder_line.py, camera_frames.py and rgb_pick.py:
     source /opt/tros/humble/setup.bash
     python3 edge_agent.py
 """
@@ -87,6 +89,7 @@ import devices  # noqa: E402  (the page's own scan, so the output format is iden
 import encoder_line  # noqa: E402  (the encoder protocol, parsed as sources.py does)
 import v4l2_reader  # noqa: E402
 import camera_frames  # noqa: E402
+import rgb_pick  # noqa: E402  (which fisheye frames a recording keeps, as Capture does)
 
 VERSION = 3
 BUSY_S = 5.0
@@ -871,6 +874,12 @@ class Recorder:
                 "drops": defaultdict(int),
                 "error": None,
                 "last_vio": None,
+                # rgb_record "head": only each fisheye's frame nearest to every
+                # head frame is written (the cameras run at 60 fps).
+                "rgb_pick": (
+                    rgb_pick.SharedNearestToHead(keep_s=2.0)
+                    if rgb_pick.mode(self.edge.store.config) == "head" else None
+                ),
             }
             self.open[session["id"]] = session
             self.active = session
@@ -891,6 +900,10 @@ class Recorder:
         # Head frames still being encoded belong to the session.
         with self.inflight_cond:
             self.inflight_cond.wait_for(lambda: self.inflight == 0, timeout=3)
+        if session["rgb_pick"] is not None:
+            # Head frames at the very end, still waiting on a later fisheye frame.
+            for name, t, (stamp, jpeg) in session["rgb_pick"].flush():
+                self.add("image", name, t, stamp, jpeg)
         with self.lock:
             self.active = None
         done = threading.Event()
@@ -947,6 +960,19 @@ class Recorder:
             self.pending_bytes += size
             self.pending_cond.notify()
 
+    def add_camera(self, name, t, stamp, jpeg):
+        """A fisheye frame (kernel capture time t): written as it is, or with
+        rgb_record "head" only if it is the one nearest to a head frame."""
+        session = self.active
+        if session is None or not session["started_t"] <= t <= session["stop_t"]:
+            return
+        pick = session["rgb_pick"]
+        if pick is None:
+            self.add("image", name, t, stamp, jpeg)
+            return
+        for camera, frame_t, (frame_stamp, frame) in pick.frame(name, t, (stamp, jpeg)):
+            self.add("image", camera, frame_t, frame_stamp, frame)
+
     def add_image(self, name, header, payload, t, stamp, kind="image"):
         """A ROS image: the head frame (rotated, see head_jpeg), an rgb item
         bound to a ROS topic (a CompressedImage as it is, a raw Image encoded
@@ -955,6 +981,11 @@ class Recorder:
         session = self.active
         if session is None or not session["started_t"] <= t <= session["stop_t"]:
             return
+        if kind == "image" and name == "head" and session["rgb_pick"] is not None:
+            # The head frame's arrival time, as recorded: the fisheyes' frames
+            # nearest to it are written (now or once a later one comes).
+            for camera, frame_t, (frame_stamp, frame) in session["rgb_pick"].head(t):
+                self.add("image", camera, frame_t, frame_stamp, frame)
         if kind == "image" and name != "head" and header.get("msg") == "CompressedImage":
             self.add("image", name, t, stamp, payload)
             return
@@ -1173,6 +1204,8 @@ class UvcWorker:
     them, stamped with their kernel capture time; the reader sets the camera's
     frame rate."""
 
+    LINK_FPS = 30
+
     def __init__(self, edge, item):
         self.edge, self.item = edge, dict(item)
         self.name, self.key = item["name"], "image/" + item["name"]
@@ -1187,6 +1220,11 @@ class UvcWorker:
     def _run(self):
         item, edge, key, device = self.item, self.edge, self.key, self.item["device"]
         header = v4l2_reader.HEADER
+        # The cameras run at 60 fps for rgb_record "head"; the capture host's
+        # live view still gets them at about LINK_FPS (the link carried ~220
+        # frames a second before, more would back it up).
+        gate = v4l2_reader.frame_gate(self.LINK_FPS, float(item.get("fps") or 0)) / 1e9
+        sent = None
         while not self.stop.is_set():
             process = None
             # stderr goes to a file read only when the reader exits: a pipe
@@ -1238,7 +1276,10 @@ class UvcWorker:
                             ready = True
                         edge.count(key, len(jpeg))
                         t = stamp_ns / 1e9
-                        edge.recorder.add("image", self.name, t, stamp_ns, jpeg)
+                        edge.recorder.add_camera(self.name, t, stamp_ns, jpeg)
+                        if gate and sent is not None and t - sent < gate:
+                            continue  # the live view keeps the rate it had (LINK_FPS)
+                        sent = t
                         edge.link.send(
                             {"type": "jpeg", "name": self.name, "t": t, "stamp_ns": stamp_ns}, jpeg, key=key
                         )
