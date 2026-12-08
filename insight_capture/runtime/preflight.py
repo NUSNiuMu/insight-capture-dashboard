@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
+from insight_capture.quality.topic_rates import OPTIONAL_RECORDING_TOPICS
 from insight_capture.runtime.recording.distributed import CameraClockNotReady
 from insight_capture.runtime.recording.storage import probe_recording_root
 from insight_capture.runtime.recording.recorder import VIO_CALIBRATION_CAMERA_NAMES
@@ -189,6 +190,7 @@ class CapturePreflight:
         )
         if raw_capture:
             required_topics.update(topic for topic in selected if "/camera/" in topic)
+        required_topics.difference_update(OPTIONAL_RECORDING_TOPICS)
         missing = sorted(
             topic for topic in required_topics
             if topic != "/tf_static" and topic not in available

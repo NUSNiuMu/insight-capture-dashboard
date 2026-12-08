@@ -40,6 +40,45 @@ def test_task_cannot_change_during_preflight(tmp_path):
 from insight_capture.runtime.preflight import CapturePreflight
 from insight_capture.runtime.recording import clock_sync as clocks
 from insight_capture.media.image_pipeline import ImagePipeline
+from insight_capture.quality.topic_rates import nominal_for
+
+
+def test_raw_preflight_keeps_only_insight9_image_covariance_optional(tmp_path):
+    head_covariance = '/insight9_a/camera/vio_image_cov'
+    wrist_covariance = '/insight3_a/camera/vio_image_cov'
+    imu = '/insight9_a/camera/imu'
+    names = ('insight3_a', 'insight3_b', 'insight9_a')
+    now = time.monotonic()
+    cameras = [SimpleNamespace(name=n, device_name=n, topic=f'/{n}/camera/image') for n in names]
+    image_topics = {camera.topic for camera in cameras}
+    node = SimpleNamespace(
+        cameras=cameras,
+        poses=[SimpleNamespace(name=n) for n in names],
+        camera_input_lock=threading.Lock(),
+        camera_input_times={n: deque([now - .03, now]) for n in names},
+        camera_liveness_times={n: now for n in names},
+    )
+    available = image_topics | {wrist_covariance, imu}
+    manager = SimpleNamespace(
+        rosbag_root=tmp_path,
+        default_topics=[head_covariance, wrist_covariance, imu],
+        current_topic_catalog=lambda **kw: {'topics': list(available)},
+    )
+    preflight = CapturePreflight(node, manager, {'minimum_free_gb': 0})
+
+    report = preflight.evaluate(require_global_pose=False)
+    assert report['ok'], report['failures']
+    assert report['topics']['selected'] == manager.default_topics
+    assert report['topics']['required'] == sorted(image_topics | {wrist_covariance, imu})
+    assert report['topics']['optional_missing'] == [head_covariance]
+
+    available.difference_update({wrist_covariance, imu})
+    available.add(head_covariance)
+    report = preflight.evaluate(require_global_pose=False)
+    assert report['topics']['missing'] == sorted([wrist_covariance, imu])
+    assert not report['topics']['optional_missing']
+    assert nominal_for(head_covariance) is None
+    assert nominal_for(wrist_covariance) == 30
 
 @pytest.mark.parametrize('fault,code', [('healthy', None), ('image', 'camera_inputs_missing'), ('vio', 'camera_inputs_missing'), ('ntp', 'clock_not_ready'), ('distributed_ntp', 'distributed_not_ready'), ('epoch', 'image_clock_invalid'), ('stale', 'image_clock_unavailable'), ('stale_epoch', 'image_clock_unavailable'), ('missing_stamp', 'image_clock_unavailable'), ('disk_full', 'storage_low'), ('readonly', 'storage_unwritable'), ('publisher', 'recorder_topics_missing')])
 def test_preflight_fault_matrix(tmp_path, monkeypatch, fault, code):

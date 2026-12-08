@@ -3,9 +3,15 @@
 from typing import Optional
 
 
+# Insight9 firmware can publish frame poses without the covariance variant.
+OPTIONAL_RECORDING_TOPICS = frozenset({"/insight9_a/camera/vio_image_cov"})
+
+
 def nominal_for(topic: str) -> Optional[float]:
     """Return the measured/configured rate for continuous fleet topics."""
 
+    if topic in OPTIONAL_RECORDING_TOPICS:
+        return None
     if topic.endswith("/imu"):
         return 400.0
     if topic.endswith("/vio_100hz"):
