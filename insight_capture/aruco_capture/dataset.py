@@ -2121,14 +2121,21 @@ def export_frame(path, meta, report, frame, teleop_mode):
             raise no_imu(missing)
         W_from_frame = np.eye(4)
         W_from_frame[:3, 3] = place["imu_in_W"]
-        sentence = (
-            f"each session's own {GRAVITY_FRAME}, origin moved to the head's physical IMU "
-            f"(not shared across sessions){_tool_axes(meta)}"
-        )
+        offset = -place["imu_in_reference"]
+        if np.linalg.norm(offset) < 1e-4:
+            # The reference already sits at the first VIO pose (the IMU): the
+            # data are what older head-frame datasets hold, so they still take it.
+            offset = None
+            sentence = f"each session's own {GRAVITY_FRAME} (not shared across sessions){_tool_axes(meta)}"
+        else:   # e.g. a stereo reference at the left infrared camera
+            sentence = (
+                f"each session's own {GRAVITY_FRAME}, origin moved to the head's physical IMU "
+                f"(not shared across sessions){_tool_axes(meta)}"
+            )
         return sentence, head_gravity(), placed(
             W_from_frame, yaw_source="pan 0 assumed (hand-held: no gimbal readback)",
             elevation_deg=round(float(np.degrees(place["elevation"])), 2),
-        ), -place["imu_in_reference"]
+        ), offset
     sentence = f"each session's own {_coordinate_frame(meta)} (not shared across sessions){_tool_axes(meta)}"
     W_from_table = _table_in_W(meta, place)
     describe = frame_info.describe(

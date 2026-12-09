@@ -91,21 +91,37 @@ class ExportFrameTests(unittest.TestCase):
             sentence, described, session, offset = export_frame(path, meta, report(), "head", False)
             self.assertEqual((described["name"], described["origin"]), ("head_gravity", "head_imu_first_frame"))
             self.assertEqual(described["W_R_frame"], [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
-            self.assertIn("physical IMU", sentence)
-            # The recorded lever is ignored: the VIO pose origin (here the first frame's) is the IMU.
-            np.testing.assert_allclose(offset, 0, atol=1e-9)
+            # The recorded lever is ignored: the VIO pose origin (here the reference's) is the IMU,
+            # so nothing moves and older head-frame datasets still take the session.
+            self.assertIsNone(offset)
+            self.assertTrue(sentence.startswith(f"each session's own {GRAVITY_FRAME} (not shared"))
             # W_from_frame applied to a head-frame position gives the robot_base export's position.
             base_offset, _ = umi_robot_base_offset(path, meta)
             point = np.array([0.2, 0.5, -0.3])
             W_from_frame = np.array(session["W_from_frame"])
-            np.testing.assert_allclose((W_from_frame @ np.r_[point + offset, 1])[:3], point + base_offset, atol=1e-5)
+            np.testing.assert_allclose((W_from_frame @ np.r_[point, 1])[:3], point + base_offset, atol=1e-5)
+
+    def test_a_reference_away_from_the_vio_pose_moves_to_the_imu(self):
+        # As with a stereo reference at the left infrared camera: the first VIO pose 5 cm off.
+        reference_from_rgb = np.eye(4)
+        reference_from_rgb[:3, :3] = Rotation.from_euler("x", -55, degrees=True).as_matrix()
+        reference_from_rgb[:3, 3] = [0.05, 0.0, 0.01]
+        with tempfile.TemporaryDirectory() as tmp:
+            path, meta = hand_held(tmp, extra={"reference_from_rgb": reference_from_rgb.tolist()})
+            sentence, _, session, offset = export_frame(path, meta, report(), "head", False)
+            np.testing.assert_allclose(offset, [-0.05, 0.0, -0.01], atol=1e-9)
+            self.assertIn("physical IMU", sentence)
+            base_offset, _ = umi_robot_base_offset(path, meta)
+            point = np.array([0.2, 0.5, -0.3])
+            np.testing.assert_allclose((np.array(session["W_from_frame"]) @ np.r_[point + offset, 1])[:3],
+                                       point + base_offset, atol=1e-5)
 
     def test_hand_held_without_imu_extrinsic_exports_like_with_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             path, meta = hand_held(tmp, lever=None)
             _, described, session, offset = export_frame(path, meta, report(), "head", False)
             self.assertEqual(described["origin"], "head_imu_first_frame")
-            np.testing.assert_allclose(offset, 0, atol=1e-9)
+            self.assertIsNone(offset)
             self.assertIsNotNone(session["W_from_frame"])
             export_frame(path, meta, report(), "robot_base", False)   # and into W
 
