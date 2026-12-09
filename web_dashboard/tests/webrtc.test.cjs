@@ -12,13 +12,16 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 const h264='v=0\r\na=rtpmap:102 H264/90000\r\n';
 const vp8='v=0\r\na=rtpmap:96 VP8/90000\r\n';
 
-async function scenario({capabilities='ok',preferences='ok',offer=h264,answer=h264,codec='video/H264',frames=10}={},run){
+async function scenario({capabilities='ok',preferences='ok',offer=h264,answer=h264,codec='video/H264',frames=10,rtts=[],buffer='missing'}={},run){
  const keys=['RTCPeerConnection','RTCRtpReceiver','WebSocket','MediaStream','location','setTimeout','clearTimeout'];
  const original=Object.fromEntries(keys.map(k=>[k,global[k]]));
- const timers=new Set(),sent=[],failures=[],peers=[],sockets=[];let ready=0,preferred=false;
+ const timers=new Set(),sent=[],failures=[],peers=[],sockets=[],targetWrites=[];let ready=0,preferred=false;
  global.location={href:'http://jetson.local:8765/mobile',protocol:'http:'};
  global.setTimeout=(fn,delay)=>{const timer={fn,delay};timers.add(timer);return timer};global.clearTimeout=t=>timers.delete(t);
  const transceiver={receiver:{}};
+ if(buffer!=='missing')Object.defineProperty(transceiver.receiver,'jitterBufferTarget',{set(value){
+  targetWrites.push(value);if(buffer==='throws')throw Error('Buffer target unsupported');
+ }});
  if(preferences!=='missing')transceiver.setCodecPreferences=()=>{if(preferences==='throws')throw Error('Preference unsupported');preferred=true};
  global.RTCRtpReceiver=capabilities==='missing'?undefined:{getCapabilities:()=>{
   if(capabilities==='throws')throw Error('Capability query unavailable');
@@ -31,7 +34,7 @@ async function scenario({capabilities='ok',preferences='ok',offer=h264,answer=h2
   async setLocalDescription(value){this.localDescription=value}
   async setRemoteDescription(value){this.remoteDescription=value}
   async addIceCandidate(){}
-  async getStats(){return new Map([['video',{type:'inbound-rtp',kind:'video',codecId:'codec',framesDecoded:frames,bytesReceived:1000,timestamp:1000}],['codec',{mimeType:codec}]])}
+  async getStats(){return new Map([['video',{type:'inbound-rtp',kind:'video',codecId:'codec',framesDecoded:frames,bytesReceived:1000,timestamp:1000}],['codec',{mimeType:codec}],['pair',{type:'candidate-pair',state:'succeeded',nominated:true,currentRoundTripTime:rtts.shift()}]])}
   getReceivers(){return []}
   close(){this.closed=true}
  };
@@ -47,7 +50,7 @@ async function scenario({capabilities='ok',preferences='ok',offer=h264,answer=h2
    if(!failures.length){sockets[0].onmessage({data:JSON.stringify({type:'webrtc/answer',value:answer})});await settle();}
   }
   if(!failures.length){const timer=[...timers].find(t=>t.delay===1000);if(timer){timers.delete(timer);await timer.fn();}}
-  await run({failures,peers,sockets,sent,ready,preferred,timers});
+  await run({failures,peers,sockets,sent,ready,preferred,timers,targetWrites});
  }finally{session?.close();for(const k of keys){if(original[k]===undefined)delete global[k];else global[k]=original[k]}}
 }
 
@@ -76,5 +79,21 @@ test('a decoded non-H.264 codec remains an error',async()=>{
 test('negotiated H.264 without decoded frames still times out',async()=>{
  await scenario({frames:0},({failures,ready,timers})=>{
   assert.equal(ready,0);[...timers].find(t=>t.delay===10000).fn();assert.match(failures[0],/未解码/);
+ });
+});
+
+test('a high RTT tunes the supported receiver once without changing the LAN default',async()=>{
+ await scenario({buffer:'ok',rtts:[.008,.185,.252]},async({failures,timers,targetWrites})=>{
+  assert.deepEqual(targetWrites,[0]);
+  for(let i=0;i<2;i++){
+   const timer=[...timers].find(t=>t.delay===1000);timers.delete(timer);await timer.fn();
+  }
+  assert.deepEqual(failures,[]);assert.deepEqual(targetWrites,[0,220]);
+ });
+});
+
+test('a receiver that rejects jitter buffer hints can still decode video',async()=>{
+ await scenario({buffer:'throws',rtts:[.3]},({failures,ready,targetWrites})=>{
+  assert.deepEqual(failures,[]);assert.equal(ready,1);assert.deepEqual(targetWrites,[0]);
  });
 });

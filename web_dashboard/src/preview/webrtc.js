@@ -3,6 +3,7 @@ import { deviceWebSocketUrl } from './endpoint.js'
 // Native browser WebRTC + go2rtc signalling; no player bundle or cloud service.
 export function startWebRTC({ video, source, onFailure, onStats, onReady }) {
   let pc, socket, timeout, statsTimer, stopped = false, previous, lastFrame = performance.now()
+  let receiver, tuningPending = false
   let remoteReady = false, candidates = [], chain = Promise.resolve(), offerSent = false
   const localCandidates = []
   const close = () => {
@@ -30,6 +31,13 @@ export function startWebRTC({ video, source, onFailure, onStats, onReady }) {
       const pair = report.get(transport?.selectedCandidatePairId) || [...report.values()].find(row =>
         row.type === 'candidate-pair' && row.state === 'succeeded' && row.nominated)
       const protocol = report.get(pair?.localCandidateId)?.protocol
+      const rttMs = Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null
+      if (tuningPending && rttMs >= 120) {
+        // Let a lost packet make one round trip on a long path. Pick once per
+        // peer so ordinary RTT variation does not repeatedly shift playout.
+        tuningPending = false
+        try { receiver.jitterBufferTarget = Math.min(280, Math.ceil((rttMs + 30) / 20) * 20) } catch { /* optional capability */ }
+      }
       for (const row of report.values()) {
         if (row.type !== 'inbound-rtp' || (row.kind || row.mediaType) !== 'video') continue
         const codec = report.get(row.codecId)?.mimeType || ''
@@ -46,7 +54,7 @@ export function startWebRTC({ video, source, onFailure, onStats, onReady }) {
           // Interval average receiver dwell time, NOT camera-to-screen latency.
           bufferMs: row.jitterBufferEmittedCount > previous.emitted && Number.isFinite(previous.delay)
             ? Math.max(0, (row.jitterBufferDelay - previous.delay) * 1000 / (row.jitterBufferEmittedCount - previous.emitted)) : null,
-          rttMs: Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null,
+          rttMs,
           protocol,
         })
         previous = { frames, bytes: row.bytesReceived, timestamp: row.timestamp,
@@ -73,8 +81,12 @@ export function startWebRTC({ video, source, onFailure, onStats, onReady }) {
         if (codecs?.length) transceiver.setCodecPreferences?.(codecs)
       } catch { /* The browser can still offer and negotiate H.264. */ }
       // A best-effort browser hint; unsupported browsers keep their default.
-      if (transceiver.receiver && 'jitterBufferTarget' in transceiver.receiver) {
-        try { transceiver.receiver.jitterBufferTarget = 0 } catch { /* optional capability */ }
+      receiver = transceiver.receiver
+      if (receiver && 'jitterBufferTarget' in receiver) {
+        try {
+          receiver.jitterBufferTarget = 0
+          tuningPending = true
+        } catch { /* optional capability */ }
       }
       pc.ontrack = event => {
         if (stopped) return

@@ -345,6 +345,11 @@ def main() -> None:
     # Decode the main process's hex-encoded IPC auth key.
     authkey = bytes.fromhex(authkey_hex)
 
+    # Small tile color conversions should not start a competing CPU pool on
+    # the preview worker while rectification, localization and encoding run.
+    import cv2
+    cv2.setNumThreads(1)
+
     raw_config = load_setup(Path(args.config))
     config = build_dashboard_config(raw_config)
     camera_topic_types = {item["name"]: item["type"] for item in config.get("cameras", [])}
