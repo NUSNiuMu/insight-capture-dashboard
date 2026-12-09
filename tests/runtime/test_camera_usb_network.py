@@ -141,6 +141,25 @@ def test_mismatched_startup_address_is_not_rewritten(usb_network):
         usb_network.repaired_scripts(NETWORK, BOOT.replace('169.254.40.1', '169.254.50.1'), GENERATOR)
 
 
+def test_dhcp_renewal_fix_survives_the_firmware_ip_generator(usb_network, tmp_path, monkeypatch):
+    config = 'listen-address=169.254.40.1,127.0.0.1\ndhcp-range=169.254.40.2,169.254.40.2,255.255.255.0,30s\n'
+    template = 'cat > /etc/dnsmasq.conf << EOF\n' + config.replace('169.254.40.2', '$DHCP_IP') + 'EOF\n'
+    _, generator = installation(tmp_path, usb_network, monkeypatch, GENERATOR + template)
+    active = tmp_path / 'etc/dnsmasq.conf'
+    active.write_text(config)
+    current = usb_network.subprocess.run
+    monkeypatch.setattr(usb_network, 'subprocess', SimpleNamespace(run=lambda args, **kwargs:
+        subprocess.CompletedProcess(args, 0) if args[:2] == ['dnsmasq', '--test'] else current(args, **kwargs)))
+    result = usb_network.install_dhcp(tmp_path)
+    assert set(result['changed']) == {str(active), str(generator)}
+    rendered = generator.read_text().split('<< EOF\n')[1].split('\nEOF')[0].replace('$DHCP_IP', '169.254.40.2')
+    assert active.read_text() == rendered + '\n'
+    assert active.read_text() == config.replace('dhcp-range=', 'interface=usb0\ndhcp-authoritative\ndhcp-range=')
+    assert usb_network.install_dhcp(tmp_path)['changed'] == []
+    with pytest.raises(ValueError, match='dedicated'):
+        usb_network.dedicated_dhcp('interface=eth0\n' + config)
+
+
 @pytest.mark.parametrize('include_relay_links, head_addresses', [
     (False, ['127.0.0.1']),
     (True, ['127.0.0.1', '192.0.2.2']),

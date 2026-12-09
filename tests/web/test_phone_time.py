@@ -289,6 +289,38 @@ class HostClockTest(unittest.TestCase):
             list(pool.map(discovery.restart_acquisition,[camera,camera]))
         self.assertEqual(calls,['insight-stop','insight-start','insight-stop','insight-start'])
 
+    def test_host_step_rechecks_a_wrist_that_was_absent_during_initial_recovery(self):
+        wrist = {'host': '169.254.20.1', 'namespace': 'insight3_b'}
+        idle = {'state': 'idle', 'recording': False}
+        epoch = 1794900000.0
+        clocks = {'checked_at_epoch_s': epoch - 1, 'ok': False,
+                  'devices': {'insight3_b': {'ok': False}}}
+        images = {'ok': False, 'devices': {'insight3_b': {'state': 'invalid'}}}
+        report = {'preflight': {'clocks': clocks, 'image_clocks': images}}
+        attempts = {}
+        lock = Path(self.directory.name) / '.capture-upgrade.lock'
+        lock.touch()
+        with mock.patch.object(discovery, 'capture_upgrade_lock_path', return_value=lock), \
+             mock.patch.object(discovery, 'recording_status', return_value=idle) as status, \
+             mock.patch.object(discovery, 'json_request', return_value=report), \
+             mock.patch.object(discovery, 'resolved_cameras', side_effect=[[], [wrist], [wrist], [wrist]]) as peers, \
+             mock.patch.object(discovery, 'recover_camera_clock') as recover:
+            self.assertFalse(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+            peers.assert_not_called()
+            clocks['checked_at_epoch_s'] = epoch + 1
+            self.assertFalse(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+            recover.assert_not_called()
+            status.return_value = {'recording': True}
+            self.assertFalse(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+            recover.assert_not_called()
+            status.return_value = idle
+            self.assertFalse(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+            recover.assert_called_once_with(wrist)
+            self.assertFalse(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+            recover.assert_called_once_with(wrist)
+            clocks['ok'] = images['ok'] = True
+            self.assertTrue(discovery.recheck_stepped_camera_clocks(epoch, attempts))
+
 
 def test_usb_display_measurement_keeps_recording_profile_gate():
     from insight_capture.runtime.recording import clock_sync

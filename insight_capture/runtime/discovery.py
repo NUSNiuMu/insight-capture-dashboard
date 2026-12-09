@@ -474,6 +474,59 @@ def recover_camera_clock(camera):
     return timings
 
 
+def recheck_stepped_camera_clocks(epoch, attempts):
+    """Recover peers that used the old clock or were absent during the step."""
+    preflight = json_request('http://127.0.0.1:8765/api/mobile/status')['preflight']
+    clocks = preflight.get('clocks') or {}
+    if (clocks.get('checked_at_epoch_s') or 0) < epoch:
+        return False
+    images = preflight.get('image_clocks') or {}
+    if clocks.get('ok') and images.get('ok'):
+        return True
+
+    invalid_images = {name for name, image in images.get('devices', {}).items()
+                      if image.get('state') == 'invalid'}
+    failed = {name for name, clock in clocks.get('devices', {}).items() if not clock.get('ok')}
+    now = time.monotonic()
+    peers = resolved_cameras()
+    targets = [peer for peer in peers if peer['namespace'] in failed | invalid_images
+               and now - attempts.get(peer['namespace'], -math.inf) >= 15
+               and sum(other['namespace'] == peer['namespace'] for other in peers) == 1]
+    if not targets:
+        return False
+
+    with capture_upgrade_lock_path().open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if capture_busy(recording_status()):
+            return False
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            jobs = [(peer['namespace'], pool.submit(recover_camera_clock, peer)) for peer in targets]
+            for name, job in jobs:
+                try:
+                    job.result()
+                except Exception as exc:
+                    print(f'Camera clock recovery after host step ({name}): {exc}', flush=True)
+                attempts[name] = time.monotonic()
+    return False
+
+
+def recover_after_phone_clock_step():
+    attempts = {}
+    while True:
+        phone = phone_clock_status()
+        if phone['state'] == 'synced':
+            if not phone.get('adjusted'):
+                return
+            try:
+                if recheck_stepped_camera_clocks(phone['synced_at_epoch_s'], attempts):
+                    return
+            except BlockingIOError:
+                pass  # The initial phone recovery or a recorder holds the lock.
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                print(f'Waiting for camera clocks after host step: {exc}', flush=True)
+        time.sleep(2)
+
+
 def capture_upgrade_lock_path():
     mounts = json.loads(subprocess.run(
         ['docker', 'inspect', '--format', '{{json .Mounts}}', 'insight-dashboard'],
@@ -629,6 +682,7 @@ def serve_discovery():
     allowed = set()
     threading.Thread(target=recover_camera_startup, daemon=True).start()
     threading.Thread(target=serve_phone_clock, daemon=True).start()
+    threading.Thread(target=recover_after_phone_clock_step, daemon=True).start()
     while True:
         leases = {}
         for link in camera_links():
