@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from aiohttp import web
 
-from . import action_table, camera_frames, export_views, lerobot_view, nas, preannotate, profiles, rawdata, segment_settings, subtask_table, teleop
+from . import action_table, camera_frames, export_views, frame_info, lerobot_view, nas, preannotate, profiles, rawdata, segment_settings, subtask_table, teleop
 from .capture import RECORD_MODES, Capture, write_json
 from .dataset import (
     align,
@@ -1050,6 +1050,9 @@ def create_app(capture, annotation_url=""):
             "teleop": teleop_chosen,
             "fields": export_views.describe_fields(teleop_chosen),
             "hand_crop_m": export_views.HAND_CROP_M,
+            # The pose frame choices and conventions, one definition for page and export.
+            "frames": frame_info.EXPORT_CHOICES,
+            "frame_summary": frame_info.SUMMARY,
         })
 
     async def delete_session(request):
@@ -1141,7 +1144,7 @@ def create_app(capture, annotation_url=""):
             raise ValueError("手部裁剪范围须在 0.05–1 m 之间")
         # LeRobot format of a new folder; an existing one keeps its own.
         version = body.get("version") or None
-        # Pose frame: head (each session's head frame) or robot_base.
+        # Pose frame / origin: head (each session's head IMU) or robot_base (W).
         frame = body.get("frame") or None
         done = []
         export_progress.clear()

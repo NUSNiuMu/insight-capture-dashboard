@@ -135,15 +135,16 @@ class CameraFramesTests(unittest.TestCase):
                     "position": world_from_pose[:3, 3].tolist(),
                     "quaternion_xyzw": Rotation.from_matrix(rotation).as_quat().tolist()}),))
             offset, info = umi_robot_base_offset(path, meta)
-            actual_imu_in_G = (reference @ world_from_pose @ self.pose_from_imu)[:3, 3]
+            # The recorded extrinsic is not used: the VIO pose origin is the IMU.
+            imu_in_G = (reference @ world_from_pose)[:3, 3]
             elevation = teleop.head_elevation(world_from_pose @ self.pose_from_rgb)
             expected_imu_in_W = teleop.head_imu_W(teleop.settings(config), elevation)
-            np.testing.assert_allclose(offset + actual_imu_in_G, expected_imu_in_W, atol=1e-12)
-            self.assertGreater(np.linalg.norm(offset - expected_imu_in_W), .01)
+            np.testing.assert_allclose(offset + imu_in_G, expected_imu_in_W, atol=1e-12)
             self.assertEqual(info["reference_origin_in_W_m"], offset.round(6).tolist())
-            old = {"config": config, "reference_frame": GRAVITY_FRAME, "imu_from_rgb": self.pose_from_rgb.tolist()}
-            with self.assertRaisesRegex(ValueError, "不能换算"):
-                umi_robot_base_offset(path, old)
+            # Recordings without the extrinsic are placed the same way.
+            old = {"config": config, "reference_frame": GRAVITY_FRAME, "imu_from_rgb": self.pose_from_rgb.tolist(),
+                   "reference_from_rgb": meta["reference_from_rgb"]}
+            np.testing.assert_allclose(umi_robot_base_offset(path, old)[0], offset, atol=1e-12)
 
     def test_head_pose_export_uses_versioned_rgb_transform(self):
         config = json.loads(CONFIG.read_text())

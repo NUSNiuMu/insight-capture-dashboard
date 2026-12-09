@@ -98,6 +98,13 @@ def pose_from_rgb(meta):
     return camera
 
 
+# 2026-12-09 (user): the recorded VIO-origin -> physical-IMU extrinsic
+# (pose_from_imu, from the device TF) is wrong. The VIO pose frame's origin is
+# taken as the physical IMU wherever an IMU position is needed (head IMU
+# placement, robot W, teleop head poses); the TF is still saved, not used.
+USE_PHYSICAL_IMU_EXTRINSIC = False
+
+
 def pose_from_physical_imu(meta):
     """Return physical IMU -> pose frame, or fail rather than guess an origin."""
     frames = meta.get("camera_frames")

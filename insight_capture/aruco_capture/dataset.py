@@ -43,7 +43,7 @@ from insight_capture.postprocess.datasets.lerobot import (
 )
 from insight_capture.runtime.mapping.geometry import rotation_distance_deg
 from .capture import write_json
-from . import camera_frames, export_views, teleop
+from . import camera_frames, export_views, frame_info, teleop
 from .pose_track import OFFLINE_DB, pose_settings, smooth_arm
 
 # LeRobot dataset formats export_to_dataset() writes; a dataset folder keeps
@@ -895,10 +895,12 @@ class HeadPose:
         if rgb is None or self.rowids is None:
             return
         self.pose_from_rgb = np.array(rgb, float)
-        try:
-            self.pose_from_imu = np.array(camera_frames.pose_from_physical_imu(meta), float)
-        except ValueError:
-            self.pose_from_imu = None  # the pose frame's origin taken to be the IMU's
+        self.pose_from_imu = None  # the pose frame's origin taken to be the IMU's
+        if camera_frames.USE_PHYSICAL_IMU_EXTRINSIC:
+            try:
+                self.pose_from_imu = np.array(camera_frames.pose_from_physical_imu(meta), float)
+            except ValueError:
+                pass
         rows = self.db.execute(
             "SELECT t,stamp_ns,payload FROM samples WHERE kind='robot' AND name='head' ORDER BY t"
         ).fetchall()
@@ -1274,6 +1276,16 @@ def _info_version(folder):
         return "v3.0"
 
 
+def _info_frame(folder):
+    """(export choice, info.json "frame" or None) of a dataset folder, for
+    the export page: appending keeps the dataset's frame."""
+    try:
+        info = json.loads((Path(folder) / "meta/info.json").read_text())
+    except (OSError, ValueError):
+        info = {}
+    return frame_info.export_choice_of(info), info.get("frame"), info.get("coordinate_frame")
+
+
 def list_datasets(root):
     """List accumulating LeRobot dataset folders under ``root`` (each one a
     directory that export_to_dataset() has written a meta/manifest.json
@@ -1292,10 +1304,13 @@ def list_datasets(root):
         # Creation time: the first session written into it (meta/sessions/*).
         exports = list((folder / "meta/sessions").glob("*.json"))
         created = min((f.stat().st_mtime for f in exports), default=folder.stat().st_mtime)
+        choice, described, _sentence = _info_frame(folder)
         result.append(
             {
                 "name": folder.name,
                 "version": _info_version(folder),
+                "frame_choice": choice,
+                "frame": described,
                 "created_unix": created,
                 "episode_count": manifest["episode_count"],
                 "total_frames": manifest["total_frames"],
@@ -1333,9 +1348,13 @@ def dataset_detail(output_root):
     if not manifest_path.is_file():
         raise ValueError("数据集文件夹不存在")
     manifest = json.loads(manifest_path.read_text())
+    choice, described, sentence = _info_frame(output_root)
     return {
         "name": output_root.name,
         "version": _info_version(output_root),
+        "frame_choice": choice,
+        "frame": described,
+        "coordinate_frame": sentence,
         "episode_count": manifest["episode_count"],
         "total_frames": manifest["total_frames"],
         "duration_s": manifest["duration_s"],
@@ -1827,7 +1846,7 @@ def _dataset_manifest(
         "missing_value_policy": MISSING_VALUE_POLICY,
         "final_action_policy": "final_frame_of_each_run_is_action_target_only_not_emitted_as_observation",
         "gripper_semantics": (
-            "jaw_width_m from the gripper motor angle (openpi: open ratio x 0.083 m)"
+            "jaw_width_m from the gripper motor angle (openpi: open ratio x 0.092 m)"
             if teleop_mode else "physical_jaw_width_m"
         ),
         **({"joints": {"keys": list(JOINT_FEATURES), "unit": "deg",
@@ -1931,20 +1950,15 @@ ROBOT_BASE_FRAME = (
 )
 
 
-def umi_robot_base_offset(path, meta):
-    """Where a hand-held session's reference frame sits in the robot base
-    frame W: place the physical IMU at the configured gimbal position,
-    subtracting its offset from the recording's actual reference origin
-    (often camera_imu_optical / left camera). Axes are W's (pan 0, z up,
-    y the head's horizontal
-    forward). Returns (offset_m, info); raises ValueError if the session's
-    frame is not that gravity frame or has no head VIO."""
-    from .pose import GRAVITY_FRAME, gravity_frame
+def head_imu_placement(path, meta):
+    """The head's physical IMU at a hand-held session's first synchronized
+    head frame: where it is in the session's reference frame, and where the
+    configured gimbal puts it in the robot base frame W at that frame's tilt
+    (pan 0: hand-held recordings have no gimbal readback). The VIO pose
+    origin is taken as the physical IMU (camera_frames.USE_PHYSICAL_IMU_EXTRINSIC).
+    Raises ValueError without head VIO."""
+    from .pose import gravity_frame
 
-    if meta.get("reference_frame") != GRAVITY_FRAME:
-        raise ValueError(
-            f"{path.name} 的位姿不在头部重力参考系（{_coordinate_frame(meta)[:40]}…），不能换算到机器人基座坐标系"
-        )
     with connect(path) as db:
         first = db.execute("SELECT min(t) FROM samples WHERE kind='image' AND name='head'").fetchone()[0]
         row = db.execute(
@@ -1953,7 +1967,11 @@ def umi_robot_base_offset(path, meta):
         ).fetchone()
     if row is None:
         raise ValueError(f"{path.name} 没有头部 VIO，不能换算到机器人基座坐标系")
-    pose_from_imu = np.array(camera_frames.pose_from_physical_imu(meta), float)
+    pose_from_imu = (
+        np.array(camera_frames.pose_from_physical_imu(meta), float)
+        if camera_frames.USE_PHYSICAL_IMU_EXTRINSIC
+        else np.eye(4)
+    )
     rgb = camera_frames.pose_from_rgb(meta)
     pose_from_rgb = np.eye(4) if rgb is None else np.array(rgb, float)
     value = json.loads(row[0])
@@ -1966,20 +1984,161 @@ def umi_robot_base_offset(path, meta):
         reference_from_pose = np.array(meta["reference_from_vio_world"], float) @ world_from_pose
     else:
         reference_from_pose = gravity_frame(world_from_pose[:3, :3].T @ [0, 0, 1], pose_from_rgb[:3, 2])
-    imu_in_reference = (reference_from_pose @ pose_from_imu)[:3, 3]
     settings = teleop.settings(meta["config"])
     # Use the exact saved first camera orientation when available, rather
     # than a nearby VIO sample's slightly different tilt.
     elevation = teleop.head_elevation(reference_from_pose @ pose_from_rgb)
-    imu_in_W = teleop.head_imu_W(settings, elevation, 0.0)
-    offset = imu_in_W - imu_in_reference
-    return offset, {
-        "elevation_deg": round(float(np.degrees(elevation)), 2),
-        "head_imu_in_W_m": imu_in_W.round(4).tolist(),
-        "physical_imu_in_reference_m": imu_in_reference.round(6).tolist(),
-        "reference_origin_in_W_m": offset.round(6).tolist(),
+    return {
+        "imu_in_reference": (reference_from_pose @ pose_from_imu)[:3, 3],
+        "imu_in_W": teleop.head_imu_W(settings, elevation, 0.0),
+        "elevation": elevation,
         "head_frame": settings["head_frame"],
     }
+
+
+def umi_robot_base_offset(path, meta):
+    """Where a hand-held session's reference frame sits in the robot base
+    frame W: place the physical IMU at the configured gimbal position,
+    subtracting its offset from the recording's actual reference origin
+    (often camera_imu_optical / left camera). Axes are W's (pan 0, z up,
+    y the head's horizontal
+    forward). Returns (offset_m, info); raises ValueError if the session's
+    frame is not that gravity frame or has no head VIO."""
+    from .pose import GRAVITY_FRAME
+
+    if meta.get("reference_frame") != GRAVITY_FRAME:
+        raise ValueError(
+            f"{path.name} 的位姿不在头部重力参考系（{_coordinate_frame(meta)[:40]}…），不能换算到机器人基座坐标系"
+        )
+    place = head_imu_placement(path, meta)
+    offset = place["imu_in_W"] - place["imu_in_reference"]
+    return offset, {
+        "elevation_deg": round(float(np.degrees(place["elevation"])), 2),
+        "head_imu_in_W_m": place["imu_in_W"].round(4).tolist(),
+        "physical_imu_in_reference_m": place["imu_in_reference"].round(6).tolist(),
+        "reference_origin_in_W_m": offset.round(6).tolist(),
+        "head_frame": place["head_frame"],
+    }
+
+
+def _table_in_W(meta, place):
+    """W <- table marker frame (4x4; translation None-filled when the IMU
+    placement is unknown) from the head camera's first-frame view of the
+    marker: the head_gravity frame in the table frame, put in W by the
+    gimbal (pan 0). None without the first camera pose."""
+    if meta.get("reference_from_rgb") is None:
+        return None
+    axis = np.array(meta["reference_from_rgb"], float)[:3, 2]   # optical axis in the table frame (z up)
+    forward = np.array([axis[0], axis[1], 0.0])
+    if np.linalg.norm(forward) < 0.1:
+        return None
+    forward /= np.linalg.norm(forward)
+    table_from_head = np.eye(4)
+    table_from_head[:3, :3] = np.stack([np.cross(forward, [0, 0, 1]), forward, [0, 0, 1]], 1)
+    W_from_head = np.eye(4)
+    if place is not None:
+        table_from_head[:3, 3] = place["imu_in_reference"]
+        W_from_head[:3, 3] = place["imu_in_W"]
+    result = W_from_head @ np.linalg.inv(table_from_head)
+    if place is None:
+        result[:3, 3] = np.nan
+    return result
+
+
+def export_frame(path, meta, report, frame, teleop_mode):
+    """The pose frame of this session's export: (coordinate_frame sentence,
+    info.json "frame", manifest per-session "frame", position offset added
+    to every written position or None). ``frame`` picks the origin: head =
+    the head's physical IMU at the first synchronized head frame (head_gravity
+    axes), robot_base = the robot base frame W. The sentence is what
+    appending compares."""
+    from .pose import GRAVITY_FRAME
+
+    tool_R = frame_info.tool_rotations(meta, teleop_mode)
+    identity = np.eye(4)
+
+    def placed(W_from_frame, **extra):
+        if W_from_frame is None:
+            return {"W_from_frame": None, **extra}
+        if np.isnan(W_from_frame).any():
+            return {"W_from_frame": None, "W_R_frame": frame_info.clean(W_from_frame[:3, :3]), **extra}
+        return {"W_from_frame": frame_info.clean(W_from_frame), **extra}
+
+    def head_gravity():
+        return frame_info.describe(
+            "head_gravity", "head", "head_imu_first_frame", np.eye(3), "per_session", False, tool_R
+        )
+
+    def no_imu(why):
+        return ValueError(f"{path.name} 无法确定头部 IMU 原点（{why}），不能导出")
+
+    if frame == "robot_base":
+        describe = frame_info.describe(
+            "robot_base", "robot_base", "arm_bases_midpoint", np.eye(3), "fixed", True, tool_R
+        )
+        if teleop_mode:
+            sentence = (
+                f"{ROBOT_BASE_FRAME}; teleop: the robot's own fingertip poses; tool {meta['teleop']['tool']}; "
+                f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
+            )
+            return sentence, describe, placed(identity, source="robot fingertip poses in W"), None
+        offset, base_info = umi_robot_base_offset(path, meta)
+        report["pose_trajectory"]["robot_base"] = base_info
+        head = base_info["head_frame"]
+        sentence = (
+            f"{ROBOT_BASE_FRAME}; hand-held: physical IMU placement with pose-origin compensation v1; "
+            f"each session's {_coordinate_frame(meta)} placed using the robot head IMU "
+            f"(pivot {head['pivot_W_mm']} mm + {head.get('imu_forward_mm', 0.0)} mm along "
+            f"the optical axis + {head.get('imu_up_mm', 0.0)} mm along the camera's up "
+            f"+ camera connection to IMU {head.get('camera_to_imu_W_mm', [0.0, 0.0, 0.0])} mm in W, at the first frame's VIO "
+            f"tilt, pan 0){_tool_axes(meta)}"
+        )
+        return sentence, describe, placed(identity, source="hand-held, head IMU placed at the gimbal (pan 0)"), offset
+    if teleop_mode:
+        sentence = (
+            f"teleop robot frame {meta['teleop']['frame']}; tool {meta['teleop']['tool']}; "
+            f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
+        )
+        head = report["pose_trajectory"].get("head_frame")
+        if head is None:   # recorded before the head frame: the poses stay in W
+            describe = frame_info.describe(
+                "robot_base", "head", "arm_bases_midpoint", np.eye(3), "fixed", True, tool_R
+            )
+            return sentence, describe, placed(identity, source="recorded in W, before the head frame"), None
+        return sentence, head_gravity(), placed(
+            np.linalg.inv(np.array(head["head_from_W"], float)),
+            yaw_source=head["source"], pan_deg=head["pan_deg"], elevation_deg=head["elevation_deg"],
+        ), None
+    reference = meta.get("reference_frame")
+    if reference is None:
+        raise no_imu("重力对齐之前的旧录制，可先用 frame_migration 转换到重力坐标系")
+    try:
+        place, missing = head_imu_placement(path, meta), None
+    except ValueError as exc:
+        place, missing = None, str(exc)
+    if reference == GRAVITY_FRAME:
+        if place is None:
+            raise no_imu(missing)
+        W_from_frame = np.eye(4)
+        W_from_frame[:3, 3] = place["imu_in_W"]
+        sentence = (
+            f"each session's own {GRAVITY_FRAME}, origin moved to the head's physical IMU "
+            f"(not shared across sessions){_tool_axes(meta)}"
+        )
+        return sentence, head_gravity(), placed(
+            W_from_frame, yaw_source="pan 0 assumed (hand-held: no gimbal readback)",
+            elevation_deg=round(float(np.degrees(place["elevation"])), 2),
+        ), -place["imu_in_reference"]
+    sentence = f"each session's own {_coordinate_frame(meta)} (not shared across sessions){_tool_axes(meta)}"
+    W_from_table = _table_in_W(meta, place)
+    describe = frame_info.describe(
+        "table_marker", "head", "marker_center",
+        None if W_from_table is None else W_from_table[:3, :3], "fixed", True, tool_R,
+    )
+    return sentence, describe, placed(
+        W_from_table, yaw_source="pan 0 assumed (hand-held: no gimbal readback)",
+        **({"note": missing} if missing else {}),
+    ), None
 
 
 def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=None, progress=None, frame=None):
@@ -1999,10 +2158,9 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
     extras = {"robot_base": frame == "robot_base"}
     meta, grid, state, video, good, report, _reasons = align(path, extras)
     teleop_mode = is_teleop(meta)
-    position_offset = None
-    if frame == "robot_base" and not teleop_mode:
-        position_offset, base_info = umi_robot_base_offset(path, meta)
-        report["pose_trajectory"]["robot_base"] = base_info
+    coordinate_frame, frame_described, session_frame, position_offset = export_frame(
+        path, meta, report, frame, teleop_mode
+    )
     if teleop_mode:
         # Joints are required too: the exported rows carry them.
         good = good & extras["joints_ok"] & extras["joint_commands_ok"]
@@ -2066,26 +2224,6 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
                     f"目标数据集 fps/状态维度与本次不一致（已有 {existing_info['fps']}Hz/"
                     f"{state_dim} 维，本次 {fps}Hz/20 维），不能累加到同一目录"
                 )
-        if frame == "robot_base":
-            head = teleop.settings(meta["config"])["head_frame"]
-            coordinate_frame = (
-                f"{ROBOT_BASE_FRAME}; teleop: the robot's own fingertip poses; tool {meta['teleop']['tool']}; "
-                f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
-                if teleop_mode
-                else f"{ROBOT_BASE_FRAME}; hand-held: physical IMU placement with pose-origin compensation v1; "
-                f"each session's {_coordinate_frame(meta)} placed using the robot head IMU "
-                f"(pivot {head['pivot_W_mm']} mm + {head.get('imu_forward_mm', 0.0)} mm along "
-                f"the optical axis + {head.get('imu_up_mm', 0.0)} mm along the camera's up "
-                f"+ camera connection to IMU {head.get('camera_to_imu_W_mm', [0.0, 0.0, 0.0])} mm in W, at the first frame's VIO "
-                f"tilt, pan 0){_tool_axes(meta)}"
-            )
-        else:
-            coordinate_frame = (
-                f"teleop robot frame {meta['teleop']['frame']}; tool {meta['teleop']['tool']}; "
-                f"gripper axes rotate_to_model {meta['teleop']['rotate_to_model_deg']}"
-                if teleop_mode
-                else f"each session's own {_coordinate_frame(meta)} (not shared across sessions){_tool_axes(meta)}"
-            )
         if (
             existing_info is not None
             and existing_info.get("coordinate_frame") != coordinate_frame
@@ -2114,8 +2252,13 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
             # of a dataset keeps the same columns.
             "with_head": existing_info is None
             or "observation.head_pose" in existing_info.get("features", {}),
-            # Hand-held into the robot base frame: added to every position written.
+            # Hand-held: the head IMU as origin, or the robot base frame; added
+            # to every position written.
             "position_offset": position_offset,
+            # info.json "frame" (an existing dataset keeps its own) and this
+            # session's placement in W for manifest.json.
+            "frame": (existing_info or {}).get("frame") or frame_described,
+            "session_frame": session_frame,
         }
         append = _append_v21 if lerobot_version == "v2.1" else _append_v30
         if existing_info is not None and lerobot_version != "v2.1":
@@ -2126,7 +2269,8 @@ def export_to_dataset(path, output_root, views=None, hand_crop_m=None, version=N
         )
         result["interpolated_frames"] = int(sum((~good[run[:-1]]).sum() for run, _ in runs))
         result["frame"] = frame
-        if position_offset is not None:
+        result["origin"] = frame_described["origin"]
+        if "robot_base" in report["pose_trajectory"]:
             result["robot_base"] = report["pose_trajectory"]["robot_base"]
         return result
     finally:
@@ -2292,6 +2436,7 @@ def _append_v30(
             "features": _dataset_features(existing_info, video_shapes, fps, extra),
             "action_semantics": ACTION_SEMANTICS,
             "coordinate_frame": coordinate_frame,
+            "frame": extra["frame"],
             "rotation_6d": "first two rotation matrix rows",
         },
     )
@@ -2321,6 +2466,7 @@ def _append_v30(
         {
             "source_session": path.name,
             "episodes": len(episodes),
+            "frame": extra["session_frame"],
             "pose_trajectory": report["pose_trajectory"],
             "frames": offset,
             "tasks": session_tasks,
@@ -2460,6 +2606,7 @@ def _append_v21(
             "features": _dataset_features(existing_info, video_shapes, fps, extra),
             "action_semantics": ACTION_SEMANTICS,
             "coordinate_frame": coordinate_frame,
+            "frame": extra["frame"],
             "rotation_6d": "first two rotation matrix rows",
         },
     )
@@ -2472,6 +2619,7 @@ def _append_v21(
         {
             "source_session": path.name,
             "episodes": len(episodes),
+            "frame": extra["session_frame"],
             "pose_trajectory": report["pose_trajectory"],
             "frames": offset,
             "tasks": session_tasks,

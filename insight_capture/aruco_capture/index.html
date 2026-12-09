@@ -771,14 +771,10 @@
                 placeholder="新文件夹名，如 my_dataset"
                 pattern="[A-Za-z0-9_-]+"
               />
-              <label
-                for="datasetFrame"
-                title="头部坐标系：每条录制以第一帧头部 IMU 为原点（z 上、y 水平朝前、x 右），手持和遥操作一致。机器人基座坐标系：原点在两臂基座中点（x 右、y 前、z 上）；遥操作用机械臂自己的指尖位姿，手持 UMI 按第一帧俯仰角把头部 IMU 放到机器人云台上对应的位置（pan 取 0）。同一个数据集只能用一种"
-                >坐标系</label
-              >
+              <label for="datasetFrame">原点</label>
               <select id="datasetFrame">
-                <option value="head">头部坐标系</option>
-                <option value="robot_base">机器人基座坐标系</option>
+                <option value="head">IMU 原点（头部坐标系 head_gravity）</option>
+                <option value="robot_base">机器人 W 系原点（机器人基座坐标系 robot_base）</option>
               </select>
               <label for="datasetVersion">格式</label>
               <select id="datasetVersion">
@@ -787,6 +783,7 @@
               </select>
               <button id="batchExport" class="primary">导出选中记录</button>
             </div>
+            <ul id="exportFrameNote" class="export-frame-note muted"></ul>
             <div id="exportResult" role="status" aria-live="polite"></div>
           </section>
           <div

@@ -895,7 +895,11 @@ class Capture:
                     or self.imu_from_rgb is None
                 ):
                     raise ValueError("等待 Insight9 RGB、CameraInfo 和 IMU→RGB 外参")
-                if self.config["head"].get("physical_imu_frame") and self.pose_from_imu is None:
+                if (
+                    camera_frames.USE_PHYSICAL_IMU_EXTRINSIC
+                    and self.config["head"].get("physical_imu_frame")
+                    and self.pose_from_imu is None
+                ):
                     raise ValueError("等待 VIO 跟踪帧与物理 IMU 之间的 TF 外参")
                 if self.tracking == "stereo" and (
                     time.monotonic() - self.latest.get("stereo/head", 0) > 2
@@ -1395,7 +1399,11 @@ class Capture:
                 },
                 "calibrated": self.intrinsic is not None
                 and self.imu_from_rgb is not None
-                and (not self.config["head"].get("physical_imu_frame") or self.pose_from_imu is not None)
+                and (
+                    not camera_frames.USE_PHYSICAL_IMU_EXTRINSIC
+                    or not self.config["head"].get("physical_imu_frame")
+                    or self.pose_from_imu is not None
+                )
                 and (not stereo or (self.stereo is not None and self.imu_from_left is not None)),
                 "arms": self.observation
                 if now - self.latest.get("stereo/head" if stereo else "image/head", 0) < 1

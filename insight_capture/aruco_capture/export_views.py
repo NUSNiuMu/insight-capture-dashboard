@@ -14,6 +14,7 @@ import numpy as np
 
 from .pose_track import _vio_lookup
 from .camera_frames import pose_from_rgb
+from . import frame_info
 
 KEY = re.compile(r"[A-Za-z0-9_.-]+")
 # Physical width a hand crop covers, so the gripper keeps the same size in
@@ -215,11 +216,19 @@ class Renderer:
         return cv2.resize(image[y0:y0 + n, x0:x0 + n], (224, 224), interpolation=cv2.INTER_AREA)
 
 
+# One sentence for the state column, from the shared frame definitions.
+POSE_CONVENTIONS = (
+    "坐标系与原点按导出时的选择（见下方「原点」：IMU 原点或机器人 W 系原点，同一数据集只能用一种）；"
+    + frame_info.SUMMARY["tool"] + "；" + frame_info.SUMMARY["gripper"] + "；" + frame_info.SUMMARY["fields"]
+)
+
+
 def describe_fields(teleop=False):
     """Non-image columns every export writes, for the export page's list."""
     if teleop:
         return [
-            {"key": "observation.state", "label": "双臂状态 20 维：每只手指尖（法兰前 168 mm）的位置 3 + 旋转 6D 6（夹爪轴向按 rotate_to_model 对齐 UMI）+ 夹爪开口 1（电机角度换算，全开 0.083 m）；坐标系按导出时的选择：头部坐标系（第一帧头部 IMU 为原点）或机器人基座坐标系 W"},
+            {"key": "observation.state", "label": "双臂状态 20 维：每只手指尖（法兰前 168 mm）的位置 3 + 旋转 6D 6 + 夹爪开合 1（电机角度换算，全开 0.092 m）；"
+             + POSE_CONVENTIONS},
             {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},
             {"key": "observation.joints", "label": "实测关节角 14 维（左 7 + 右 7，deg）"},
             {"key": "action.joints", "label": "下一帧下发的关节指令 14 维（deg；遥操作未下发时取实测值）"},
@@ -233,14 +242,14 @@ def describe_fields(teleop=False):
             {"key": "meta/stats.json · modality.json · manifest.json", "label": "统计量、模态说明、来源清单"},
         ]
     return [
-        {"key": "observation.state", "label": "双臂状态 20 维：每只手 TCP 位置 3 + 旋转 6D 6 + 夹爪开合 1；坐标系按导出时的选择：头部坐标系（第一帧头部 IMU 为原点），或机器人基座坐标系（按第一帧俯仰角把头部 IMU 放到机器人云台上对应的位置）"},
+        {"key": "observation.state", "label": "双臂状态 20 维：每只手 TCP 位置 3 + 旋转 6D 6 + 夹爪开合 1；" + POSE_CONVENTIONS},
         {"key": "action", "label": "动作：下一帧的绝对状态（20 维）"},
         {"key": "timestamp", "label": "片段内时间（s）"},
         {"key": "source_time_s", "label": "在原录制中的时间（s）"},
         {"key": "frame_index / episode_index / index", "label": "帧序号、episode 序号、全局序号"},
         {"key": "task_index", "label": "每帧提示词索引（v3.0 在 meta/tasks.parquet，v2.1 在 meta/tasks.jsonl）：子任务标注的帧是所在子任务的名字，其余是片段的任务文本"},
         {"key": "valid.frame", "label": "原始数据是否有效：false 表示这一帧缺图像或位姿、开合度无效，导出时插值补上"},
-        {"key": "observation.head_pose", "label": "头部 RGB 相机位姿 9 维：录制坐标系（重力对齐）下的位置 3 + 旋转 6D 6，来自头部 VIO"},
+        {"key": "observation.head_pose", "label": "头部 RGB 相机位姿 9 维：与 observation.state 同一坐标系下的位置 3 + 旋转 6D 6，来自头部 VIO"},
         {"key": "observation.gravity", "label": "重力在头部相机坐标系下的向量（m/s²，3 维）"},
         {"key": "valid.head_pose", "label": "该帧头部位姿是否有效"},
         {"key": "episode: tasks / parent_task / subtask_spans / subtask / task_id / subtask_id / participating_hands",

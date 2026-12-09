@@ -1379,6 +1379,15 @@ summary {
 .export-controls input {
   min-width: 160px;
 }
+.export-frame-note {
+  margin: -6px 22px 14px;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.export-frame-note code {
+  color: var(--text);
+}
 #exportResult {
   margin: 0 22px 18px;
   font-size: 12px;

@@ -3732,6 +3732,7 @@ function updateBatchExport() {
 $("datasetTarget").onchange = () => {
   $("newDatasetName").hidden = $("datasetTarget").value !== "__new__";
   syncDatasetVersion();
+  syncDatasetFrame();
   adoptDatasetViews($("datasetTarget").value).catch((e) => notice(e.message, true));
 };
 // LeRobot format: a new folder takes the one picked here, an existing folder
@@ -3749,6 +3750,45 @@ function syncDatasetVersion() {
 $("datasetVersion").onchange = () => {
   if (!$("datasetVersion").disabled) newDatasetVersion = $("datasetVersion").value;
 };
+// Pose frame, like the format: a new folder takes the one picked here, an
+// existing folder keeps its own. Choices and conventions come from the
+// export catalog (frame_info.py), so page and info.json say the same.
+let newDatasetFrame = "head";
+function syncDatasetFrame() {
+  const existing = datasets.find((d) => d.name === $("datasetTarget").value),
+    select = $("datasetFrame"),
+    choices = exportCatalog?.frames || [];
+  if (choices.length) select.replaceChildren(...choices.map((c) => new Option(c.label, c.value)));
+  select.disabled = !!existing;
+  select.value = existing ? existing.frame_choice || "head" : newDatasetFrame;
+  const choice = choices.find((c) => c.value === select.value);
+  select.title = existing
+    ? `${existing.name} 用的是${choice?.label || select.value}，往里追加都沿用它`
+    : choice?.description || "";
+  const items = [];
+  if (choice) items.push([choice.label + "：", choice.description]);
+  const f = existing?.frame;
+  if (f)
+    items.push([
+      `${existing.name} 的 frame：`,
+      `name ${f.name} · 原点 ${f.origin} · W_R_frame ${JSON.stringify(f.W_R_frame)} · yaw ${f.yaw} · 夹爪轴 ${f.tool_convention}`,
+    ]);
+  else if (existing) items.push([`${existing.name}：`, "导出于加入 frame 字段之前，只有 coordinate_frame 文字说明"]);
+  const summary = exportCatalog?.frame_summary;
+  if (summary) for (const k of ["tool", "gripper", "fields"]) items.push(["", summary[k]]);
+  $("exportFrameNote").replaceChildren(
+    ...items.map(([head, text]) => {
+      const li = el("li");
+      if (head) li.append(el("strong", head));
+      li.append(text);
+      return li;
+    }),
+  );
+}
+$("datasetFrame").onchange = () => {
+  if (!$("datasetFrame").disabled) newDatasetFrame = $("datasetFrame").value;
+  syncDatasetFrame();
+};
 async function refreshDatasets() {
   datasets = await api("/api/datasets");
   const select = $("datasetTarget"),
@@ -3760,6 +3800,7 @@ async function refreshDatasets() {
   $("newDatasetName").hidden = select.value !== "__new__";
   lerobot.setDatasets(datasets);
   syncDatasetVersion();
+  syncDatasetFrame();
   renderDatasetFolders();
 }
 // The dataset list lives in 数据管理's LeRobot 数据集 tab (datamanager.js).
@@ -4668,6 +4709,7 @@ async function loadExportCatalog() {
     }),
   );
   renderExportViews();
+  syncDatasetFrame();
 }
 function renderExportViews() {
   const wrap = $("exportViews");

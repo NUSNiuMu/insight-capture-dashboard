@@ -151,7 +151,7 @@ class LinkDirectTests(unittest.TestCase):
         level = teleop.head_from_W(link.config, 0.0)
         np.testing.assert_allclose(np.array(observation["matrix"])[:3, 3], (level @ tip)[:3, 3], atol=1e-9)
         grippers = link.grippers()
-        self.assertAlmostEqual(grippers["left"]["width_m"], 0.083, places=3)
+        self.assertAlmostEqual(grippers["left"]["width_m"], 0.092, places=3)
         self.assertTrue(grippers["left"]["direct"])
         self.assertFalse(grippers["right"]["valid"])
         self.assertEqual(link.source(), "direct")
@@ -285,7 +285,7 @@ class DirectDatasetTests(unittest.TestCase):
                 np.testing.assert_allclose(state[i, 3:9], rotation[:2].reshape(-1), atol=1e-4)
                 self.assertAlmostEqual(float(extras["joints"][i, 0]), left[0], places=2)
                 self.assertAlmostEqual(float(extras["joints"][i, 7]), -left[0], places=2)
-            self.assertAlmostEqual(float(state[0, 9]), 0.083, places=3)
+            self.assertAlmostEqual(float(state[0, 9]), 0.092, places=3)
             self.assertLess(float(state[-1, 9]), 0.01)
             self.assertEqual(report["teleop"]["stages"], {"RUNNING": report["teleop"]["stages"]["RUNNING"]})
 
@@ -296,7 +296,7 @@ class DirectDatasetTests(unittest.TestCase):
             _, _, state, _, good, report, _ = align(path)
             self.assertEqual(report["teleop"]["robot_source"], "controller")
             self.assertTrue(good[1:].all())
-            self.assertAlmostEqual(float(state[0, 9]), 0.083, places=3)   # from the stream rows
+            self.assertAlmostEqual(float(state[0, 9]), 0.092, places=3)   # from the stream rows
 
 
 if __name__ == "__main__":

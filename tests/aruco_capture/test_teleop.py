@@ -63,18 +63,20 @@ class ConventionTests(unittest.TestCase):
         np.testing.assert_allclose(model[:3, 3], tip[:3, 3])
 
     def test_gripper_width_like_openpi(self):
+        # A recording's snapshot of the old 0.083 default reads with 0.092 too.
+        self.assertEqual(teleop.settings({"teleop": {"gripper": {"open_width_m": 0.083}}})["gripper"]["open_width_m"], 0.092)
         gripper = teleop.settings({})["gripper"]
-        self.assertAlmostEqual(teleop.gripper_width(0.0, gripper), 0.083)
+        self.assertAlmostEqual(teleop.gripper_width(0.0, gripper), 0.092)
         self.assertAlmostEqual(teleop.gripper_width(1.286, gripper), 0.0)
-        self.assertAlmostEqual(teleop.gripper_width(0.643, gripper), 0.0415)
+        self.assertAlmostEqual(teleop.gripper_width(0.643, gripper), 0.046)
         self.assertAlmostEqual(teleop.gripper_width(2.0, gripper), 0.0)   # clipped
-        self.assertAlmostEqual(teleop.pct_width(100, gripper), 0.083)
+        self.assertAlmostEqual(teleop.pct_width(100, gripper), 0.092)
 
     def test_settings_override_merges(self):
         config = teleop.settings({"teleop": {"port": 1, "rotate_to_model_deg": {"left": [0, 0, 0]}}})
         self.assertEqual(config["port"], 1)
         self.assertEqual(config["rotate_to_model_deg"], {"left": [0, 0, 0], "right": [90.0, -90.0, 0.0]})
-        self.assertEqual(config["gripper"]["open_width_m"], 0.083)
+        self.assertEqual(config["gripper"]["open_width_m"], 0.092)
 
     def test_both_hands_and_umi_share_the_gripper_axes(self):
         # Fingers pointing forward (measured on the a03 recordings of
@@ -282,7 +284,7 @@ class LinkTests(unittest.TestCase):
         # In the head frame (no head VIO here: gimbal level, pan 0).
         imu = teleop.head_imu_W(link.config, 0.0)
         self.assertAlmostEqual(observation["gripper_left"]["matrix"][0][3], 0.2 - imu[0])
-        self.assertAlmostEqual(link.grippers()["left"]["width_m"], 0.083)
+        self.assertAlmostEqual(link.grippers()["left"]["width_m"], 0.092)
         self.assertTrue(link.grippers()["left"]["measured"])
 
     def test_live_view_takes_the_gimbal_angles_from_the_stream(self):
@@ -498,19 +500,18 @@ class TeleopDatasetTests(unittest.TestCase):
             self.assertTrue(valid.all())
             config = teleop.settings(meta["config"])
             frame = np.array(head["head_from_W"])
-            imu = np.eye(4)
-            imu[0, 3] = 0.01
+            # The recorded 1 cm extrinsic is not used: the VIO pose origin is the IMU.
             for i in (0, 7, 15):
                 t = grid[i] + 0.004   # the head frame's time
                 pan, tilt = angles(t)
-                camera = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan), imu)
+                camera = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan))
                 np.testing.assert_allclose(pose[i, :3], camera[:3, 3], atol=1e-5)
                 np.testing.assert_allclose(pose[i, 3:], camera[:2, :3].reshape(-1), atol=1e-5)
                 np.testing.assert_allclose(gravity[i], camera[:3, :3].T @ [0, 0, -9.81], atol=1e-4)
-            # The first frame's physical IMU is the head frame's origin.
+            # The first frame's IMU (= the VIO pose origin) is the head frame's origin.
             pan, tilt = angles(grid[0] + 0.004)
-            first = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan), imu)
-            np.testing.assert_allclose((first @ np.r_[imu[:3, 3], 1])[:3], 0, atol=1e-4)
+            first = frame @ teleop.W_from_pose_frame(config, np.radians(tilt), np.radians(pan))
+            np.testing.assert_allclose(first[:3, 3], 0, atol=1e-4)
 
     def test_recordings_made_before_the_head_frame_stay_in_W(self):
         config = dict(teleop.settings(json.loads(CONFIG.read_text())))
@@ -540,7 +541,7 @@ class TeleopDatasetTests(unittest.TestCase):
                 self.assertAlmostEqual(float(state[i, 0]), expected_x, places=4)
                 np.testing.assert_allclose(state[i, 3:9], rotation[:2].reshape(-1), atol=1e-6)
                 self.assertAlmostEqual(float(state[i, 10]), expected_x, places=4)
-            self.assertAlmostEqual(float(state[0, 9]), 0.083, places=3)
+            self.assertAlmostEqual(float(state[0, 9]), 0.092, places=3)
             self.assertLess(float(state[-1, 9]), 0.01)
             self.assertAlmostEqual(float(extras["joints"][10, 0]), 100 * 0.1 * (grid[10] + 0.002), places=2)
             # Commands start at 0.5 s; before that the measured joints stand in.
@@ -574,7 +575,12 @@ class TeleopDatasetTests(unittest.TestCase):
             self.assertEqual(info["robot_type"], "tj_marvin_teleop")
             self.assertEqual(info["features"]["observation.joints"]["shape"], [14])
             self.assertIn("teleop robot frame", info["coordinate_frame"])
+            self.assertEqual((info["frame"]["name"], info["frame"]["origin"]), ("head_gravity", "head_imu_first_frame"))
+            self.assertEqual(info["frame"]["tool_convention"], "umi_v1")
             manifest = json.loads((out / "meta/manifest.json").read_text())
+            source = manifest["source_datasets"][0]
+            head_from_W = np.array(source["pose_trajectory"]["head_frame"]["head_from_W"])
+            np.testing.assert_allclose(np.array(source["frame"]["W_from_frame"]) @ head_from_W, np.eye(4), atol=1e-5)
             self.assertEqual(manifest["capture_mode"], "teleop")
             self.assertIn("max_robot_sample_gap_s", manifest["pose_quality_gate"])
             modality = json.loads((out / "meta/modality.json").read_text())
@@ -617,6 +623,10 @@ class RobotBaseFrameTests(unittest.TestCase):
             self.assertEqual(result["frame"], "robot_base")
             info = json.loads((out / "meta/info.json").read_text())
             self.assertTrue(info["coordinate_frame"].startswith(ROBOT_BASE_FRAME))
+            self.assertEqual(info["frame"]["name"], "robot_base")
+            self.assertEqual(info["frame"]["W_R_frame"], [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+            from insight_capture.aruco_capture.dataset import dataset_detail
+            self.assertEqual(dataset_detail(out)["frame_choice"], "robot_base")
             table = pq.read_table(next((out / "data").glob("chunk-*/file-*.parquet")))
             state = np.array(table["observation.state"].to_pylist())
             np.testing.assert_allclose(state[:, 1], 0.4, atol=1e-5)   # packet(): y 0.4, z 0.1 in W
@@ -624,6 +634,7 @@ class RobotBaseFrameTests(unittest.TestCase):
             # A head-frame dataset does not take it.
             head = Path(tmp) / "datasets" / "head"
             export_to_dataset(path, head, [{"id": "head_raw", "key": "head"}])
+            self.assertEqual(dataset_detail(head)["frame_choice"], "head")
             with self.assertRaises(ValueError):
                 export_to_dataset(path, Path(tmp) / "x", [{"id": "head_raw", "key": "head"}], frame="table")
 

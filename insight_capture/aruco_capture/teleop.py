@@ -46,7 +46,7 @@ from collections import deque
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
-from . import marvin
+from . import camera_frames, marvin
 
 SIDES = ("left", "right")
 JOINTS = 7
@@ -92,11 +92,16 @@ DEFAULTS = {
         "camera_to_imu_turns": True,
     },
     # openpi: pct = (q - q_closed) / (q_open - q_closed); width = closed + pct * (open - closed).
-    "gripper": {"q_open_rad": 0.0, "q_closed_rad": 1.286, "open_width_m": 0.083, "closed_width_m": 0.0},
-    "source": "openpi_dm configs/deploy/inference.local.json on 229 (tool 168 mm, policy_gripper_open_m 0.083); "
+    # 2026-12-09 (user): the TJ MARVIN jaws open 0-0.092 m (finger-root distance),
+    # was 0.083; openpi's policy_gripper_open_m on 229 changed with it.
+    "gripper": {"q_open_rad": 0.0, "q_closed_rad": 1.286, "open_width_m": 0.092, "closed_width_m": 0.0},
+    "source": "openpi_dm configs/deploy/inference.local.json on 229 (tool 168 mm, policy_gripper_open_m 0.092); "
               "rotate_to_model aligned with the UMI gripper axes 2026-12-03; "
               "TJ_teleoperation_pico gripper q_open 0 / q_closed 1.286 rad",
 }
+
+
+OLD_OPEN_WIDTH_M = 0.083
 
 
 def settings(config):
@@ -105,6 +110,10 @@ def settings(config):
     merged = {**DEFAULTS, **given}
     merged["rotate_to_model_deg"] = {**DEFAULTS["rotate_to_model_deg"], **(given.get("rotate_to_model_deg") or {})}
     merged["gripper"] = {**DEFAULTS["gripper"], **(given.get("gripper") or {})}
+    # Recordings saved the old default (0.083) in their settings snapshot: the
+    # jaws were the same, so they read with the corrected range too.
+    if merged["gripper"].get("open_width_m") == OLD_OPEN_WIDTH_M:
+        merged["gripper"]["open_width_m"] = DEFAULTS["gripper"]["open_width_m"]
     merged["head_frame"] = {**DEFAULTS["head_frame"], **(given.get("head_frame") or {})}
     # Older recordings/custom configs already folded this offset into pivot.
     head = given.get("head_frame") or {}
@@ -791,7 +800,8 @@ class Link:
         if self.head_read is not None and abs(read - self.head_read) < 0.002:
             return  # the same reading again in a later packet
         self.head_read = read
-        sample = head_sample(packet, self.config, getattr(self.capture, "pose_from_imu", None))
+        lever = getattr(self.capture, "pose_from_imu", None) if camera_frames.USE_PHYSICAL_IMU_EXTRINSIC else None
+        sample = head_sample(packet, self.config, lever)
         self.capture.submit("robot", "head", packet["t_ns"] - int(angles[2] * 1e9), sample, received=read)
 
     def _watchdog(self):
