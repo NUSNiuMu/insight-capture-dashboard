@@ -70,6 +70,9 @@ VERSION = 2
 Z_MODES = ("given", "table", "search")
 # Low percentile of the fingertip heights taken as the table (table_alignment).
 TABLE_PERCENTILE = 2.0
+# An IK solution counts only if its FK is this close to the target.
+FK_TOLERANCE_MM = 1.0
+FK_TOLERANCE_COS = float(np.cos(np.radians(0.1)))
 
 
 def _xyzabc(values):
@@ -161,6 +164,14 @@ class _Kinematics(MarvinKinematics):
         joints = np.asarray([float(v) for v in solved.get_output_ret_joint()], float)
         if joints.shape != (7,) or not np.all(np.isfinite(joints)) or abs(joints[1]) < 0.05:
             return None, "ik"   # joint 2 within 0.05 deg of 0: singular (vendor doc)
+        # ik_nsp answers poses out of the workspace too (2 m away in the
+        # tests), with joints that end somewhere else: keep only solutions
+        # whose FK lands on the target.
+        reached = self.fk(arm, joints)
+        target_tcp = np.asarray(target_tcp, float)
+        cos = (np.trace(reached[:3, :3].T @ target_tcp[:3, :3]) - 1) / 2
+        if np.linalg.norm(reached[:3, 3] - target_tcp[:3, 3]) > FK_TOLERANCE_MM or cos < FK_TOLERANCE_COS:
+            return None, "reach"
         if solved.get_output_is_jnt_exd():
             return None, "limit"
         if not j67_within_limit(self._j67_bd.get(arm), joints):
@@ -305,13 +316,17 @@ class Checker:
                     best = (key, joints, failures, clear)
                 if not failures:
                     return best[1], best[2], best[3]
-        if best is None and first == "reach":
-            return None, ["reach"], np.nan   # out of the workspace: no arm angle helps
         if quick:
             return (None, [first], np.nan) if best is None else (best[1], best[2], best[3])
+        # The vendor IK's "out of range" depends on the seed too: from an arm
+        # that has drifted along the frames it reports it for poses that other
+        # seeds reach (51 right-hand frames of stack_cup_3 shifted to
+        # (0.025, 0.25, -0.038) m, solved when checked every 5th frame). So
+        # "reach" only when the wide scan from the start pose finds nothing either.
+        bases = [anchor] if previous is None else [anchor, self.start[side]]
         candidates = [
             joints for joints in
-            [self.kin.ik_reason(side, target, anchor, arm_angle=a)[0] for a in np.arange(-90.0, 91.0, 5.0)]
+            [self.kin.ik_reason(side, target, base, arm_angle=a)[0] for base in bases for a in np.arange(-90.0, 91.0, 5.0)]
             + [self.kin.ik_reason(side, target, seed)[0] for seed in self._seeds(side, previous)]
             if joints is not None
         ]
@@ -582,6 +597,11 @@ def run_session(path, params=None, translation_m=(0.0, 0.0, 0.0), search=None, c
         out["self_check"] = check
     if search:
         out["search"] = search_translation(checker, targets, *search, z=None if z == "search" else translation_m[2])
+        # The search scores every stride-th frame; the full check at its best
+        # translation is the number to go by (the IK path differs frame to frame).
+        best = out["search"]["best_translation_m"]
+        out["search"]["best_summary"] = summarize(
+            checker.check(translated(targets["tips"], best), targets["widths"], targets["valid"], targets["fps"]), targets)
     out["_result"] = result
     return out
 
