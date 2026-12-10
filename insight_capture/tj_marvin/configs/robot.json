@@ -1,0 +1,58 @@
+{
+  "_comment": "TJ MARVIN hardware config. Gripper parameters come from the deploy config on the 229 server (tj_marvin.<arm>.hardware). start/end pose: the left arm pose set by hand on 2026-11-20, [-137.2, -45.64, -11.21, -68.58, 113.13, 15.6, -22.76], moved 80 mm up and 80 mm back (operator frame, gripper orientation kept) and solved near those joints, right arm mirrored. 2026-11-30: elbow swivelled (same TCP pose, null-space self-motion) from J1 -135 to -115 deg, so J1 starts 50 deg from its soft limit instead of 30 (was pinned there when lifting/turning the hand); every joint is now outside the limit-avoidance band, so a still hand gives no self-motion. Previous pose: [-135.0, -25.4, -13.8, -101.9, 112.8, 9.4, -34.9]. Paths are relative to this file.",
+  "robot_ip": "192.168.1.190",
+  "sdk_dir": null,
+  "kine_config": "ccs_m6_40.MvKDCfg",
+  "vel_ratio": 20,
+  "acc_ratio": 30,
+  "move_timeout_s": 20.0,
+  "move_tolerance_deg": 0.5,
+  "_max_direct_move_deg": "A move to the start/end pose that turns any joint further than this first goes to that arm's home_joints_deg (回位), then to the target.",
+  "max_direct_move_deg": 60.0,
+  "_move_speed_deg_s": "Start/end/home pose moves (startup, B, exit) are streamed by the PC at the control rate along the straight joint-space line that the table and collision checks look at, each point checked against the table on the way. The joint that moves furthest reaches at most move_speed_deg_s with move_accel_deg_s2 ramps; the others scale so all joints of both arms arrive together. Independent of vel_ratio (teleop runs with --vel-ratio 100, which made a B press turn joint 7 at 140 deg/s on 2026-12-08).",
+  "move_speed_deg_s": 30.0,
+  "move_accel_deg_s2": 60.0,
+  "_base_spacing_mm": "Distance between the two arm base origins along the operator x axis (left base at -x/2, right at +x/2, same height and depth), operator-measured 2026-11-23. Used by the arm-arm collision check.",
+  "base_spacing_mm": 93.0,
+  "_obstacles_mm": "Fixed boxes for the collision check, in the common frame W (operator axes: x right, y forward, z up; origin halfway between the two base origins, at their height), mm. torso: the 100 x 100 mm column the arm bases are mounted on, at the top of its side faces (operator-described 2026-11-23); assumed centred on the bases front to back, top level with the top of the base flanges (diameter 113 mm), reaching down to the floor.",
+  "obstacles_mm": [
+    {"name": "torso", "min": [-50.0, -50.0, -2000.0], "max": [50.0, 50.0, 57.0]}
+  ],
+  "arms": {
+    "left": {
+      "_tool_kine_params": "Control point used for teleop (68 mm: nearer the operator's hand centre). tip_kine_params is the physical fingertip (168 mm), used by the table collision check.",
+      "tool_kine_params": [0.0, 0.0, 68.0, 0.0, 0.0, 0.0],
+      "tip_kine_params": [0.0, 0.0, 168.0, 0.0, 0.0, 0.0],
+      "tool_dyn_params": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "gripper": {
+        "slave_id": 1,
+        "master_id": 17,
+        "motor_type": "DM4310",
+        "kp": 10.0,
+        "kd": 0.12,
+        "q_closed_rad": 1.286,
+        "q_open_rad": 0.0
+      },
+      "start_pose": {"joints_deg": [-115.0, -30.1, -39.1, -101.9, 121.0, 0.9, -30.6], "gripper_pct": 100.0},
+      "end_pose": {"joints_deg": [-115.0, -30.1, -39.1, -101.9, 121.0, 0.9, -30.6], "gripper_pct": 100.0},
+      "home_joints_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    },
+    "right": {
+      "tool_kine_params": [0.0, 0.0, 68.0, 0.0, 0.0, 0.0],
+      "tip_kine_params": [0.0, 0.0, 168.0, 0.0, 0.0, 0.0],
+      "tool_dyn_params": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "gripper": {
+        "slave_id": 2,
+        "master_id": 18,
+        "motor_type": "DM4310",
+        "kp": 10.0,
+        "kd": 0.12,
+        "q_closed_rad": 1.286,
+        "q_open_rad": 0.0
+      },
+      "start_pose": {"joints_deg": [115.0, -30.1, 39.1, -101.9, -121.0, 0.9, 30.6], "gripper_pct": 100.0},
+      "end_pose": {"joints_deg": [115.0, -30.1, 39.1, -101.9, -121.0, 0.9, 30.6], "gripper_pct": 100.0},
+      "home_joints_deg": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }
+  }
+}

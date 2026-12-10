@@ -1,0 +1,168 @@
+{
+  "_comment": "PICO teleop config. Operator frame O: X right, Y forward, Z up (operator standing behind the robot, facing the same way, headset recentered facing forward). Units: mm, deg, s.",
+  "control_hz": 30.0,
+  "pico": {
+    "host": "0.0.0.0",
+    "port": 63901,
+    "discovery": true,
+    "_advertise_ip": "null = announce only this PC's address on its default route (on 229 the wired 10.198.1.229, not the Wi-Fi address that changes at every roam). Set an address to force another one.",
+    "advertise_ip": null,
+    "stale_timeout_s": 0.25,
+    "max_input_jump_m": 0.2
+  },
+  "input": {
+    "trigger_start_threshold": 0.9,
+    "trigger_release_threshold": 0.2,
+    "grip_modifier_threshold": 0.5,
+    "joystick_deadzone": 0.15,
+    "heading_average_s": 0.5,
+    "heading_max_spread_deg": 10.0,
+    "_head_lock_grip": "Both side triggers pressed past head_lock_grip_threshold, the two presses at most head_lock_grip_window_s apart: lock / unlock the head camera view (the gimbal holds still; unlocked it turns back to the head at max_speed_dps). Recording stays on left Y. Holding one side trigger (joystick Z mode) and then pressing the other does not count.",
+    "head_lock_grip_threshold": 0.8,
+    "head_lock_grip_window_s": 0.3,
+    "_gripper_freeze": "Each hand on its own, in ARMED/RUNNING: pressing its side trigger (past head_lock_grip_threshold) while its front trigger is at least gripper_freeze_min_trigger in (not let go) freezes that gripper at its present opening (a press while frozen does nothing). To release it: let go of the front trigger, then tap the side trigger (released within gripper_release_tap_s, joystick untouched meanwhile, front trigger let go at the press and the release; holding it for joystick Z does not release). The gripper then moves to where the front trigger now asks at gripper_return_speed_pct_s (100 % = fully open to closed), following it directly again once caught up. A press with the front trigger let go and nothing frozen does nothing (so the joystick Z modifier and the both-side-triggers head lock keep working). The two presses of a head-lock gesture undo any freeze they made and never release one. B (start pose) clears the freeze; A (pause) keeps it.",
+    "gripper_freeze_min_trigger": 0.2,
+    "gripper_return_speed_pct_s": 50.0,
+    "gripper_release_tap_s": 0.5
+  },
+  "mapping": {
+    "translation_scale": 1.5,
+    "joystick_speed_mm_s": 50.0,
+    "max_linear_speed_mm_s": 600.0,
+    "max_angular_speed_deg_s": 180.0,
+    "smoothing_alpha": 0.8
+  },
+  "ik": {
+    "_comment": "mode dls: constrained damped-least-squares differential IK (never skips; slides along joint limits; the anchor slips at a limit). mode vendor: vendor analytic IK, unreachable targets are skipped. Limits below are further capped by the vendor PNVA per-joint maxima. Limit avoidance (elbow self-motion, hand still): a joint closer than limit_avoid_band_deg to a soft limit is pushed back at limit_avoid_gain x (distance still to go, at least 1 deg) per second until it is limit_avoid_release_deg away (hysteresis: one clean retreat, no hovering at the band edge). Gain 0.5 -> 1.0 on 2026-11-30: at 0.5, J1 was pinned at its limit before the elbow could move it away.",
+    "mode": "dls",
+    "rotation_weight_m_per_rad": 0.1,
+    "damping": 0.001,
+    "singular_damping": 0.05,
+    "singular_threshold": 0.05,
+    "joint_margin_deg": 5.0,
+    "max_joint_speed_deg_s": 90.0,
+    "max_joint_accel_deg_s2": 600.0,
+    "elbow_min_abs_deg": 10.0,
+    "limit_avoid_band_deg": 30.0,
+    "limit_avoid_release_deg": 40.0,
+    "limit_avoid_gain": 1.0,
+    "max_command_lead_deg": 8.0
+  },
+  "table": {
+    "_comment": "Table plane for collision checks: height_mm is the table surface along the operator Z (up) axis, measured from the arm base origin (shoulder), the same for both arms. Measured 2026-11-20 with the left fingertip (robot.json tip_kine_params, 168 mm) resting on the table: -410.3 (`uv run scripts/measure_table.py`). Assumes both shoulders are at the same height. Checked points: tip (tip_clearance_mm), tcp, tool_mid, flange (gripper_clearance_mm) and wrist, elbow (link_clearance_mm).",
+    "enabled": true,
+    "height_mm": -410.3,
+    "_tip_clearance_mm": "The fingertip (tip point) and the swept-fingers tool body may come down to the table surface itself (0 since 2026-12-08, was 5): grasping flat objects. Relies on height_mm being right: re-measure it after moving the table or the robot.",
+    "tip_clearance_mm": 0.0,
+    "gripper_clearance_mm": 30.0,
+    "link_clearance_mm": 60.0,
+    "_tool_clearance_mm": "With collision enabled, the mesh-sphere tool bodies gripper body and camera bracket also stay at least this far above the table; the swept fingers use tip_clearance_mm.",
+    "tool_clearance_mm": 5.0
+  },
+  "collision": {
+    "_comment": "Arm-arm and arm-self collision check on sphere models of the vendor URDF links, the gripper and the camera bracket (assets/collision_model.json, rebuilt by scripts/build_collision_model.py). The arm bases are placed with robot.json base_spacing_mm. While teleoperating, both arms' step is shortened so the closest checked pair stays margin_mm apart (the anchor slips, like at a joint limit); start/end/home moves are refused if a pair would come closer than path_margin_mm.",
+    "enabled": true,
+    "model": "../assets/collision_model.json",
+    "margin_mm": 30.0,
+    "path_margin_mm": 10.0,
+    "_unchecked_cross_pairs": "[left body, right body] pairs never checked against each other. The two grippers' fingers may touch, to hand objects over; a finger may also touch the other gripper's camera bracket, which sits right behind its fingers (2026-12-08: with only fingers~fingers unchecked, a handover stopped at left bracket ~ right fingers 30 mm and the fingers never met), so mind the wrist cameras. Then it stopped at left gripper body ~ right fingers 30 mm, so a finger may touch the other gripper's body too (fingers~gripper, 2026-12-08). Still checked: the arms, gripper body ~ gripper body, bracket ~ bracket and gripper body ~ bracket. Body names: Base_L..Link7_L / Base_R..Link7_R, gripper, fingers, bracket.",
+    "unchecked_cross_pairs": [["fingers", "fingers"], ["fingers", "bracket"], ["bracket", "fingers"], ["fingers", "gripper"], ["gripper", "fingers"]]
+  },
+  "video": {
+    "_comment": "Robot camera to the PICO headset: the Insight9 ROS 2 topic is relayed by a ROS Humble subprocess (ros_python with ros_setup sourced), rotated clockwise by rotation_deg (90, as in openpi) and letterboxed into the canvas the headset shows (it asks for 1280x720). Turn on the video in the headset's PicoBridge panel. A missing camera only logs a warning; teleop runs without video. --no-video turns it off for one run.",
+    "enabled": true,
+    "topic": "/base_insight9/camera/color/image_rect_raw/compressed",
+    "transport": "compressed",
+    "rotation_deg": 90,
+    "canvas": [1280, 720],
+    "max_fps": 30,
+    "ros_python": "/usr/bin/python3",
+    "ros_setup": "/opt/ros/humble/setup.bash",
+    "_thumbnails": "Up to four more cameras, drawn small in the black bars left and right of the portrait main view (one stream to the headset; the main view is unchanged). slot: left_top / left_bottom / right_top / right_bottom = which bar (left / right of the picture as the operator sees it) and which half (upper / lower). Source: url = an HTTP JPEG snapshot polled at thumbnail_max_fps, here the live preview of the data collection app (UMIDataCollectSystem aruco_capture, port 8770, cameras rgb_left_up / rgb_left_down / rgb_right_up / rgb_right_down of config/devices/x86-aruco/capture.json; it owns the USB cameras, half size 640x360), or topic (+ transport) = a ROS 2 image topic. No source = slot left empty. rotation_deg clockwise (0: the USB cameras need none), label drawn on the tile (ASCII). No new frame for 1 s shows 'no signal' (e.g. while the collection app is not running). With a 1280x720 canvas each tile is about 425x351 (16:9 picture about 425x240).",
+    "thumbnails": [
+      {"slot": "left_top", "url": "http://127.0.0.1:8770/api/preview/rgb_left_up", "rotation_deg": 0, "label": "left up"},
+      {"slot": "left_bottom", "url": "http://127.0.0.1:8770/api/preview/rgb_left_down", "rotation_deg": 0, "label": "left down"},
+      {"slot": "right_top", "url": "http://127.0.0.1:8770/api/preview/rgb_right_up", "rotation_deg": 0, "label": "right up"},
+      {"slot": "right_bottom", "url": "http://127.0.0.1:8770/api/preview/rgb_right_down", "rotation_deg": 0, "label": "right down"}
+    ],
+    "thumbnail_max_fps": 15
+  },
+  "headset_hud": {
+    "_comment": "A row of the PicoBridge APK panel below the video (needs ~/Unity/work/pico-bridge-hud7.apk; older APKs ignore it). Status cell: while RUNNING only what holds an arm back (workspace wall, joint limit, table, the other arm, how far short), a muted placeholder when nothing does; otherwise the stage and why; plus HEAD VIEW LOCKED and REC. Message cell: the terminal's one-off messages for flash_s. panel_scale enlarges the APK's panel (1 = 1.12 x 0.86 m as built) at panel_distance_m; the APK also asks for the video at video.canvas.",
+    "enabled": true,
+    "panel_scale": 1.5,
+    "panel_distance_m": 1.2,
+    "refresh_s": 1.0,
+    "flash_s": 3.0,
+    "warning_hold_s": 0.6
+  },
+  "gimbal": {
+    "_comment": "Head camera gimbal (two Feetech ST3215 servos, src/st3215) follows the headset: pan = head yaw in frame O (+ = looking left), tilt = head pitch (+ = looking up); head roll is ignored. Servo angle = zero + sign * head angle, clamped to *_range_deg and to the travel limits stored in each servo (st3215 teach-limits). It torques on in place at start (no jump), holds its last goal while the head pose is missing, and on exit: home = centre and hold, hold = stay, release = limp (the camera may drop). A missing gimbal only logs a warning. --no-gimbal turns it off for one run; --dry-run never moves it. Measured 2026-11-24 on 229 (FT232 adapter; small moves watched through the Insight9): ID 1 = pan, servo + turns the camera right; ID 2 = tilt, servo + looks down; servo 0/0 is straight ahead and level (ID 2 rests at about +31 deg, looking down at the table, when limp). Servo limits: ID 1 -69.7..+69.1, ID 2 -31.8..+83.7 deg.",
+    "enabled": true,
+    "port": "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0",
+    "baudrate": 1000000,
+    "pan_id": 1,
+    "tilt_id": 2,
+    "pan_sign": -1,
+    "tilt_sign": -1,
+    "pan_zero_deg": 0.0,
+    "tilt_zero_deg": 0.0,
+    "pan_range_deg": [-70, 70],
+    "tilt_range_deg": [-80, 30],
+    "max_speed_dps": 120,
+    "acc_dps2": 2000,
+    "rate_hz": 50,
+    "deadband_deg": 0.5,
+    "on_exit": "home"
+  },
+  "haptics": {
+    "_comment": "Gripper squeeze -> vibration of that side's controller (needs the PicoBridge APK built with the Haptic command, ~/Unity/work/pico-bridge-haptics.apk; older APKs ignore it). The gripper motor torque in the closing direction with the fingers stopped (speed <= max_speed_rad_s) counts as holding: at contact_nm one pulse (pulse_amplitude, pulse_ms), then a continuous vibration from min_amplitude at contact_nm to max_amplitude at full_nm; it stops below release_nm. Only in ARMED/RUNNING. The motor answers only frames it is sent, so the last gripper position is re-sent at rate_hz to read the torque (same target: the fingers do not move). Torque thresholds are first guesses (DM4310, kp 10): tune them from the left/right_squeeze_nm values in the state log. 2026-11-30: real grasps measured 0.5..1.4 N m, so full_nm lowered from 4.0 to 2.5.",
+    "enabled": true,
+    "rate_hz": 30,
+    "contact_nm": 0.5,
+    "release_nm": 0.3,
+    "full_nm": 2.0,
+    "max_speed_rad_s": 0.5,
+    "min_amplitude": 0.3,
+    "max_amplitude": 0.7,
+    "pulse_amplitude": 1.0,
+    "pulse_ms": 80,
+    "frequency_hz": 150,
+    "max_feedback_age_s": 0.5
+  },
+  "gripper_feedback": {
+    "_comment": "Steady gripper feedback: from connect to close a background thread asks both grippers poll_hz times a second, whatever the stage or the trigger does (an enabled gripper that was given a position gets it again -- same target, it does not move; before that, Damiao's status query 0x7FF, answered without moving or enabling). The opening then reaches the state stream and the data collection system (which reads the replies off the controller link) steadily instead of only when the trigger moves; haptics reads this feedback instead of polling itself. 2026-12-03: added after a teleop recording lost the opening for 3.5 s at the start and for 0.2-0.4 s whenever a confirmed gripper command held the loop.",
+    "enabled": true,
+    "poll_hz": 60
+  },
+  "state_stream": {
+    "_comment": "Robot state for the data collection system: one UDP JSON packet per 1/rate_hz to host:port (protocol in README, 'state output'). Measured joints, fingertip poses in frame W (m), gripper command and feedback, stage, the last commands and Y-button record requests; replies (record acks) come back to the sending socket. Read-only: never changes control. --no-state-stream turns it off for one run.",
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 63950,
+    "rate_hz": 100
+  },
+  "safety": {
+    "max_joint_step_deg": 10.0,
+    "gripper_deadband_pct": 2.0
+  },
+  "arms": {
+    "_comment": "rotation_base_from_operator (R_bo) maps O vectors into each arm's base frame. Derived (not yet verified on hardware) from openpi configs/tj_marvin/remote_control.json plus offline FK of the start pose: left base x=back, y=up, z=left; right base x=back, y=down, z=right. Verify with the joystick at low speed before trusting it. workspace_mm (TCP box in each arm's base frame): one shared box for both hands since 2026-11-23, now that the collision check keeps the arms apart; top raised from 40 mm below to 150 mm above the shoulders on 2026-11-25 (about the reach from the start pose). In the common frame W (O axes, origin halfway between the bases, robot.json base_spacing_mm = 93): x (right) -686.5..686.5, y (forward) 300..800, z (up) -560..150 mm. In each base frame that is x -800..-300, y -560..150 (left) / -150..560 (right), z -733..640 (base z = outward; -733 = 686.5 mm past the other arm's base).",
+    "left": {
+      "rotation_base_from_operator": [
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0]
+      ],
+      "workspace_mm": {"min": [-800.0, -560.0, -733.0], "max": [-300.0, 150.0, 640.0]}
+    },
+    "right": {
+      "rotation_base_from_operator": [
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0]
+      ],
+      "workspace_mm": {"min": [-800.0, -150.0, -733.0], "max": [-300.0, 560.0, 640.0]}
+    }
+  }
+}
