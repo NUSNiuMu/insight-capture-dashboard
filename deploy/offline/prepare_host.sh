@@ -17,15 +17,48 @@ done
 bash "$here/setup.sh" --check
 printf '安装目录 %s\n系统内核 %s\n' "$target" "$kernel"
 echo '正在核对并安装离线宿主机依赖。'
-bash "$here/deploy/select_iptables_backend.sh" >/dev/null
+installed() {
+    [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]
+}
+
+# Ubuntu's Docker, containerd and runc must stay together. The daemon may
+# still be stopped here and is enabled after the offline install.
+ubuntu_docker=false
+if installed docker.io; then
+    docker --version >/dev/null || { echo 'docker.io 已安装，请先修复不可用的 Docker 命令。' >&2; exit 1; }
+    ubuntu_docker=true
+    echo '沿用系统的 docker.io、containerd 和 runc。'
+fi
+
 missing=()
 while IFS= read -r name; do
-    [[ $(dpkg-query -W -f='${db:Status-Status}' "$name" 2>/dev/null || true) == installed ]] || missing+=("$name")
+    case "$name" in
+        docker-ce|docker-ce-cli|containerd.io)
+            if "$ubuntu_docker"; then continue; fi
+            ;;
+        docker-compose-plugin)
+            # Check the CLI used by update.sh, including Ubuntu's docker-compose-v2.
+            if docker compose version >/dev/null 2>&1; then
+                if ! flags=$(docker compose config --help) ||
+                    [[ $flags != *--environment* || $flags != *--format* ]]; then
+                    echo '当前 Docker Compose 缺少 config --environment 或 --format，请先更新 Compose 插件。' >&2
+                    exit 1
+                fi
+                continue
+            fi
+            if docker --version >/dev/null 2>&1 && { installed "$name" || installed docker-compose-v2; }; then
+                echo 'Compose 插件已安装但不可用，请修复后确认 sudo docker compose version 能正常执行。' >&2
+                exit 1
+            fi
+            ;;
+    esac
+    installed "$name" || missing+=("$name")
 done < "$here/HOST_PACKAGES"
 for package in "${nvidia_packages[@]}"; do
     current_package="$(dpkg-query -W -f='${db:Status-Status}:${Version}' "$package" 2>/dev/null || true)"
     [[ "$current_package" == "installed:$bsp" ]] || missing+=("$package=$bsp")
 done
+bash "$here/deploy/select_iptables_backend.sh" >/dev/null
 if (( ${#missing[@]} )); then
     apt_state=$(mktemp -d)
     trap 'rm -rf "$apt_state"' EXIT
@@ -69,7 +102,9 @@ for element in nvjpegenc nvjpegdec nvvidconv nvv4l2h264enc nvv4l2decoder h264par
     fi
 done
 systemctl enable --now docker.service
-if ! docker info --format '{{json .Runtimes}}' | python3 -c 'import json,sys;sys.exit("nvidia" not in json.load(sys.stdin))'; then
+runtimes=$(docker info --format '{{json .Runtimes}}') ||
+    { echo '无法连接 Docker，请检查 docker.service 和 sudo docker info。' >&2; exit 1; }
+if ! python3 -c 'import json,sys;sys.exit("nvidia" not in json.load(sys.stdin))' <<<"$runtimes"; then
     nvidia-ctk runtime configure --runtime=docker
     systemctl restart docker.service
 fi

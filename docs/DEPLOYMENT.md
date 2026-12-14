@@ -52,6 +52,8 @@ sudo bash ./insight-jetson-<版本>.run /安装目录
 
 安装包离线准备宿主机依赖，加载应用镜像，安装相机发现、自动切换、校时、热点和硬件服务。升级保留现场配置、标定、任务和原始录制，已有热点名称和密码沿用原值。需要重启加载无线驱动时，按包旁的热点结果提示操作，重启后验证结果会自动更新。安装器只有在后端和必要宿主机服务通过检查后才报告完成。
 
+安装器保留 Ubuntu 的 `docker.io`、`containerd` 和 `runc`，也支持已有的 Docker CE。全新设备从包内安装 Docker CE。缺少 `docker compose` 时会离线补装插件。已有插件若不支持 `config --environment` 或 `config --format`，请更新 Compose 插件后重试，无需卸载 Docker。
+
 源码开发仍使用根目录 Compose 挂载源码。正式部署使用包内 Compose 挂载现场配置和数据。独立热点修复脚本留作维护工具，日常安装和升级使用正式 Jetson 包。
 
 ## 存储
