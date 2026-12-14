@@ -38,6 +38,7 @@ export class DevicePanel {
     this.calEntries = {};
     this.calAngle = {};
     $("scanDevices").onclick = () => this.scan();
+    $("releaseDevices").onclick = () => this.setConnected(!!this.status?.peripherals_released);
     $("devicePanel").addEventListener("toggle", () => {
       if ($("devicePanel").open && !this.data) this.scan();
     });
@@ -63,6 +64,29 @@ export class DevicePanel {
         this.update(this.status);
       }
     };
+  }
+  // 释放外设 / 连接外设: the cameras and encoders closed for other programs, or opened again.
+  async setConnected(connected) {
+    if (
+      !connected &&
+      !confirm("释放相机和编码器？释放后其他程序可以打开它们，这里不再有相机画面和夹爪开合，也不能录制，直到点“连接外设”。")
+    )
+      return;
+    this.busy = true;
+    this.update(this.status);
+    $("deviceMessage").textContent = connected ? "正在连接外设…" : "正在释放外设…";
+    try {
+      const result = await this.api("/api/devices/connection", "POST", { connected });
+      this.status = { ...this.status, peripherals_released: result.peripherals_released };
+      $("deviceMessage").textContent = result.peripherals_released
+        ? "相机和编码器已释放，其他程序可以使用。"
+        : "已重新连接外设，插着的设备会自动恢复。";
+    } catch (error) {
+      $("deviceMessage").textContent = error.message;
+    } finally {
+      this.busy = false;
+      this.update(this.status);
+    }
   }
   async scan() {
     const draft = this.dirty && this.data ? this.bindings() : null;
@@ -419,6 +443,13 @@ export class DevicePanel {
   update(status) {
     this.status = status;
     $("scanDevices").disabled = this.busy || !status;
+    const released = !!status?.peripherals_released;
+    // Split mode: the devices are on the board, nothing here to release.
+    $("releaseDevices").hidden = !status || !!status.edge;
+    $("releaseDevices").textContent = released ? "连接外设" : "释放外设";
+    $("releaseDevices").classList.toggle("primary", released);
+    $("releaseDevices").disabled =
+      this.busy || !status || !!status.recording || status.reconfiguring;
     $("applyDevices").disabled =
       this.busy ||
       !status ||
@@ -432,9 +463,11 @@ export class DevicePanel {
       e.disabled ||= !!$("auto-exposure-" + e.dataset.exposure)?.checked;
     this.renderCalibrationState(0);
     this.renderCalibrationState(1);
-    $("deviceHint").textContent = status?.recording
-      ? "录制中仍会自动重连；更换绑定请先停止录制。"
-      : "自动重连已启用。更换设备绑定请先停止录制。";
+    $("deviceHint").textContent = released
+      ? "相机和编码器已释放给其他程序（重启后仍保持）；录制前请点“连接外设”。"
+      : status?.recording
+        ? "录制中仍会自动重连；更换绑定请先停止录制。"
+        : "自动重连已启用。更换设备绑定请先停止录制。";
     // Teleop takes gripper width and poses from the arm state stream: the UMI
     // encoders and VIO are not used, so their faults are not shown.
     const teleop = status?.capture_mode === "teleop";

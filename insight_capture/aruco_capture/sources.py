@@ -564,6 +564,9 @@ class SourceManager:
         self.handles.append((stop, None, subscription))
 
     def start(self):
+        if self.capture.peripherals_released:
+            self._mark_released()
+            return
         for item in self.capture.config.get("rgb", []):
             if "topic" in item:
                 self._bind_topic(item)
@@ -600,6 +603,8 @@ class SourceManager:
                 kept.append((stop, thread, subscription))
         self.handles = kept
         self.node, self.image_callback = node, image_callback
+        if self.capture.peripherals_released:
+            return
         for item in self.capture.config.get("rgb", []):
             if "topic" in item:
                 self._bind_topic(item)
@@ -616,6 +621,65 @@ class SourceManager:
                 self.node.destroy_subscription(subscription)
         self.handles.clear()
 
+    def _forget_devices(self):
+        """Drop what the page shows of the RGB cameras and encoders (not the
+        head's): their states, last samples and previews."""
+        capture = self.capture
+        with capture.lock:
+            for key in list(capture.source_states):
+                if key not in ("image/head", "vio/head", "stereo/head", "calibration"):
+                    capture.source_states.pop(key, None)
+            capture.grippers.clear()
+            for key in list(capture.latest):
+                if key not in ("image/head", "vio/head", "stereo/head"):
+                    capture.latest.pop(key, None)
+                    capture.arrivals.pop(key, None)
+            for key in list(capture.preview):
+                if key != "head":
+                    capture.preview.pop(key, None)
+
+    def _mark_released(self):
+        message = "已释放给其他程序，点“连接外设”重新占用"
+        for item in self.capture.config.get("rgb", []):
+            self.capture.source_state("image/" + item["name"], "released", message, item.get("device") or item.get("topic"))
+        for index, item in enumerate(self.capture.config.get("serial", [])):
+            self.capture.source_state(f"serial/{index}", "released", message, item.get("device"))
+
+    def set_connected(self, connected):
+        """释放外设 / 连接外设: close every RGB / encoder input so other
+        programs can open the cameras and serial ports, or open them again.
+        Kept in _devices.json, so a restart does not take them back."""
+        capture = self.capture
+        with capture.lock:
+            if capture.active or capture.draining or capture.reconfiguring:
+                raise ValueError("请先停止录制，再释放或连接外设")
+            if capture.peripherals_released == (not connected):
+                return
+            capture.reconfiguring = True
+        try:
+            if connected:
+                capture.peripherals_released = False
+                self._forget_devices()
+                try:
+                    self.start()
+                except Exception:
+                    self.close()
+                    capture.peripherals_released = True
+                    self._mark_released()
+                    raise
+            else:
+                # The reader processes and serial ports are closed once
+                # close() returns (it raises if a reader has not exited).
+                self.close()
+                capture.queue.join()
+                capture.peripherals_released = True
+                self._forget_devices()
+                self._mark_released()
+            capture.save_devices()
+        finally:
+            with capture.lock:
+                capture.reconfiguring = False
+
     def apply(self, value):
         capture = self.capture
         with capture.lock:
@@ -631,17 +695,7 @@ class SourceManager:
             capture.queue.join()
             with capture.lock:
                 capture.config.update(settings)
-                for key in list(capture.source_states):
-                    if key not in ("image/head", "vio/head", "stereo/head", "calibration"):
-                        capture.source_states.pop(key, None)
-                capture.grippers.clear()
-                for key in list(capture.latest):
-                    if key not in ("image/head", "vio/head", "stereo/head"):
-                        capture.latest.pop(key, None)
-                        capture.arrivals.pop(key, None)
-                for key in list(capture.preview):
-                    if key != "head":
-                        capture.preview.pop(key, None)
+            self._forget_devices()
             try:
                 self.start()
                 # With fps, VIO and tracking too, so a device change keeps them.

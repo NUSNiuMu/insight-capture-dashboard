@@ -161,6 +161,9 @@ class Capture:
         self.devices_path = self.root / "_devices.json"
         self.default_rgb = self.config.get("rgb", [])
         override = self.devices_path
+        # 释放外设 on the page: the USB cameras and encoder serial ports are
+        # left closed for other programs, also after a restart (_devices.json).
+        self.peripherals_released = False
         if override.is_file():
             self.config.update(
                 {
@@ -170,6 +173,7 @@ class Capture:
                 }
             )
             saved = json.loads(override.read_text())
+            self.peripherals_released = bool(saved.get("peripherals_released"))
             if "table_marker_enabled" in saved and self.config.get("table_marker") is not None:
                 self.config["table_marker"]["enabled"] = bool(saved["table_marker_enabled"])
         names = ["head"] + [x["name"] for x in self.config.get("rgb", [])]
@@ -778,6 +782,7 @@ class Capture:
                 "record_name": self.config.get("record_name", ""),
                 "tracking": self.tracking,
                 "table_marker_enabled": bool((self.config.get("table_marker") or {}).get("enabled")),
+                "peripherals_released": self.peripherals_released,
             },
         )
 
@@ -874,6 +879,8 @@ class Capture:
         with self.lock:
             if self.active or self.draining or self.reconfiguring:
                 raise ValueError("已经在录制或正在停止")
+            if self.peripherals_released and (self.config.get("rgb") or self.config.get("serial")):
+                raise ValueError("相机和编码器已释放给其他程序，请先在“设备连接与端口”里点“连接外设”")
             teleop = self.teleop_mode()
             if teleop:
                 # Poses come from the robot: no intrinsics, extrinsic or VIO needed.
@@ -1346,6 +1353,7 @@ class Capture:
             stereo = self.tracking == "stereo"
             return {
                 "reconfiguring": self.reconfiguring,
+                "peripherals_released": self.peripherals_released,
                 "source_states": {
                     key: (
                         {**value, "state": "waiting", "message": "等待数据恢复"}

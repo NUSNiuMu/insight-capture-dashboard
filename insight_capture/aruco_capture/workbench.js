@@ -860,7 +860,7 @@ function readiness(s) {
     ...sides.map((side) => [
       title(side) + "编码器",
       !!s.grippers[side]?.valid,
-      s.grippers[side]?.valid ? "就绪" : "未就绪",
+      s.grippers[side]?.valid ? "就绪" : s.peripherals_released ? "已释放给其他程序" : "未就绪",
     ]),
     ...(s.table_marker?.enabled || s.table_marker?.problem ? [tableItem(s.table_marker)] : []),
   ];

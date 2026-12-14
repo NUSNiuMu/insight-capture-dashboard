@@ -204,6 +204,17 @@ def create_app(capture, annotation_url=""):
             }
         )
 
+    async def device_connection(request):
+        """释放外设 / 连接外设 ({"connected": bool}): give the USB cameras and
+        encoder serial ports to other programs, or take them back."""
+        if edge_mode or not hasattr(capture.sources, "set_connected"):
+            raise ValueError("分离式录制的相机和编码器接在 RDK 板子上，这台电脑没有占用它们")
+        connected = (await request.json()).get("connected")
+        if not isinstance(connected, bool):
+            raise ValueError("connected 须为 true 或 false")
+        await asyncio.to_thread(capture.sources.set_connected, connected)
+        return web.json_response({"peripherals_released": capture.peripherals_released})
+
     async def insight(request):
         """The page's Insight9 panel (edge mode): wake / sleep / restart its
         camera program, reboot it, or refresh its status; the board does it."""
@@ -1594,6 +1605,7 @@ def create_app(capture, annotation_url=""):
             web.get("/api/status", status),
             web.get("/api/devices", devices),
             web.post("/api/devices", devices),
+            web.post("/api/devices/connection", device_connection),
             web.post("/api/edge/insight", insight),
             web.post("/api/settings", settings),
             web.get("/api/record-mode", record_mode),
