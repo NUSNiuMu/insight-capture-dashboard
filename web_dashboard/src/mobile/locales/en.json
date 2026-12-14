@@ -460,6 +460,7 @@
   "连接中断，保存状态待确认。请重新连接后再拔卡。": "Connection lost; save status is unknown. Reconnect before removing the card.",
   "，请勿拔卡。": ". Do not remove the card.",
   "保存完成": "Saved",
+  "两端已保存，待回传合包": "Saved on both devices. Transfer and merge pending.",
   "保存异常：": "Save error:",
   "拔卡保护还需": "Card removal protection:",
   "秒；拔卡前请点击安全移除。": "seconds remaining. Use safe eject before removing the card.",

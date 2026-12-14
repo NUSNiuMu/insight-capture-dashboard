@@ -20,6 +20,15 @@ export function deviceHint(device,status) {
  return t(vioHints[health.vio_status]||'尚未收到新的定位数据，当前状态不能确认原因；持续异常时保存诊断。');
 }
 export const cameraClocks=status=>status?.distributed?.clock??status?.preflight?.clocks??{};
+export function needsClockRecovery(status) {
+  return (!cameraClocks(status).ok && ['needs_recovery','error'].includes(status?.camera_time_sync?.state))
+    || Object.values(status?.preflight?.image_clocks?.devices||{}).some(image=>image.state==='invalid');
+}
+export function savedCapture(status) {
+  const take=status?.current_take;
+  return status?.state==='saved' && take?.bag_path && take.bag_path===status.output_path
+    && ['complete','saved'].includes(take.state) ? take : null;
+}
 export function deviceClock(device,status) {
   const devices=cameraClocks(status).devices||{};
   const host=status?.system?.camera_links?.find(link=>link.namespace===device.name)?.host;
@@ -65,7 +74,7 @@ export function useCapture() {
   const busy=computed(()=>pending.value || status.value?.time_sync?.state==='syncing' || status.value?.camera_time_sync?.state==='syncing' || ['starting','recording','saving'].includes(status.value?.state));
   let alive=true, timer, mapTimer, statusGeneration=0, tasksGeneration=0;
   const syncPhoneTime=phoneTimeSync(api,{visible:()=>alive&&!document.hidden});
-  async function refresh() {
+  async function refresh(lookupReceipt=true) {
     const generation=++statusGeneration;
     try {
       let value=await api('/api/mobile/status');
@@ -73,7 +82,7 @@ export function useCapture() {
       // lookup is slow. A history lookup is not the device connection itself.
       if(alive&&generation===statusGeneration){status.value=value;online.value=true;connectionFailed.value=false;syncPhoneTime(value);}
       const command=unconfirmedRecord.value;
-      if(command&&!confirmedRecord(command,value)){
+      if(lookupReceipt&&command&&!confirmedRecord(command,value)){
         // Another client may have replaced the latest operation. Read this
         // exact receipt; never repeat a write merely to discover its result.
         const receipt=await api(`/api/mobile/commands/${encodeURIComponent(command.command_id)}`).catch(()=>null);
@@ -104,8 +113,10 @@ export function useCapture() {
         if(!await reconcile?.(e,current)){error.value=e.message;return false;}
       }
       // The command acknowledgement remains successful if a later read fails.
-      await refresh();
-      await loadTasks().catch(()=>{});
+      await refresh(!recordPending.value);
+      // A slow task list must never block Stop after Start has succeeded.
+      const tasksRefresh=loadTasks().catch(()=>{});
+      if(!recordPending.value)await tasksRefresh;
       return true;
     }
     finally { pending.value=false; }
@@ -210,7 +221,7 @@ export function useCapture() {
     if(busy.value||!online.value)return;
     pending.value=true;checkingCameraClock.value=true;error.value='';
     try {
-      const {clock,...result}=await api('/api/system/time',{resync_cameras:true,...(recover?{recover_cameras:true}:{})});
+      const {clock,...result}=await api('/api/system/time',{resync_cameras:true,recover_cameras:recover});
       ++statusGeneration;
       if(alive){
         const current={...status.value,camera_time_sync:result};

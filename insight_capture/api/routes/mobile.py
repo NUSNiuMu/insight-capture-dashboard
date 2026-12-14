@@ -99,25 +99,36 @@ class MobileCaptureRoutes:
     def _snapshot(self):
         manager = self.context.recording_manager
         busy = self._task is not None and not self._task.done()
+        operation = self._operation
         status = self._last_status if busy else manager.status()
+        task_status = self.context.take_store.task_status()
         playing = self.context.prepared_playback_manager.status()["state"] == "playing"
         if not busy:
             self._last_status = status
+            # A desktop recording does not replace the last phone receipt.
+            # Keep historical failures queryable by ID without attributing them
+            # to another task, a later recording or a successful stop retry.
+            if operation and operation.get("error") and (
+                operation.get("output_path") != status.get("output_path")
+                or (operation.get("task_id") and operation["task_id"] != (task_status.get("task") or {}).get("task_id"))
+                or (operation["action"] == "start" and status.get("recording"))
+                or (operation["action"] == "stop" and status.get("merge_state") in {"saved", "done"})
+            ):
+                operation = None
         if busy:
-            state = "starting" if self._operation["action"] == "start" else "saving"
+            state = "starting" if operation["action"] == "start" else "saving"
         elif status.get("merge_state") in {"finalizing", "merging"}:
             state = "saving"
         elif status.get("recording"):
             state = "recording"
         elif status.get("merge_state") == "error":
             state = "error"
-        elif self._operation and self._operation.get("error"):
+        elif operation and operation.get("error"):
             state = "error"
         elif status.get("merge_state") in {"saved", "done"}:
             state = "saved"
         else:
             state = "idle"
-        task_status = self.context.take_store.task_status()
         current_take = self.context.take_store.current()
         live_alerts = _live_alerts(current_take, status.get("output_path"), "playback" if playing else state)
         if current_take is not None:
@@ -128,8 +139,8 @@ class MobileCaptureRoutes:
         # The saving worker may be draining/flushing with _last_status frozen.
         # Freeze the provisional timer at stop acceptance until the saved file
         # provides its authoritative data span.
-        if busy and self._operation["action"] == "stop" and timing and timing.get("started_at_epoch_s") is not None:
-            stopped = self._operation["accepted_at_epoch_s"]
+        if busy and operation["action"] == "stop" and timing and timing.get("started_at_epoch_s") is not None:
+            stopped = operation["accepted_at_epoch_s"]
             timing.update(stopped_at_epoch_s=stopped, duration_s=max(0.0, stopped - timing["started_at_epoch_s"]))
         distributed = status.get("distributed")
         camera_time = dict(getattr(self.context, "camera_time_sync", {}))
@@ -192,7 +203,7 @@ class MobileCaptureRoutes:
             "started_at_epoch_s": getattr(manager, "started_at", None),
             "recording_timing": timing,
             "server_time": time.time(), "time_sync": phone_time, "camera_time_sync": camera_time,
-            "operation": self._operation,
+            "operation": operation,
             "preflight": report, "devices": devices, "task_status": task_status,
             "current_take": current_take, "live_alerts": live_alerts,
             "preview": preview_description(self.context.node.cameras, self.context.node.poses, paused=self.context.node._preview_manager.paused),
@@ -263,7 +274,9 @@ class MobileCaptureRoutes:
                 raise RuntimeError("No capture recording is running.")
             if not body.get("output_path") or body["output_path"] != status.get("output_path"):
                 raise RuntimeError("The recording has changed. Refresh before stopping it.")
-        operation = {"command_id": command_id, "action": action, "task_id": task_id, "state": "running", "error": None, "accepted_at_epoch_s": time.time()}
+        operation = {"command_id": command_id, "action": action, "task_id": task_id,
+                     "output_path": status.get("output_path"), "state": "running",
+                     "error": None, "accepted_at_epoch_s": time.time()}
         await asyncio.to_thread(self._commands.reserve, fingerprint, operation)
         self._last_status = status
         self._operation = operation

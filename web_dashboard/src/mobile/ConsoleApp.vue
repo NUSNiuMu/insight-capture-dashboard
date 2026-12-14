@@ -4,7 +4,7 @@ import CameraPreview from '../preview/components/CameraPreview.vue';
 import { guardModalScroll } from '../modal-scroll.js';
 import RecordsPage from './RecordsPage.vue';
 import TrajectoryPanel from './TrajectoryPanel.vue';
-import { useCapture, api, roleLabel, stateLabel, size, duration, takeDuration, deviceStage, deviceHint, cameraClocks, deviceClock } from './useCapture.js';
+import { useCapture, api, roleLabel, stateLabel, size, duration, takeDuration, deviceStage, deviceHint, cameraClocks, deviceClock, needsClockRecovery, savedCapture } from './useCapture.js';
 import { t, language, setLanguage } from './i18n.js';
 const {status,mapping,tasks,tasksError,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks}=useCapture();
 const endpoint=location.host;
@@ -41,7 +41,8 @@ function syncField(event){
 const previewError=ref('');
 const route=ref(location.hash.slice(1)||'capture'),visible=ref(!document.hidden),dialog=ref(null),creating=ref(Boolean(taskDraft.value)),name=ref(taskDraft.value?.name||''),instruction=ref(taskDraft.value?.instruction||''),shell=ref(null),footer=ref(null);
 const page=computed(()=>route.value.split('/')[0]);
-const savedTake=computed(()=>status.value?.state==='saved' && status.value.current_take?.state==='complete' && status.value.current_take.bag_path===status.value.output_path ? status.value.current_take : null);
+const savedTake=computed(()=>savedCapture(status.value));
+const saveLabel=computed(()=>t(savedTake.value?.state==='saved'?'两端已保存，待回传合包':'保存完成'));
 const uiState=computed(()=>recordPending.value==='start'?'starting':recordPending.value==='stop'?'saving':status.value?.state==='saved'&&!savedTake.value?'idle':status.value?.state);
 const active=computed(()=>['starting','recording','saving'].includes(uiState.value));
 const liveAlerts=computed(()=>['recording','saving'].includes(uiState.value)?status.value?.live_alerts||[]:[]);
@@ -69,7 +70,7 @@ const phoneConfirmedTime=computed(()=>phoneClock.value?.synced_at_epoch_s
 const clockMeasurementTime=computed(()=>clocks.value.checked_at_epoch_s
  ?new Date(clocks.value.checked_at_epoch_s*1000).toLocaleTimeString()
  :'');
-const offerClockRecovery=computed(()=>!clocks.value.ok&&['needs_recovery','error'].includes(cameraClockState.value));
+const offerClockRecovery=computed(()=>needsClockRecovery(status.value));
 const imageClockReady=computed(()=>status.value?.preflight?.image_clocks?.ok!==false);
 const clockStatus=computed(()=>{
  if(!online.value)return '等待连接';
@@ -86,7 +87,7 @@ const readinessIssues=computed(()=>[...(status.value?.preflight?.failures||[]),.
 const readinessSummary=computed(()=>t(readinessIssues.value.find(issue=>issue.code!=='task_inactive')?.message||''));
 const offline=computed(()=>!online.value&&connectionFailed.value);
 const captureNeedsAttention=computed(()=>online.value&&!active.value&&(attentionDevice.value||readinessSummary.value||(task.value&&!status.value?.preflight?.ok)||uiState.value==='playback'));
-const dockLabel=computed(()=>!online.value?t('连接中，录制状态待确认'):stateLabel(uiState.value));
+const dockLabel=computed(()=>!online.value?t('连接中，录制状态待确认'):uiState.value==='saved'?saveLabel.value:stateLabel(uiState.value));
 const head=computed(()=>devices.value.find(d=>d.role==='head'));
 const title=computed(()=>t(page.value==='capture'?'采集':page.value==='history'?'记录':route.value==='settings/language'?'语言':route.value==='settings/diagnostics'?'诊断':'设备'));
 const calibration=computed(()=>{
@@ -254,7 +255,7 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <p v-if="page==='capture'&&nvmeStorage?.free_bytes!=null" class="section-description">{{t('Jetson NVMe 可用 {0}',size(nvmeStorage.free_bytes))}}</p>
 </div>
 <div v-show="page==='capture'">
-<section v-if="savedTake" class="card save-result"><strong role="status">Take {{savedTake.take_id}} · {{t('保存完成')}}</strong><a class="route-link secondary compact" :href="`#history/${savedTake.task_id}/${savedTake.take_id}`" @click="navigate(`history/${savedTake.task_id}/${savedTake.take_id}`,$event)">{{t('查看记录')}}</a></section>
+<section v-if="savedTake" class="card save-result"><strong role="status">Take {{savedTake.take_id}} · {{saveLabel}}</strong><a class="route-link secondary compact" :href="`#history/${savedTake.task_id}/${savedTake.take_id}`" @click="navigate(`history/${savedTake.task_id}/${savedTake.take_id}`,$event)">{{t('查看记录')}}</a></section>
 <CameraPreview v-show="route!=='capture/trajectory'" :preview="status?.preview||{}" :online="online" :recording="active" :active="page==='capture'&&route!=='capture/trajectory'&&visible&&status?.state!=='playback'" @notify="previewError=$event" @recovered="previewError=''"/>
 <TrajectoryPanel v-if="route==='capture/trajectory'"/>
 <section class="card calibration-card"><div class="section-title"><h2>{{t('校准与定位')}}</h2><button id="calibrate" class="secondary compact" :disabled="!online||!mapping||pending||['starting','saving','playback'].includes(status?.state)||!health[head?.name]?.ready" @click="calibrate">{{t('重新校准')}}</button></div>

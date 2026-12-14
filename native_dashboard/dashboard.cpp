@@ -162,6 +162,43 @@ void Dashboard::request(const QString &path, const QJsonObject *body, std::funct
         reply->deleteLater();
     });
 }
+void Dashboard::updateRecording(const QJsonObject &status) {
+    const auto merge = status["merge_state"].toString();
+    const auto previous = m_state.value("mergeState").toString();
+    const bool changed = merge != previous || m_state.value("output").toString() != status["output_path"].toString();
+    const bool saving = merge == "merging" || merge == "finalizing";
+    m_state["recording"] = status["recording"].toBool();
+    m_state["output"] = status["output_path"].toString();
+    m_state["recordingMode"] = status["recording_mode"].toString();
+    m_state["distributed"] = status["distributed"].toObject().toVariantMap();
+    m_state["mergeState"] = merge;
+    m_state["recordingBusy"] = saving || status["operation_in_progress"].toBool()
+        || m_pending.contains("/api/recording/start") || m_pending.contains("/api/recording/stop");
+    if (merge == "error") {
+        auto error = status["merge_error"].toString();
+        if (error.isEmpty()) error = "Could not save the recording.";
+        const auto staging = status["staging_path"].toString();
+        if (!staging.isEmpty())
+            error += " · Staging: " + staging;
+        else if (!status["output_path"].toString().isEmpty())
+            error += " · Target: " + status["output_path"].toString();
+        m_state["captureError"] = error;
+        m_message = error;
+    } else {
+        if (previous == "error") {
+            if (m_message == m_state.value("captureError").toString()) m_message.clear();
+            m_state["captureError"] = "";
+        }
+        if (changed && saving)
+            m_message = "Saving…";
+        if (changed && merge == "saved")
+            m_message = "Saved on both devices. Merge in Recordings.";
+        if (changed && merge == "done") {
+            m_message = "Recording saved";
+            refreshBags();
+        }
+    }
+}
 void Dashboard::poll() {
     updateLocalization();
     fetch("/api/cameras", [this](QJsonObject data) {
@@ -211,13 +248,10 @@ void Dashboard::poll() {
         m_nativeVioFresh = vioFresh;
         updateLocalization();
     });
-    fetch("/api/recording/status", [this](QJsonObject d) {
+    fetch("/api/recording/status", [this, generation = m_captureGeneration](QJsonObject d) {
+        if (generation != m_captureGeneration) return;
         const auto previous = m_state;
-        m_state["recording"] = d["recording"].toBool();
-        m_state["output"] = d["output_path"].toString();
-        m_state["recordingMode"] = d["recording_mode"].toString();
-        m_state["distributed"] = d["distributed"].toObject().toVariantMap();
-        m_state["recordingBusy"] = d["operation_in_progress"].toBool() || d["merge_state"].toString() == "merging" || d["merge_state"].toString() == "finalizing" || m_pending.contains("/api/recording/start") || m_pending.contains("/api/recording/stop");
+        updateRecording(d);
         m_state["task"] = d["task_status"].toObject().toVariantMap();
         m_state["take"] = d["current_take"].toObject().toVariantMap();
         if (m_state != previous)
@@ -694,8 +728,10 @@ void Dashboard::command(const QString &action, const QString &value, const QVari
             m_state["task"] = d.toVariantMap();
             m_state["captureError"] = "";
         }
-        if (action == "stop")
-            refreshBags();
+        if (action == "stop" || action == "record") {
+            ++m_captureGeneration;
+            updateRecording(d);
+        }
         if (action == "clear" || action == "reset") {
             clearTraces();
             if (action == "reset")

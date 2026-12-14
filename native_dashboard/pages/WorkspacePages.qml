@@ -8,6 +8,9 @@ Item {
     property var cacheStats: ({})
     property var lastSwitch: ({})
     property real switchStarted: 0
+    property bool lastRecording: false
+    property string lastTaskState: ""
+    property string lastMergeState: ""
     signal openSpatial(string bag)
     property var definitions: [{
             "key": "sessions",
@@ -149,6 +152,29 @@ Item {
         running: pages.visible
         repeat: true
         onTriggered: pages.poll()
+    }
+    Connections {
+        target: dashboard
+        function onStateChanged() {
+            var recording = !!dashboard.state.recording;
+            var task = JSON.stringify(dashboard.state.task || {});
+            var merge = dashboard.state.mergeState || "";
+            var published = merge === "done" && pages.lastMergeState !== merge;
+            if (recording !== pages.lastRecording || task !== pages.lastTaskState || published) {
+                if (recording !== pages.lastRecording)
+                    workspace.invalidate();
+                else {
+                    workspace.invalidate("tasks");
+                    workspace.invalidate("sessions");
+                    if (published) workspace.invalidate("bags");
+                }
+                if (pages.page === "sessions" || (published && pages.page === "bags"))
+                    pages.refresh(false);
+            }
+            pages.lastRecording = recording;
+            pages.lastTaskState = task;
+            pages.lastMergeState = merge;
+        }
     }
     Connections {
         target: workspace

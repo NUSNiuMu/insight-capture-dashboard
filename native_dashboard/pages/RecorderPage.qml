@@ -95,7 +95,7 @@ PageFrame {
                 objectName: "recording-stop"
                 tone: "danger"
                 text: "Stop"
-                enabled: !!page.status.recording && !workspace.busy.action && !dashboard.state.captureAction
+                enabled: !!page.status.recording && !page.finalizing && !page.status.operation_in_progress && !workspace.busy.action && !dashboard.state.captureAction
                 onClicked: shell.mutate("/api/recording/stop", {
                         "output_path": page.status.output_path || "",
                         "recording_mode": page.status.recording_mode || ""
@@ -168,11 +168,11 @@ PageFrame {
         RowLayout {
             Layout.fillWidth: true
             Ui.Badge {
-                text: page.status.recording ? "Recording" : page.finalizing ? "Saving" : page.status.merge_state === "error" ? "Save failed" : "Idle"
-                tone: page.status.recording ? "success" : page.status.merge_state === "error" ? "danger" : page.finalizing ? "accent" : "neutral"
+                text: page.finalizing ? "Saving" : page.status.recording ? "Recording" : page.status.merge_state === "error" ? "Save failed" : "Idle"
+                tone: page.finalizing ? "accent" : page.status.recording ? "success" : page.status.merge_state === "error" ? "danger" : "neutral"
             }
             Label {
-                text: page.status.recording ? (page.distributed.enabled ? "Recording to Ego SD and Jetson" : "Recording selected topics") : page.finalizing ? "Saving or merging…" : page.status.merge_state === "saved" ? "Saved. Ready for the next take. Merge in Recordings." : page.status.merge_state === "done" ? "Recording saved" + ((page.status.merge_timings || {}).total_sec !== undefined ? " · Elapsed " + Number(page.status.merge_timings.total_sec).toFixed(1) + " s" : "") : "Ready to record"
+                text: page.finalizing ? "Saving or merging…" : page.status.recording ? (page.distributed.enabled ? "Recording to Ego SD and Jetson" : "Recording selected topics") : page.status.merge_state === "saved" ? "Saved. Ready for the next take. Merge in Recordings." : page.status.merge_state === "done" ? "Recording saved" + ((page.status.merge_timings || {}).total_sec !== undefined ? " · Elapsed " + Number(page.status.merge_timings.total_sec).toFixed(1) + " s" : "") : page.status.merge_state === "error" ? "Check the save error below." : "Ready to record"
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 color: Ui.Theme.secondary
@@ -189,7 +189,7 @@ PageFrame {
             font.pixelSize: 13
         }
         Label {
-            text: Ui.Texts.value(page.status.merge_error)
+            text: Ui.Texts.value(page.status.merge_error) + (page.status.merge_state === "error" && page.status.staging_path ? " · Staging: " + page.status.staging_path : "")
             visible: text.length > 0
             textFormat: Text.PlainText
             Layout.fillWidth: true

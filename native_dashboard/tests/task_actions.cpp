@@ -44,6 +44,8 @@ int main(int argc, char **argv) {
     const QString fixtureOutput = "/bags/recording_a";
     QString fixtureMode = "vio_calibration";
     bool fixtureOperationBusy = false;
+    QString stopResult, mergeState = "idle";
+    const QString staging = "/bags/_staging/recording_a";
     QString fixtureTaskId = "task_a";
     const qint64 fixtureTakeId = 1;
     QObject::connect(&server, &QTcpServer::newConnection, &app, [&] {
@@ -69,8 +71,18 @@ int main(int argc, char **argv) {
                     requestPaths.append(QString::fromUtf8(path));
                     data = {{"message", path == "/api/takes/current/reject" ? reviewMessage : message}};
                     status = 409;
+                    if (path == "/api/recording/stop" && !stopResult.isEmpty()) {
+                        status = 200;
+                        mergeState = stopResult;
+                        fixtureRecording = mergeState == "finalizing";
+                        data = {{"recording", fixtureRecording}, {"merge_state", mergeState},
+                            {"output_path", fixtureOutput}, {"recording_mode", fixtureMode},
+                            {"staging_path", staging}, {"merge_error", mergeState == "error" ? "MCAP incomplete" : ""}};
+                    }
                 } else if (path == "/api/recording/status") {
-                    data = {{"recording", fixtureRecording}, {"merge_state", "idle"},
+                    data = {{"recording", fixtureRecording}, {"merge_state", mergeState},
+                        {"merge_error", mergeState == "error" ? "Save failed on poll" : ""},
+                        {"staging_path", staging},
                         {"output_path", fixtureOutput}, {"recording_mode", fixtureMode},
                         {"operation_in_progress", fixtureOperationBusy},
                         {"task_status", QJsonObject{{"active", true},
@@ -79,7 +91,7 @@ int main(int argc, char **argv) {
                 } else if (path == "/api/recording/topics") {
                     data = {{"topics", QJsonArray{"/camera"}}, {"default_selected_topics", QJsonArray{"/camera"}}};
                 } else if (path == "/api/tasks") {
-                    data = {{"active_task_id", "task_a"},
+                    data = {{"active_task_id", fixtureTaskId},
                         {"tasks", QJsonArray{QJsonObject{{"task_id", "task_a"}, {"name", "Task A"}},
                             QJsonObject{{"task_id", "task_b"}, {"name", "Task B"}}}}};
                 }
@@ -233,6 +245,38 @@ int main(int argc, char **argv) {
     dashboard.command("reset");
     const bool transitionResetBlocked = !dashboard.property("canResetMapping").toBool() &&
         requests.size() == beforeBusyReset && dashboard.message() == "Wait for the capture operation to finish.";
+    fixtureOperationBusy = false;
+    if (!waitFor([&] { return !dashboard.state().value("recordingBusy").toBool(); })) return 43;
+    // The HTTP stop result arrives before the next poll. Both must surface
+    // the save error even when the transport returned HTTP 200.
+    bool immediateError = false;
+    QObject::connect(&dashboard, &Dashboard::stateChanged, &app, [&] {
+        const auto error = dashboard.state().value("captureError").toString();
+        if (error.contains("MCAP incomplete") && error.contains(staging) && dashboard.message() == error)
+            immediateError = true;
+    });
+    stopResult = "error";
+    dashboard.command("stop");
+    if (!waitFor([&] { return immediateError && dashboard.message().contains("Save failed on poll"); })) return 44;
+    fixtureRecording = true;
+    mergeState = "idle";
+    if (!waitFor([&] { return dashboard.state().value("recording").toBool()
+            && dashboard.state().value("captureError").toString().isEmpty(); })) return 45;
+    stopResult = "finalizing";
+    dashboard.command("stop");
+    if (!waitFor([&] { return dashboard.state().value("mergeState") == "finalizing"
+            && dashboard.state().value("recordingBusy").toBool()
+            && workspace.data().value("recording").toMap().value("merge_state") == "finalizing"
+            && !stopButton->property("enabled").toBool(); })) return 46;
+    fixtureRecording = false;
+    mergeState = "error";
+    if (!waitFor([&] { return dashboard.state().value("captureError").toString().contains("Save failed on poll")
+            && !dashboard.state().value("recordingBusy").toBool(); })) return 47;
+    root->setProperty("page", "sessions");
+    auto selectedTask = [&] { return workspace.data().value("tasks").toMap().value("active_task_id").toString(); };
+    if (!waitFor([&] { return selectedTask() == "task_b"; })) return 48;
+    fixtureTaskId = "task_a";
+    if (!waitFor([&] { return selectedTask() == "task_a"; })) return 49;
     dashboard.shutdown();
     QJsonObject result{{"direct_body", direct}, {"dialog_body_after_task_change", confirmed},
         {"direct_task_bound", directBody}, {"dialog_task_bound", dialogBody},

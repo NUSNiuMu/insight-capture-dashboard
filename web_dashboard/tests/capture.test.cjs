@@ -19,6 +19,7 @@ buildSync({ stdin: { contents: `
   import { renderToString } from 'vue/server-renderer';
   import { useCapture, takeDuration, takeDisplayState, deviceStage, deviceHint } from './src/mobile/useCapture.js';
   export { takeDuration, takeDisplayState, deviceStage, deviceHint };
+  export { savedCapture, needsClockRecovery } from './src/mobile/useCapture.js';
   export async function capture() {
     let result;
     await renderToString(createSSRApp({setup(){result=useCapture();return ()=>null;}}));
@@ -33,7 +34,7 @@ buildSync({ stdin: { contents: `
     return {value:result,unmount:()=>app.unmount()};
   }`, resolveDir: path.resolve(__dirname, '..') },
   bundle: true, platform: 'node', format: 'cjs', outfile });
-const { capture, liveCapture, nextTick, takeDuration, takeDisplayState, deviceStage, deviceHint } = require(outfile);
+const { capture, liveCapture, nextTick, takeDuration, takeDisplayState, deviceStage, deviceHint, savedCapture, needsClockRecovery } = require(outfile);
 rmSync(temp, { recursive: true });
 const snapshot = (state='idle', task='qa', output='/take/1') => ({
   state, output_path: output, task_status: { task: { task_id: task } },
@@ -95,6 +96,60 @@ async function harness(initial=snapshot(),keepSession=false) {
   value.online.value=true;value.status.value=initial;
   return value;
 }
+
+test('a stalled task list cannot lock Stop after a confirmed Start', async()=>{
+  const c=await harness(),posts=[];
+  let command,release;
+  const stalled=new Promise(resolve=>{release=resolve;});
+  global.fetch=async(url,options)=>{
+    if(url==='/api/tasks')return stalled;
+    if(options.method==='POST'){
+      posts.push(url);
+      command={...JSON.parse(options.body),action:url.split('/').pop()};
+      return response({...command,state:'running'},202);
+    }
+    return response({...snapshot(command.action==='start'?'recording':'saved'),
+      recording_mode:'capture',operation:{...command,state:'complete'}});
+  };
+  try{
+    const start=c.record('start');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(c.status.value.state,'recording');
+    assert.equal(c.pending.value,false);
+    assert.equal(c.recordPending.value,null);
+    assert.equal(await start,true);
+    const stop=c.record('stop');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(posts,['/api/mobile/start','/api/mobile/stop']);
+    assert.equal(c.pending.value,false);
+    assert.equal(await stop,true);
+  }finally{release(response({tasks:[]}));}
+});
+
+test('only the current recording gets its local or distributed save result',()=>{
+  const status={...snapshot('saved'),current_take:{bag_path:'/take/1',state:'saved'}};
+  assert.equal(savedCapture(status).state,'saved');
+  status.current_take.state='complete';
+  assert.equal(savedCapture(status).state,'complete');
+  assert.equal(savedCapture({...status,output_path:'/take/2'}),null);
+  assert.equal(savedCapture({...status,state:'saving'}),null);
+  status.current_take.state='finalizing';
+  assert.equal(savedCapture(status),null);
+});
+
+test('only a visible recovery choice permits camera restarts, including invalid image clocks', async()=>{
+  const status={...snapshot(),preflight:{clocks:{ok:true},image_clocks:{devices:{wrist:{state:'ready'}}}}};
+  const c=await harness(status),bodies=[];
+  global.fetch=async(url,options)=>{
+    if(options.method==='POST'){bodies.push(JSON.parse(options.body));return response({state:'synced'});}
+    return response(status);
+  };
+  await c.synchronizeTime(needsClockRecovery(status));
+  status.preflight.image_clocks.devices.wrist.state='invalid';
+  await c.synchronizeTime(needsClockRecovery(status));
+  assert.deepEqual(bodies,[{resync_cameras:true,recover_cameras:false},{resync_cameras:true,recover_cameras:true}]);
+  assert.equal(needsClockRecovery({distributed:{clock:{ok:false}},camera_time_sync:{state:'needs_recovery'}}),true);
+});
 
 test('an acknowledged task change remains successful when task-list refresh disconnects', async()=>{
   const c=await harness();

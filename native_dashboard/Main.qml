@@ -17,24 +17,12 @@ ApplicationWindow {
     property string currentPage: "spatial"
     property real pageSwitchStartedAt: 0
     property real pageFirstFrameAt: 0
-    property bool lastRecording: false
     property bool taskActive: !!(dashboard.state.task || {}).active
     property string captureAction: dashboard.state.captureAction || ""
     property bool captureLocked: !!dashboard.state.recording || !!dashboard.state.recordingBusy || captureAction.length > 0
-    property string lastTaskState: ""
     onCurrentPageChanged: {
         pageSwitchStartedAt=Date.now();pageFirstFrameAt=0
         dashboard.setSpatialActive(currentPage==="spatial")
-    }
-    Connections {
-        target: dashboard
-        function onStateChanged() {
-            var recording=!!dashboard.state.recording
-            var task=JSON.stringify(dashboard.state.task || {})
-            if(recording!==root.lastRecording)workspace.invalidate()
-            else if(task!==root.lastTaskState){workspace.invalidate("tasks");workspace.invalidate("sessions")}
-            root.lastRecording=recording;root.lastTaskState=task
-        }
     }
     property bool spatialActive: currentPage === "spatial"
     property string selectedWristPreview: ""
@@ -449,7 +437,7 @@ ApplicationWindow {
                     Ui.Button { id: activateButton; text: "Use task"; highlighted: !root.taskActive; enabled: task.count>0&&!dashboard.state.recording&&!dashboard.playback&&!dashboard.state.recordingBusy&&!root.captureAction; onClicked: dashboard.command("task",task.currentValue) }
                     Ui.Button { text: "End task"; enabled: !root.captureLocked && root.taskActive; onClicked: dashboard.command("endTask") }
                     Rectangle { width: 1; height: 25; color: "#ddd1b9" }
-                    Ui.Button { id: recordButton; tone: dashboard.state.recording ? "danger" : "primary"; text: root.captureAction === "starting" ? "Starting…" : root.captureAction === "stopping" ? "Stopping…" : dashboard.state.recording ? "Stop" : dashboard.state.recordingBusy ? "Saving…" : !root.taskActive ? "Select a task" : "Record"; highlighted: true; enabled: (dashboard.state.recording||dashboard.connected&&root.taskActive)&&!dashboard.playback&&!dashboard.state.recordingBusy&&!root.captureAction; onClicked: dashboard.command(dashboard.state.recording?"stop":"record") }
+                    Ui.Button { id: recordButton; tone: dashboard.state.recording ? "danger" : "primary"; text: root.captureAction === "starting" ? "Starting…" : root.captureAction === "stopping" ? "Stopping…" : dashboard.state.recordingBusy ? "Saving…" : dashboard.state.recording ? "Stop" : !root.taskActive ? "Select a task" : "Record"; highlighted: true; enabled: (dashboard.state.recording||dashboard.connected&&root.taskActive)&&!dashboard.playback&&!dashboard.state.recordingBusy&&!root.captureAction; onClicked: dashboard.command(dashboard.state.recording?"stop":"record") }
                     Ui.Button { text: "Reject last take"; tone: "danger"; enabled: !dashboard.state.recording && !!((dashboard.state.take || {}).take_id); onClicked: root.confirm("reject","operator_rejected","Reject the last take?") }
                     Item { Layout.fillWidth: true }
                     Ui.Button { id: checkButton; text: "Check"; onClicked: dashboard.command("check") }
@@ -465,7 +453,7 @@ ApplicationWindow {
                     Label { text: dashboard.playback ? root.playTime.toFixed(1)+" / "+dashboard.duration.toFixed(1)+" s" : Ui.Texts.value(dashboard.state.playbackState || "idle"); color: "#84775f" }
                     Ui.Button { id: liveButton; text: "Live"; enabled: dashboard.playback || dashboard.playbackBusy || ["preparing", "playing"].indexOf(dashboard.state.playbackState) >= 0; onClicked: { root.playPaused=false;dashboard.command("live") } }
                 }
-                Label { text: root.captureAction === "starting" ? "Checking devices and clocks…" : root.captureAction === "stopping" ? "Stopping recording…" : dashboard.state.recording ? "● Recording  " + ((dashboard.state.distributed || {}).enabled ? "Ego SD + Jetson · " : "") + (dashboard.state.output || "") : dashboard.state.recordingBusy ? "Saving…" : Ui.Texts.value(dashboard.message); Layout.fillWidth: true; elide: Text.ElideRight; color: dashboard.state.recording ? "#bf604d" : "#84775f" }
+                Label { text: root.captureAction === "starting" ? "Checking devices and clocks…" : root.captureAction === "stopping" ? "Stopping recording…" : dashboard.state.recordingBusy ? "Saving…" : dashboard.state.recording ? "● Recording  " + ((dashboard.state.distributed || {}).enabled ? "Ego SD + Jetson · " : "") + (dashboard.state.output || "") : Ui.Texts.value(dashboard.message); Layout.fillWidth: true; elide: Text.ElideRight; color: dashboard.state.recording ? "#bf604d" : "#84775f" }
             }
         }
     }

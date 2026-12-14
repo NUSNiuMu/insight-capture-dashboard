@@ -12,7 +12,7 @@ PageFrame {
     property bool running: ["running", "stopping"].indexOf(status.state) >= 0 || !!workspace.busy.action
     property string loadedRun: ""
     property string requestedRun: ""
-    property string failedRun: ""
+    property string lastCompletedRun: ""
     heading: "Optimize"
     description: "Compare VIO with reconstructed trajectories."
     function loadInputs() {
@@ -22,7 +22,6 @@ PageFrame {
         if (!name)
             return;
         requestedRun = name;
-        failedRun = "";
         workspace.request("trajectories", "/api/optimization/trajectories?run_name=" + encodeURIComponent(name));
     }
     Ui.Section {
@@ -198,14 +197,16 @@ PageFrame {
                 if (success && workspace.data.trajectories.run_name === page.requestedRun) {
                     page.trajectory = workspace.data.trajectories;
                     page.loadedRun = page.requestedRun;
-                } else {
-                    page.failedRun = page.requestedRun;
                 }
                 page.requestedRun = "";
             }
-            if (key === "optimization" && success && page.status.state === "done" && page.status.run_name && page.status.run_name !== page.loadedRun && page.status.run_name !== page.requestedRun && page.status.run_name !== page.failedRun) {
-                page.load(page.status.run_name);
-                workspace.request("runs", "/api/optimization/runs");
+            if (key === "optimization" && success) {
+                var completed = page.status.state === "done" ? page.status.run_name || "" : "";
+                if (completed && completed !== page.lastCompletedRun) {
+                    if (!page.requestedRun) page.load(completed);
+                    workspace.request("runs", "/api/optimization/runs");
+                }
+                page.lastCompletedRun = completed;
             }
         }
     }

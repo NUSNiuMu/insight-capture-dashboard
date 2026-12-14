@@ -132,6 +132,7 @@ class Dashboard : public QObject {
     void post(const QString &path, const QJsonObject &body, std::function<void(QJsonObject)> done = {});
     void request(const QString &path, const QJsonObject *body, std::function<void(QJsonObject)> done);
     void poll();
+    void updateRecording(const QJsonObject &status);
     void updateLocalization();
     static QVariantMap localizationSummary(const QVariantMap &status, bool vioFresh, bool head);
     void refreshBags();
@@ -166,4 +167,5 @@ class Dashboard : public QObject {
     qint64 m_lastCameraUpdate = -1, m_lastMappingUpdate = -1;
     int m_pollCount = 0;
     quint64 m_playbackGeneration = 0;
+    quint64 m_captureGeneration = 0;
 };

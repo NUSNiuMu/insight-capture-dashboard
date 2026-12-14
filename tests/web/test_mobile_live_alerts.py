@@ -38,6 +38,30 @@ def capture(tmp_path, monkeypatch):
         monitor=ActiveQcMonitor(node, manager, store), manager=manager)
 
 
+@pytest.mark.parametrize("merge_state,expected", [("saved", "saved"), ("done", "complete")])
+def test_failed_phone_command_does_not_override_later_desktop_take(capture, merge_state, expected):
+    capture.route._operation = {"command_id": "previous", "task_id": "qa", "action": "start",
+                                "output_path": "/older/take", "state": "error", "error": "Camera unavailable"}
+    assert capture.route._snapshot()["operation"] is None
+    capture.state.update(recording=False, merge_state=merge_state)
+    capture.store.complete_current(capture.state)
+    result = capture.route._snapshot()
+    assert result["state"] == "saved"
+    assert result["current_take"]["state"] == expected
+    assert result["current_take"]["bag_path"] == result["output_path"]
+    assert result["operation"] is None
+
+
+def test_failed_phone_stop_is_visible_until_a_successful_retry(capture):
+    capture.route._operation = {"command_id": "stop", "action": "stop", "state": "error",
+                                "output_path": capture.state["output_path"], "error": "Busy"}
+    assert capture.route._snapshot()["operation"]["error"] == "Busy"
+    capture.state.update(recording=False, merge_state="done")
+    result = capture.route._snapshot()
+    assert result["state"] == "saved"
+    assert result["operation"] is None
+
+
 def test_sustained_low_disk_reaches_phone_and_resolution_keeps_history(capture, monkeypatch):
     free = 1024**3
     now = 100.0
