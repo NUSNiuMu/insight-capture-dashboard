@@ -65,12 +65,19 @@ def stream(source, role, publishers, stop, *, attachment=None, on_frame=None):
                         raise RuntimeError(f"{node}: UQ2168 changed while opening")
                 verify_attachment = False
             if kind == 1:
+                # Phone sync may step CLOCK_REALTIME after the reader opened.
+                # Keep the original mapping through ordinary scheduling jitter.
+                received_ns = time.monotonic_ns()
+                current_offset = time.time_ns() - received_ns
+                if abs(current_offset - offset_ns) > 1_000_000_000:
+                    # Resample to avoid treating a descheduled reader as a step.
+                    offset_ns = time.time_ns() - time.monotonic_ns()
                 utc_ns = mono + offset_ns
                 image = CompressedImage(format="jpeg", data=array("B", payload))
                 image.header.frame_id = f"uvc_{role}_optical"
                 image.header.stamp.sec, image.header.stamp.nanosec = divmod(utc_ns, 10**9)
                 publishers["image"].publish(image)
-                publishers["frame_timing"].publish(UInt64MultiArray(data=[aux, mono, time.monotonic_ns(), utc_ns]))
+                publishers["frame_timing"].publish(UInt64MultiArray(data=[aux, mono, received_ns, utc_ns]))
                 if on_frame is not None:
                     on_frame(image)
             else:

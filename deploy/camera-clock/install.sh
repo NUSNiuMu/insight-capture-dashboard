@@ -7,12 +7,22 @@ if pgrep -x insight_full >/dev/null || pgrep -f '^/userdata/install/lib/insight_
     exit 1
 fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+dpkg-deb -x "$here/vendor/chrony_4.2-2ubuntu2_arm64.deb" "$stage"
+for binary in "$stage/usr/sbin/chronyd" "$stage/usr/bin/chronyc"; do
+    [[ -x "$binary" ]] || { echo "Missing executable: ${binary##*/}" >&2; exit 1; }
+    if ! libraries=$(LC_ALL=C ldd "$binary" 2>&1) || [[ "$libraries" == *"not found"* ]]; then
+        printf 'Cannot run %s. Check the camera system libraries.\n%s\n' "${binary##*/}" "$libraries" >&2
+        exit 1
+    fi
+done
 python3 "$here/usb_network.py" --apply
 python3 "$here/usb_network.py" --dhcp-only --apply
 root=/opt/insight-capture-clock
 mkdir -p "$root" /run/insight-capture-clock
-dpkg-deb -x "$here/vendor/chrony_4.2-2ubuntu2_arm64.deb" "$root"
-! ldd "$root/usr/sbin/chronyd" | grep 'not found'
+# An earlier adapter may still be running its own chronyd during a reinstall.
+cp -a --remove-destination "$stage"/* "$root/"
 # One clock owner; retire the old field verification daemon and OS clock clients.
 for unit in insight-clock-verify chrony ntp systemd-timesyncd; do
     if systemctl cat "$unit.service" >/dev/null 2>&1; then

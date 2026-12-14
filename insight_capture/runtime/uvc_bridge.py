@@ -117,7 +117,10 @@ def mapping_frames(node, config, role, device, devices, publishers):
             sent_info = True
         if info.k[0] <= 0:
             return
-        due, next_image = select_timestamp(stamp.sec * 10**9 + stamp.nanosec, next_image, 4.)
+        stamp_ns = stamp.sec * 10**9 + stamp.nanosec
+        if stamp_ns < next_image - 1_000_000_000:
+            next_image = 0  # A backwards phone clock step starts a new UTC timeline.
+        due, next_image = select_timestamp(stamp_ns, next_image, 4.)
         if due:
             header = Header(stamp=stamp, frame_id=info.header.frame_id)
             publishers[1].publish(CompressedImage(header=header, format=message.format, data=message.data))

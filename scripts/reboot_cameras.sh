@@ -93,6 +93,12 @@ discover_devices() {
     python3 "${ROOT_DIR}/insight_capture/runtime/discovery.py" --urls
 }
 
+cd "$ROOT_DIR"
+source "$ROOT_DIR/deploy/device_services.sh"
+lock_capture_changes
+load_dashboard_port
+require_capture_idle
+
 EXPECTED_COUNT="$(expected_camera_count)"
 if (( EXPECTED_COUNT > 0 )); then
     log "Discovering cameras on camera USB links (expecting ${EXPECTED_COUNT} per config/cameras.json)..."
@@ -208,7 +214,7 @@ if [[ "${sync_phase}" == "1" ]]; then
         log "Dashboard restarted; waiting for its API..."
         dashboard_ready=false
         for _ in $(seq 1 30); do
-            if curl -sf --max-time 2 http://127.0.0.1:8765/healthz >/dev/null; then
+            if curl -sf --max-time 2 "http://127.0.0.1:$PORT/healthz" >/dev/null; then
                 dashboard_ready=true
                 break
             fi
@@ -223,7 +229,7 @@ if [[ "${sync_phase}" == "1" ]]; then
         exit 1
     fi
 
-    sync_args=()
+    sync_args=(--recording-status-url "http://127.0.0.1:$PORT/api/recording/status")
     if [[ -n "${INSIGHT_CAMERA_SSH_IDENTITY:-}" ]]; then
         sync_args+=(--identity-file "${INSIGHT_CAMERA_SSH_IDENTITY}")
     fi

@@ -14,12 +14,20 @@ ready() {
         systemctl is-active --quiet "insight-capture-$unit.service" ||
             { echo "服务 insight-capture-$unit 尚未就绪"; return 1; }
     done
+    # Local requests bypass PREROUTING. Verify the phone's port-80 path
+    # separately from the HTTP handlers behind it.
+    iptables -w 5 -t nat -C PREROUTING -j INSIGHT_CAPTURE_HTTP &&
+        iptables -w 5 -t nat -C INSIGHT_CAPTURE_HTTP -i capture_ap -p tcp --dport 80 -j REDIRECT --to-ports "${DASHBOARD_PORT:-8765}" ||
+        { echo '采集热点的 HTTP 入口未转发到当前采集页面端口'; return 1; }
     python3 - "${DASHBOARD_PORT:-8765}" <<'PY' || { echo '热点已启动，但采集页面尚未返回 HTTP 200'; return 1; }
 import sys
 from urllib.request import ProxyHandler, build_opener
 try:
-    with build_opener(ProxyHandler({})).open(f"http://10.77.0.1:{int(sys.argv[1])}/mobile", timeout=4) as response:
-        raise SystemExit(response.status != 200)
+    opener = build_opener(ProxyHandler({}))
+    for path in ("/", "/mobile"):
+        with opener.open(f"http://10.77.0.1:{int(sys.argv[1])}{path}", timeout=4) as response:
+            if response.status != 200:
+                raise SystemExit(1)
 except OSError:
     raise SystemExit(1)
 PY

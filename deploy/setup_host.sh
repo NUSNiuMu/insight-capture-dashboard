@@ -49,9 +49,12 @@ if ! grep -qs "libgstnvjpeg" /etc/nvidia-container-runtime/host-files-for-contai
 fi
 
 # Shared host tuning is also bundled for customer deployments.
-"${SCRIPT_DIR}/host_setup.sh"
-sudo bash "${SCRIPT_DIR}/install_camera_discovery.sh"
-sudo DASHBOARD_PORT="${DASHBOARD_PORT:-8765}" bash "${SCRIPT_DIR}/install_camera_profiles.sh"
+cd "$ROOT_DIR"
+source "$SCRIPT_DIR/device_services.sh"
+load_dashboard_port
+DASHBOARD_PORT="$PORT" "${SCRIPT_DIR}/host_setup.sh"
+sudo DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/install_camera_discovery.sh"
+sudo DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/install_camera_profiles.sh"
 
 # ── 4. build the dashboard image ────────────────────────────────────────────
 "${ROOT_DIR}/native_dashboard/build.sh"

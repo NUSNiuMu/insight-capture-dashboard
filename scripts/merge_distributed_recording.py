@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -10,7 +11,7 @@ from urllib.request import Request, urlopen
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8765")
+    parser.add_argument("--base-url", default=f"http://127.0.0.1:{os.environ.get('DASHBOARD_PORT') or 8765}")
     args = parser.parse_args()
     session = json.loads(args.session.read_text())
     request = Request(args.base_url.rstrip("/") + "/api/postprocessing/merge",

@@ -3,7 +3,6 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PORT="${DASHBOARD_PORT:-8765}"
 log() { echo "$*"; }
 source "${SCRIPT_DIR}/device_services.sh"
 logs_mode=false
@@ -14,6 +13,8 @@ elif (( $# != 0 )); then
     exit 1
 fi
 cd "${ROOT_DIR}"
+lock_capture_changes
+load_dashboard_port
 read_capture_state
 if [[ "${capture_busy}" == true ]]; then
     log "Capture is active; keeping the running services."
@@ -25,6 +26,7 @@ else
     fi
 fi
 wait_for_backend_health
+exec {capture_lock_fd}<&-
 host_ip="${DASHBOARD_ADVERTISE_HOST:-<Jetson-IP>}"
 printf 'Phone: http://%s:%s/mobile\nDesktop: ./native_dashboard/run.sh\n' "${host_ip}" "${PORT}"
 if [[ "${logs_mode}" == true ]]; then

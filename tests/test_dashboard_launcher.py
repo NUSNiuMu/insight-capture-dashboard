@@ -30,6 +30,10 @@ class DashboardLauncherStorageTests(unittest.TestCase):
         docker = self.bin_dir / "docker"
         docker.write_text(
             """#!/usr/bin/env bash
+if [[ "$*" == "compose config --format json" ]]; then
+    echo '{"services":{"insight-dashboard":{}}}'
+    exit 0
+fi
 if [[ "$*" == "compose config --environment" ]]; then
     printf 'INSIGHT_ROSBAG_HOST_DIR=%s\n' "${TEST_CONFIGURED_SOURCE}"
     printf 'INSIGHT_ROSBAG_REQUIRED_SOURCE=%s\n' "${TEST_REQUIRED_SOURCE}"
@@ -83,6 +87,20 @@ exit 74
         )
         self.assertIn("starting with NVMe fallback", result.stdout)
         self.assertFalse(configured.exists())
+
+    def test_uuid_alias_matches_findmnt_device(self):
+        configured = self.test_root / "usb"
+        configured.mkdir()
+        device = self.test_root / "device"
+        device.touch()
+        alias = self.test_root / "uuid"
+        alias.symlink_to(device)
+        findmnt = self.bin_dir / "findmnt"
+        findmnt.write_text(f'#!/bin/bash\necho "{device}[/rosbags]"\n')
+        findmnt.chmod(0o755)
+        result = self.run_launcher(configured, alias)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(self.capture_path.read_text().strip(), str(configured))
 
     def test_available_required_device_keeps_usb_bind(self) -> None:
         configured = self.test_root / "usb" / "rosbags"

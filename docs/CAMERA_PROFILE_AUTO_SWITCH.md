@@ -59,7 +59,7 @@ UQ2168 原生采集器协商 `1920×1200 MJPEG @ 90 fps`。按常规方式在手
 
 每只腕的 `/uvc_{left,right}/camera/` 下有以下数据。
 
-- `image_raw/compressed` 为相机原始 JPEG。图像 Header 时间来自 V4L2 单调时钟和采集进程启动时测得的 UTC 偏移。
+- `image_raw/compressed` 为相机原始 JPEG。图像 Header 时间由 V4L2 单调时钟换算为 UTC。手机在空闲时调整 Jetson 系统时间后，图像 Header 和帧时序会一起更新 UTC 偏移。
 - `frame_timing` 依次保存 V4L2 帧序号、驱动单调时刻、收到图像时的 Jetson 单调时刻、图像 Header UTC，时间单位均为纳秒。
 - `imu_raw` 前两个小端 `uint64` 是 USB 请求开始、结束的 Jetson 单调纳秒，后接 128 字节原始 IMU 响应。设备采样时刻和 USB 请求时刻要分别解释。
 - `uvc_metadata` 沿用同一封装，两个数依次为缓冲序号和读取时刻，后接驱动送出的原始载荷。

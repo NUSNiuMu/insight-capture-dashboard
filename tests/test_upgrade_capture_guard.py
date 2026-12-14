@@ -90,7 +90,13 @@ if a[:1]==['cp'] and a[1].startswith('qa-runtime:'):
     else: shutil.copy2(source,destination)
     sys.exit(0)
 if os.environ.get('QA_FULL_RELEASE')=='1':
-    if a and a[0]=='run' and any(value.endswith('/migrate_release.py') for value in a): sys.exit(0)
+    if a and a[0]=='run' and any(value.endswith('/migrate_release.py') for value in a):
+        if '--check' in a:
+            assert any(value.endswith(':/installation:ro') for value in a)
+            assert not (p/'service-stopped').exists()
+            if (p/'invalid-config').exists(): sys.exit(1)
+            (p/'migration-checked').touch()
+        sys.exit(0)
     if a[:2]==['compose','up']: sys.exit(0)
     if a[:2]==['compose','ps'] and '--services' in a: print('insight-dashboard')
     if a[:2]==['compose','ps']: sys.exit(0)
@@ -194,7 +200,7 @@ def full_release(installation):
     )
     deploy = installation / "fixture-image/deploy"
     for script in ("install_camera_discovery", "host_setup", "install_camera_profiles"):
-        (deploy / f"{script}.sh").write_text(f"touch {script}\n")
+        (deploy / f"{script}.sh").write_text(f'test "$DASHBOARD_PORT" = 8875 || exit 1\ntouch {script}\n')
     (deploy / "device_services.sh").write_text(
         "load_device_services() { device_services=(insight-dashboard); }\n"
         "prepare_recording_bind_source() { :; }\n"
@@ -219,7 +225,7 @@ def test_one_release_path_installs_host_and_application(full_release, first_inst
         (full_release / "docker-compose.yml").unlink()
     result = run_installer(full_release, full_release=True, running=not first_install)
     assert result.returncode == 0, result.stdout + result.stderr
-    for marker in ("host-prepared", "install_camera_discovery", "host_setup",
+    for marker in ("host-prepared", "migration-checked", "install_camera_discovery", "host_setup",
                    "hotspot-verified", "install_camera_profiles", "release-verified"):
         assert (full_release / marker).exists()
     assert (full_release / "insight_capture/runtime/usb_fallback.py").is_file()
@@ -228,6 +234,12 @@ def test_one_release_path_installs_host_and_application(full_release, first_inst
         assert (full_release / "config/seeded.json").exists()
     else:
         assert (full_release / "config/calibration.json").read_text() == '{"site": "unchanged"}\n'
+
+
+def test_invalid_release_config_aborts_before_service_stop(full_release):
+    (full_release / "invalid-config").touch()
+    result = run_installer(full_release, full_release=True)
+    assert_old_install_kept(full_release, result)
 
 
 def test_full_release_does_not_touch_host_during_capture(full_release):

@@ -34,7 +34,7 @@ def test_failure_updates_the_same_shareable_file_and_redacts_secrets(tmp_path):
 
 @pytest.mark.parametrize("failed,reason", [
     ("", ""), ("iw", "AP 模式"), ("nmcli", "NetworkManager"), ("ip", "10.77.0.1/24"),
-    ("dhcp", "dhcp"), ("python3", "HTTP 200"),
+    ("dhcp", "dhcp"), ("iptables", "未转发"), ("python3", "HTTP 200"),
 ])
 def test_current_status_requires_the_hotspot_and_page(tmp_path, failed, reason):
     shim = tmp_path / "shim"
@@ -49,7 +49,7 @@ systemctl) [ "$3" != "insight-capture-$FAILED.service" ] ;;
 esac
 """)
     shim.chmod(0o755)
-    for tool in ("iw", "nmcli", "ip", "systemctl", "python3"):
+    for tool in ("iw", "nmcli", "ip", "systemctl", "iptables", "python3"):
         (tmp_path / tool).symlink_to(shim)
     result = subprocess.run(["bash", str(SCRIPTS / "verify.sh"), "--current"],
                             env={**os.environ, "FAILED": failed, "PATH": f"{tmp_path}:{os.environ['PATH']}"},

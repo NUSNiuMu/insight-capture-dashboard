@@ -61,7 +61,8 @@ class Services:
 
 
 @pytest.fixture
-def host(tmp_path):
+def host(tmp_path, monkeypatch):
+    monkeypatch.delenv("DASHBOARD_PORT", raising=False)
     root = tmp_path / "host"
     for path, data in {
         "etc/insight-capture-hotspot.conf": "UPLINK=wlan-site\nAP_CHANNEL=149\n",
@@ -176,6 +177,69 @@ def test_isolation_update_reloads_without_stopping_required_hotspot(host):
     assert result["restarted"] == result["started"] == []
     assert AP in services.active
     assert services.calls.index(["systemctl", "daemon-reload"]) < services.calls.index(["systemctl", "reload", ISOLATION])
+
+
+def test_dashboard_port_refreshes_discovery_and_redirect_together(host, monkeypatch):
+    root, services = host
+    apply(host)
+    for unit in (ISOLATION, DISCOVERY):
+        assert "EnvironmentFile=-/etc/default/insight-capture-network" in (
+            root / "etc/systemd/system" / unit).read_text()
+    monkeypatch.setenv("DASHBOARD_PORT", "8899")
+    result = apply(host)
+    settings = root / "etc/default/insight-capture-network"
+    assert settings.read_text() == "DASHBOARD_PORT=8899\n"
+    assert result["restarted"] == [DISCOVERY]
+    assert result["reloaded"] == [ISOLATION]
+    assert AP in services.active
+    monkeypatch.delenv("DASHBOARD_PORT")
+    assert apply(host)["changed"] == []
+    monkeypatch.setenv("DASHBOARD_PORT", "65536")
+    with pytest.raises(RuntimeError, match="DASHBOARD_PORT"):
+        apply(host)
+    assert settings.read_text() == "DASHBOARD_PORT=8899\n"
+
+
+def test_hotspot_checks_phone_redirect_and_both_http_routes(tmp_path):
+    calls = tmp_path / "calls"
+    shim = tmp_path / "command"
+    shim.write_text('''#!/bin/bash
+echo "${0##*/} $*" >> "$CALLS"
+case "${0##*/}" in
+    iw) echo 'type AP' ;;
+    nmcli) echo jetson-capture-hotspot ;;
+    ip) echo 'inet 10.77.0.1/24 brd' ;;
+    iptables) if [[ $* == *"-C INSIGHT_CAPTURE_HTTP"* ]]; then [[ $* == *"--to-ports $REDIRECT" ]]; fi ;;
+esac
+''')
+    shim.chmod(0o755)
+    for tool in ("iw", "nmcli", "ip", "iptables", "systemctl"):
+        (tmp_path / tool).symlink_to(shim)
+    python = tmp_path / "python3"
+    python.write_text('''#!/usr/bin/python3
+import os, sys, urllib.request
+from contextlib import nullcontext
+from types import SimpleNamespace
+def check(url, timeout):
+    with open(os.environ["CALLS"], "a") as calls:
+        print(url, file=calls)
+    return nullcontext(SimpleNamespace(status=200))
+urllib.request.build_opener = lambda *_: SimpleNamespace(open=check)
+sys.argv = sys.argv[1:]
+exec(sys.stdin.read())
+''')
+    python.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}",
+               CALLS=str(calls), DASHBOARD_PORT="8899", REDIRECT="8899")
+    subprocess.run(["bash", ROOT / "deploy/hotspot/isolate.sh"], env=env, check=True)
+    verify = ["bash", ROOT / "deploy/hotspot-init/verify.sh", "--current"]
+    subprocess.run(verify, env=env, check=True)
+    output = calls.read_text()
+    assert "-A INSIGHT_CAPTURE_HTTP -i capture_ap -p tcp --dport 80 -j REDIRECT --to-ports 8899" in output
+    assert "http://10.77.0.1:8899/\n" in output
+    assert "http://10.77.0.1:8899/mobile\n" in output
+    result = subprocess.run(verify, env={**env, "REDIRECT": "8765"}, capture_output=True, text=True)
+    assert result.returncode and "未转发" in result.stdout
 
 
 def test_chrony_update_restores_dependent_discovery(host):

@@ -305,8 +305,13 @@ def capture_busy(status):
             or status.get("playback_state") in {"playing", "playback"})
 
 
+def dashboard_status(path):
+    port = int(os.environ.get('DASHBOARD_PORT', 8765))
+    return json_request(f'http://127.0.0.1:{port}/api/{path}/status')
+
+
 def recording_status():
-    return json_request('http://127.0.0.1:8765/api/recording/status')
+    return dashboard_status('recording')
 
 
 def startup_ready():
@@ -322,20 +327,27 @@ def recover_camera_startup():
     preserves it in /run; it never restarts a camera during an active recording.
     """
     completed = startup_ready()
+    wrist_startup_finished = False
     while True:
         try:
             recording = recording_status()
             if capture_busy(recording):
                 time.sleep(2)
                 continue
-            status = json_request('http://127.0.0.1:8765/api/mobile/status')
+            # The host daemon outlives Compose profile switches. Once the
+            # wrist recovery window closes, only poll the lightweight status
+            # until a profile requiring the startup checkpoint is active.
+            if wrist_startup_finished and recording.get('managed_camera_startup') is False:
+                time.sleep(5)
+                continue
+            status = dashboard_status('mobile')
             if status['state'] in {'starting', 'recording', 'saving', 'playback'}:
                 time.sleep(2)
                 continue
             if (status.get('distributed') or {}).get('enabled'):
-                if status['system']['uptime_s'] > 180:
-                    return
-                recover_distributed_wrists(status, completed)
+                wrist_startup_finished = status['system']['uptime_s'] > 180
+                if not wrist_startup_finished:
+                    recover_distributed_wrists(status, completed)
                 time.sleep(3)
                 continue
             if (recording.get('managed_camera_startup') is False
@@ -476,8 +488,9 @@ def recover_camera_clock(camera):
 
 def recheck_stepped_camera_clocks(epoch, attempts):
     """Recover peers that used the old clock or were absent during the step."""
-    preflight = json_request('http://127.0.0.1:8765/api/mobile/status')['preflight']
-    clocks = preflight.get('clocks') or {}
+    status = dashboard_status('mobile')
+    preflight = status['preflight']
+    clocks = preflight.get('clocks') or (preflight.get('distributed') or {}).get('clocks') or {}
     if (clocks.get('checked_at_epoch_s') or 0) < epoch:
         return False
     images = preflight.get('image_clocks') or {}
@@ -486,7 +499,13 @@ def recheck_stepped_camera_clocks(epoch, attempts):
 
     invalid_images = {name for name, image in images.get('devices', {}).items()
                       if image.get('state') == 'invalid'}
-    failed = {name for name, clock in clocks.get('devices', {}).items() if not clock.get('ok')}
+    # EgoHalo has four image streams, but only one USB clock to repair.
+    roles = {device['role']: device['name'] for device in status.get('devices', [])}
+    for source in (status.get('preview') or {}).get('sources', []):
+        if source['id'] in invalid_images and source['role'] in roles:
+            invalid_images.add(roles[source['role']])
+    failed = {name.lower().replace(' ', '_') for name, clock in clocks.get('devices', {}).items()
+              if not clock.get('ok')}
     now = time.monotonic()
     peers = resolved_cameras()
     targets = [peer for peer in peers if peer['namespace'] in failed | invalid_images

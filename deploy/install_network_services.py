@@ -22,6 +22,9 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
     def target(path):
         return root / path.lstrip("/")
 
+    port = os.environ.get("DASHBOARD_PORT")
+    if port is not None and (not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535):
+        raise RuntimeError("DASHBOARD_PORT must be a number between 1 and 65535")
     marker = target("/etc/insight-capture-hotspot.conf")
     hotspot = hotspot or marker.exists()
     required = ["python3", "systemctl", "chronyd", "chronyc", "nmcli", "ip"]
@@ -75,6 +78,11 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
         services += ["insight-capture-isolation.service", "insight-capture-hotspot.service",
                      "insight-capture-dhcp.service"]
     files = [(src.read_bytes(), destination, mode, service) for src, destination, mode, service in specs]
+    port_file = "/etc/default/insight-capture-network"
+    if port is not None:
+        # A standalone maintenance run without an explicit port keeps the installed setting.
+        files.append((f"DASHBOARD_PORT={int(port)}\n".encode(), port_file, 0o644,
+                      "insight-capture-camera-discovery.service"))
     changed = []
     affected = set()
     for data, destination, mode, service in files:
@@ -83,6 +91,8 @@ def install(source: Path, root=Path("/"), *, hotspot=False, defer_start=False,
             continue
         changed.append((data, destination, mode, service))
         affected.add(service)
+        if destination == port_file:
+            affected.add("insight-capture-isolation.service")
 
     report = {"hotspot": hotspot, "deferred": defer_start, "changed": [],
               "enabled": [], "started": [], "restarted": [], "reloaded": []}

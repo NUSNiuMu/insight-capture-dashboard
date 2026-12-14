@@ -31,16 +31,47 @@ PY
         "${selected_device_services[@]}" insight3-global-localizer insight-dashboard)
 }
 
+# Hold the same inode as the recorder across the idle check and every service change.
+lock_capture_changes() {
+    local lock="$ROOT_DIR/config/.capture-upgrade.lock"
+    if [[ ! -e "$lock" ]]; then
+        (umask 022; set -o noclobber; : > "$lock") 2>/dev/null || [[ -e "$lock" ]] || return 1
+    fi
+    [[ -f "$lock" && ! -L "$lock" ]] || { echo "Invalid recording lock: $lock" >&2; return 1; }
+    exec {capture_lock_fd}<"$lock" || return
+    flock -n -x "$capture_lock_fd" || {
+        echo 'Capture start or another configuration change is active.' >&2
+        return 1
+    }
+}
+
+load_dashboard_port() {
+    # Read the effective service value, including overrides applied after .env.
+    PORT="$(docker compose config --format json | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["insight-dashboard"]
+print(service.get("environment", {}).get("DASHBOARD_PORT", 8765))
+')" || return
+    if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+        echo "Invalid DASHBOARD_PORT: $PORT" >&2
+        return 1
+    fi
+}
+
 read_capture_state() {
-    local running response
+    local running response active_port
     capture_busy=false
     running="$(docker compose ps --status running --services insight-dashboard)" || return
     [[ -n "${running}" ]] || return 0
-    response="$(curl -fsS --max-time 15 "http://localhost:${PORT}/api/mobile/status")" || return
+    # A just-edited .env can differ from the backend still serving the current capture.
+    active_port="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' insight-dashboard 2>/dev/null \
+        | sed -n 's/^DASHBOARD_PORT=//p' || true)"
+    [[ "$active_port" =~ ^[0-9]{1,5}$ ]] || active_port="$PORT"
+    response="$(curl -fsS --max-time 15 "http://localhost:${active_port}/api/mobile/status")" || return
     capture_busy="$(python3 -c '
 import json, sys
 s = json.load(sys.stdin)
-busy = s["recording"] or s["state"] in {"starting", "saving"}
+busy = s["recording"] or s["state"] in {"starting", "recording", "saving", "playback"}
 busy = busy or (s.get("operation") or {}).get("state") == "running"
 print("true" if busy else "false")
 ' <<< "${response}")"
@@ -65,9 +96,10 @@ compose_environment_value() {
 }
 
 prepare_recording_bind_source() {
-    local configured_source required_source mounted_source fallback_source reason
+    local configured_source required_source mounted_source mounted_device fallback_source reason compose_environment
     # Preserve the existing visible USB/NVMe storage policy at every entry point.
-    compose_environment="$(docker compose config --environment)"
+    compose_environment="$(docker compose config --environment)" || return
+    unset INSIGHT_ROSBAG_DEVICE_ID
     configured_source="$(compose_environment_value INSIGHT_ROSBAG_HOST_DIR)"
     required_source="$(compose_environment_value INSIGHT_ROSBAG_REQUIRED_SOURCE)"
     [[ -n "${configured_source}" ]] || return 0
@@ -78,8 +110,13 @@ prepare_recording_bind_source() {
         reason="configured path ${configured_source} is unavailable"
     elif [[ -n "${required_source}" ]]; then
         mounted_source="$(timeout 3 findmnt -no SOURCE --target "${configured_source}" 2>/dev/null || true)"
-        if [[ "${mounted_source}" != "${required_source}" && "${mounted_source}" != "${required_source}["* ]]; then
+        mounted_device="${mounted_source%%\[*}"
+        if [[ "$mounted_device" != "$required_source" && ! "$mounted_device" -ef "$required_source" ]]; then
             reason="required source ${required_source} does not match ${mounted_source:-an unmounted path}"
+        elif [[ -b "$required_source" ]]; then
+            # The container sees the bind mount, but not the host's /dev/disk/by-uuid links.
+            INSIGHT_ROSBAG_DEVICE_ID="$(stat -Lc %r -- "$required_source")" || return
+            export INSIGHT_ROSBAG_DEVICE_ID
         fi
     fi
     [[ -n "${reason}" ]] || return 0
@@ -106,8 +143,8 @@ start_device_services() {
 }
 
 stop_device_services() {
-    require_capture_idle
-    load_device_services
+    require_capture_idle || return
+    load_device_services || return
     docker compose stop insight-dashboard insight3-global-localizer insight9-sparse-mapper \
         "${optional_device_services[@]}" superglue-inference
 }
@@ -123,43 +160,91 @@ wait_for_backend_health() {
     done
 }
 
+# The watcher supplies cameras only. Manual selection also publishes runtime.json.
+# Both callers hold the exclusive capture lock across this transaction.
 switch_camera_profile() (
     set -e
-    local settings="$1" profile="$2" previous marker
+    local settings="$1" profile="$2" runtime="${3:-}" offline="${4:-false}"
+    local config="$ROOT_DIR/config" stage file
+    local files=(cameras.json)
+    local readers=(insight-dashboard insight3-global-localizer insight9-sparse-mapper)
     load_device_services "$settings"
-    previous="$(mktemp "${ROOT_DIR}/config/.previous-cameras.XXXXXX")"
-    cp -p "${ROOT_DIR}/config/cameras.json" "$previous"
-    marker="$(mktemp "${ROOT_DIR}/config/.next-device.XXXXXX")"
-    printf '%s\n' "$profile" > "$marker"
-    chmod 0644 "$marker"
-    trap 'rm -f -- "$previous" "$marker"' EXIT
-    # The watcher holds the exclusive capture lock and has rechecked hardware and idle state.
-    if docker compose stop insight-dashboard insight3-global-localizer insight9-sparse-mapper \
-            "${optional_device_services[@]}" &&
-            mv "$settings" "${ROOT_DIR}/config/cameras.json" &&
-            start_device_services && wait_for_backend_health &&
-            mv "$marker" "${ROOT_DIR}/config/.device"; then
-        return 0
-    else
-        log "Camera profile failed. Restoring previous configuration."
-        docker compose stop insight-dashboard insight3-global-localizer insight9-sparse-mapper \
-            "${optional_device_services[@]}" || true
-        mv "$previous" "${ROOT_DIR}/config/cameras.json"
-        start_device_services && wait_for_backend_health
-        return 1
+    readers+=("${optional_device_services[@]}")
+    stage="$(mktemp -d "$config/.camera-profile-XXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    mkdir "$stage/previous"
+    install -m 0644 "$settings" "$stage/cameras.json"
+    if [[ -n "$runtime" ]]; then
+        python3 -m json.tool "$runtime" >/dev/null
+        install -m 0644 "$runtime" "$stage/runtime.json"
+        files+=(runtime.json)
     fi
+    printf '%s\n' "$profile" > "$stage/.device"
+    chmod 0644 "$stage/.device"
+    for file in "${files[@]}" .device; do
+        if [[ -e "$config/$file" || -L "$config/$file" ]]; then
+            [[ -f "$config/$file" && ! -L "$config/$file" && -w "$config/$file" ]] || {
+                echo "Cannot safely replace $config/$file. Check file permissions." >&2
+                return 1
+            }
+            if [[ "$file" != .device ]]; then cp -p "$config/$file" "$stage/previous/$file"; fi
+            chmod --reference="$config/$file" "$stage/$file"
+            if (( EUID == 0 )); then chown --reference="$config/$file" "$stage/$file"; fi
+        fi
+    done
+    if ! "$offline"; then
+        prepare_recording_bind_source
+    fi
+
+    apply_profile() {
+        if ! "$offline"; then docker compose stop "${readers[@]}" || return; fi
+        for file in "${files[@]}"; do
+            mv -fT "$stage/$file" "$config/$file" || return
+        done
+        if ! "$offline"; then
+            start_device_services && wait_for_backend_health || return
+        fi
+        mv -fT "$stage/.device" "$config/.device"
+    }
+
+    if apply_profile; then return 0; fi
+    log "Camera profile failed. Restoring previous configuration."
+    if ! "$offline"; then docker compose stop "${readers[@]}" || true; fi
+    # Retain the backups if restoring a file itself fails.
+    trap 'echo "Restore incomplete. Previous configuration: $stage/previous" >&2' EXIT
+    for file in "${files[@]}"; do
+        [[ ! -e "$stage/$file" ]] || continue
+        if [[ -f "$stage/previous/$file" ]]; then
+            mv -fT "$stage/previous/$file" "$config/$file"
+        else
+            rm -f -- "$config/$file"
+        fi
+    done
+    trap 'rm -rf -- "$stage"' EXIT
+    if ! "$offline" && [[ -f "$config/cameras.json" ]]; then
+        start_device_services && wait_for_backend_health
+    fi
+    return 1
 )
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     set -euo pipefail
     ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-    PORT="${DASHBOARD_PORT:-8765}"
     log() { echo "$*"; }
     cd "${ROOT_DIR}"
     case "${1:-}" in
-        start) require_capture_idle; start_device_services; wait_for_backend_health ;;
-        stop) stop_device_services ;;
-        switch) switch_camera_profile "$2" "$3" ;;
+        start|stop)
+            lock_capture_changes
+            load_dashboard_port
+            if [[ $1 == start ]]; then
+                require_capture_idle
+                start_device_services
+                wait_for_backend_health
+            else
+                stop_device_services
+            fi
+            ;;
+        switch) load_dashboard_port; switch_camera_profile "$2" "$3" ;;
         *) echo "Usage: $0 <start|stop>" >&2; exit 1 ;;
     esac
 fi

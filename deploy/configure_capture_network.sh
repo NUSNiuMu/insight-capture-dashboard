@@ -5,8 +5,11 @@ set -euo pipefail
 for tool in nmcli iw wpa_cli dnsmasq iptables chronyc; do command -v "$tool" >/dev/null; done
 [[ -f /etc/insight-capture-hotspot.conf ]]
 nmcli connection show jetson-capture-hotspot >/dev/null
+if [[ -z ${DASHBOARD_PORT:-} && -r /etc/default/insight-capture-network ]]; then
+    export DASHBOARD_PORT=$(sed -n 's/^DASHBOARD_PORT=\([0-9]\+\)$/\1/p' /etc/default/insight-capture-network)
+fi
 # Do not accept a network change while the recorder state is unknown or busy.
-curl -fsS --max-time 10 http://127.0.0.1:8765/api/mobile/status | python3 -c '
+curl -fsS --max-time 10 "http://127.0.0.1:${DASHBOARD_PORT:-8765}/api/mobile/status" | python3 -c '
 import json,sys
 s=json.load(sys.stdin)
 assert not s["recording"] and s["state"] not in {"starting","saving"}, "Capture is busy"
@@ -27,4 +30,4 @@ nmcli connection modify jetson-capture-hotspot connection.autoconnect no \
 # The supervisor handles STA channel changes and offline startup itself.
 rm -f /etc/NetworkManager/dispatcher.d/90-insight-hotspot
 python3 "$here/install_network_services.py" --hotspot
-printf 'Capture network configured. Backup: %s\nPhone: http://10.77.0.1:8765/mobile\n' "$backup"
+printf 'Capture network configured. Backup: %s\nPhone: http://10.77.0.1\n' "$backup"

@@ -339,7 +339,8 @@ def test_automatic_reader_keeps_each_take_on_its_original_attachment(config, mon
     assert fresh.select("left") == moved
 
 
-def test_native_reader_rejects_a_reused_node_before_publishing(tmp_path, monkeypatch):
+@pytest.fixture
+def native_reader(tmp_path, monkeypatch):
     usb = tmp_path / "1-2.3"
     interface = usb / "1-2.3:1.0"
     siblings = interface / "video4linux"
@@ -353,11 +354,20 @@ def test_native_reader_rejects_a_reused_node_before_publishing(tmp_path, monkeyp
         (sysfs / name / "device").symlink_to(interface)
     native = uvc_bridge.uq2168
     monkeypatch.setattr(native, "Path", lambda _: sysfs)
-    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(CompressedImage=object))
-    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(UInt8MultiArray=object, UInt64MultiArray=object))
+    def image(**kwargs):
+        return SimpleNamespace(**kwargs, header=SimpleNamespace(stamp=SimpleNamespace()))
+
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(CompressedImage=image))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(UInt8MultiArray=SimpleNamespace,
+                                                                   UInt64MultiArray=SimpleNamespace))
     process = SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 0, close=lambda: None),
                               terminate=lambda: None, wait=lambda **_: None)
     monkeypatch.setattr(native.subprocess, "Popen", lambda *args, **kwargs: process)
+    return native, usb, attachment
+
+
+def test_native_reader_rejects_a_reused_node_before_publishing(native_reader, monkeypatch):
+    native, usb, attachment = native_reader
 
     def packets(_fd, _stop):
         (usb / "devnum").write_text("8")
@@ -366,6 +376,49 @@ def test_native_reader_rejects_a_reused_node_before_publishing(tmp_path, monkeyp
     monkeypatch.setattr(native, "packets", packets)
     with pytest.raises(RuntimeError, match="UQ2168 changed while opening"):
         native.stream(Path("/host-dev/video0"), "left", {}, object(), attachment=attachment)
+
+
+@pytest.mark.parametrize("step", [60, -60])
+def test_native_reader_updates_both_timestamps_after_phone_clock_step(native_reader, monkeypatch, step):
+    native, _, attachment = native_reader
+    epoch = 1_750_000_000
+    mono = 1_000_000_000
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic_ns=lambda: mono, time_ns=lambda: mono + epoch * 10**9))
+    images, timing = [], []
+    publishers = {"image": SimpleNamespace(publish=images.append),
+                  "frame_timing": SimpleNamespace(publish=timing.append)}
+
+    def packets(_fd, _stop):
+        nonlocal mono, epoch
+        yield 1, mono - 100, 10, b"jpeg"
+        mono += 10_000_000
+        epoch += step
+        yield 1, mono - 100, 11, b"jpeg"
+
+    monkeypatch.setattr(native, "packets", packets)
+    native.stream(Path("/host-dev/video0"), "left", publishers,
+                  SimpleNamespace(is_set=lambda: True), attachment=attachment)
+    stamps = [image.header.stamp.sec * 10**9 + image.header.stamp.nanosec for image in images]
+    assert stamps == [1_750_000_001 * 10**9 - 100, epoch * 10**9 + mono - 100]
+    assert [message.data[3] for message in timing] == stamps
+    assert timing[-1].data[:3] == [11, mono - 100, mono]
+
+
+def test_mapping_queries_resume_after_backward_clock_step(monkeypatch, tmp_path):
+    from insight_capture.runtime.mapping import mono_wrist
+
+    monkeypatch.setattr(mono_wrist, "device_calibration", lambda *_: None)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(
+        CameraInfo=lambda: SimpleNamespace(header=SimpleNamespace(), k=[1.]), CompressedImage=SimpleNamespace))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(Header=SimpleNamespace))
+    queries = []
+    publish = uvc_bridge.mapping_frames(None, tmp_path, "left", {}, [], (
+        SimpleNamespace(publish=lambda _: None), SimpleNamespace(publish=queries.append)))
+    for second in (100, 40):
+        stamp = SimpleNamespace(sec=second, nanosec=0)
+        publish(SimpleNamespace(header=SimpleNamespace(stamp=stamp), format="jpeg", data=b"frame"))
+    assert [image.header.stamp.sec for image in queries] == [100, 40]
 
 
 def test_camera_set_and_capture_state_are_checked_under_the_existing_lock(config, monkeypatch):
@@ -484,6 +537,7 @@ def test_service_switch_publishes_marker_only_after_restart(config, tmp_path_fac
     bin_dir.mkdir()
     docker = bin_dir / "docker"
     docker.write_text("""#!/bin/bash
+if [[ "$*" == "compose config --format json" ]]; then echo '{"services":{"insight-dashboard":{}}}'; fi
 if [[ "$*" == "compose up -d "* ]]; then
     echo "$*" >> compose.log
     if [[ "${FAIL_TEST_UVC:-}" == 1 && "$*" == *uvc-wrist-inputs* ]]; then

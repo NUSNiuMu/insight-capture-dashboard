@@ -2,6 +2,9 @@
 # Shared by the .run header and the one-time boot check.
 state=/var/lib/insight-capture-hotspot
 checks=/usr/local/libexec/insight-hotspot-init
+if [[ -z ${DASHBOARD_PORT:-} && -r /etc/default/insight-capture-network ]]; then
+    export DASHBOARD_PORT=$(sed -n 's/^DASHBOARD_PORT=\([0-9]\+\)$/\1/p' /etc/default/insight-capture-network)
+fi
 
 section() {
     printf '\n=== %s ===\n' "$1"
@@ -79,10 +82,10 @@ collect() {
     section '采集页面本机状态'
     if command -v curl >/dev/null; then
         curl --noproxy '*' -fsS --max-time 4 -o /dev/null -w 'HTTP /healthz: %{http_code}\n' \
-            http://127.0.0.1:8765/healthz || true
+            "http://127.0.0.1:${DASHBOARD_PORT:-8765}/healthz" || true
         if ip -o -4 addr show dev capture_ap 2>/dev/null | grep -Fq ' 10.77.0.1/'; then
             curl --noproxy '*' -sS --max-time 4 -o /dev/null -w 'HTTP AP /mobile: %{http_code}\n' \
-                http://10.77.0.1:8765/mobile || true
+                "http://10.77.0.1:${DASHBOARD_PORT:-8765}/mobile" || true
         fi
     fi
 }

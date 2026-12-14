@@ -11,11 +11,10 @@ import re
 import shutil
 
 
-def migrate(root: Path, templates: Path) -> dict:
+def migrate(root: Path, templates: Path, *, check=False) -> dict:
     config = root / "config"
-    config.mkdir(parents=True, exist_ok=True)
     backup = config / (".upgrade-backup-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-    changed, warnings = [], []
+    pending = {}
 
     def read(path, default):
         try:
@@ -24,15 +23,15 @@ def migrate(root: Path, templates: Path) -> dict:
                 return value
             raise ValueError("expected a JSON object")
         except FileNotFoundError:
+            if path.is_symlink():
+                raise ValueError(f"Broken configuration link: {path}")
             return deepcopy(default)
         except (ValueError, OSError) as exc:
-            warnings.append(f"{path}: {exc}; original retained")
-            return deepcopy(default)
+            raise ValueError(f"Cannot migrate {path}: {exc}. Repair the file before retrying.") from exc
 
-    def write_file(path, content):
+    def publish(path, content):
         previous = path.stat() if path.exists() else None
-        relative = str(path.relative_to(root))
-        if previous and relative not in changed:
+        if previous:
             saved = backup / path.relative_to(root)
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, saved)
@@ -45,16 +44,10 @@ def migrate(root: Path, templates: Path) -> dict:
             owner = previous or root.stat()
             os.chown(temporary, owner.st_uid, owner.st_gid)
         temporary.replace(path)
-        if relative not in changed:
-            changed.append(relative)
 
     def write(path, value):
-        try:
-            if path.is_file() and json.loads(path.read_text()) == value:
-                return
-        except (ValueError, OSError):
-            pass
-        write_file(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        if path in pending or read(path, None) != value:
+            pending[path] = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
 
     def migrate_camera_defaults(path, settings):
         if not settings:
@@ -119,7 +112,7 @@ def migrate(root: Path, templates: Path) -> dict:
         updated = re.sub(r'''(?m)^([ \t]*(?:export[ \t]+)?ROS_DOMAIN_ID[ \t]*=[ \t]*)(?:20|"20"|'20')(?=[ \t]*(?:#|$))''',
                          r"\g<1>0", content)
         if updated != content:
-            write_file(env, updated)
+            pending[env] = updated
     if profile == 'jetson-nx-egohalo':
         relay_addresses = sorted({camera['relay_host_address'] for camera in cameras['cameras']
                                   if camera.get('relay_host_address')})
@@ -193,7 +186,8 @@ def migrate(root: Path, templates: Path) -> dict:
                     continue
                 take.update(session_id=task_id, take_id=next_id)
                 write(destination / "takes" / f"take_{next_id:04d}.json", take)
-                known.add(take.get("bag_path")); next_id += 1
+                known.add(take.get("bag_path"))
+                next_id += 1
             metadata = read(source / "session.json", {})
             if metadata and not (destination / "session.json").exists():
                 metadata["session_id"] = task_id
@@ -211,14 +205,20 @@ def migrate(root: Path, templates: Path) -> dict:
             write(path, task)
     write(config / "capture_tasks.json", tasks)
     if not marker.exists() or saved_profile != selected_profile:
-        marker.write_text(selected_profile + "\n")
-    return {"profile": selected_profile, "changed": changed, "warnings": warnings,
+        pending[marker] = selected_profile + "\n"
+    # Finish reading and validating every input before publishing the first change.
+    changed = [str(path.relative_to(root)) for path in pending]
+    if not check:
+        for path, content in pending.items():
+            publish(path, content)
+    return {"profile": selected_profile, "changed": changed, "warnings": [],
             "backup": str(backup) if backup.exists() else None}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--check", action="store_true", help="Validate migration without writing files")
     parser.add_argument("--templates", type=Path, default=Path(__file__).resolve().parents[1] / "config")
     args = parser.parse_args()
-    print(json.dumps(migrate(args.root.resolve(), args.templates.resolve()), ensure_ascii=False, indent=2))
+    print(json.dumps(migrate(args.root.resolve(), args.templates.resolve(), check=args.check), ensure_ascii=False, indent=2))

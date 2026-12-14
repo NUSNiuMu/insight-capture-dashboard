@@ -356,6 +356,14 @@ fi
 stage_host_runtime "${IMAGE_NAME}:${version}"
 acquire_upgrade_lock
 assert_capture_idle
+# A standalone archive can still carry an older migration CLI.
+migration_check=(docker run --rm --network none --entrypoint python3
+    -v "${SCRIPT_DIR}:/installation:ro" "${IMAGE_NAME}:${version}"
+    /workspaces/insight_capture/deploy/migrate_release.py)
+if "$full_release" || "${migration_check[@]}" --help | grep -q -- '--check'; then
+    log "Checking site configuration before stopping services ..."
+    "${migration_check[@]}" /installation --check
+fi
 
 # Install the shipped time service while the old Dashboard still responds.
 if [[ -e /etc/nv_tegra_release ]] && { ! command -v chronyd >/dev/null || ! command -v chronyc >/dev/null; }; then
@@ -399,9 +407,9 @@ docker run --rm --network none --entrypoint python3 \
     /workspaces/insight_capture/deploy/migrate_release.py /installation
 ROOT_DIR="${SCRIPT_DIR}"
 if [[ $EUID == 0 ]]; then
-    bash "${SCRIPT_DIR}/deploy/install_camera_discovery.sh"
+    DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/deploy/install_camera_discovery.sh"
 else
-    sudo bash "${SCRIPT_DIR}/deploy/install_camera_discovery.sh"
+    sudo DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/deploy/install_camera_discovery.sh"
 fi
 source "${SCRIPT_DIR}/deploy/device_services.sh"
 # Keep the phone/API reachable while inference engines initialize.

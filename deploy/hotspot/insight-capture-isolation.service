@@ -5,6 +5,7 @@ After=network-pre.target
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/default/insight-capture-network
 ExecStart=/usr/local/libexec/insight-capture-isolate
 ExecReload=/usr/local/libexec/insight-capture-isolate
 RemainAfterExit=yes
