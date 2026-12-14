@@ -25,6 +25,41 @@ def _manager(root: Path, *browse_roots: Path) -> RecordingManager:
 
 
 class RecordingStorageTest(unittest.TestCase):
+    def test_existing_bag_is_rejected_before_spawning_a_recorder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bag = root / "task" / "named"
+            bag.mkdir(parents=True)
+            (bag / "data.mcap").write_bytes(b"existing")
+            manager = _manager(root)
+            with self.assertRaisesRegex(RuntimeError, "录制输出已存在"):
+                manager.start(["/camera"], "named", output_subdirectory="task")
+            self.assertEqual((bag / "data.mcap").read_bytes(), b"existing")
+            self.assertFalse(manager.is_recording())
+
+    def test_reserved_directories_cannot_be_used_as_new_recording_destinations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manager = _manager(root)
+            for name in ("任务~0123456789abcdef", "bag", "_staging", "_distributed"):
+                folder = root / name
+                (folder / "sub").mkdir(parents=True)
+                if name == "bag":
+                    (folder / "metadata.yaml").touch()
+                for path in (folder, folder / "sub"):
+                    with self.assertRaises(ValueError):
+                        manager.select_recording_root(str(path))
+            self.assertEqual(manager.browse_recording_directories()["directories"], [])
+
+    def test_status_only_reports_existing_staging_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            manager = _manager(Path(temporary))
+            staging = Path(temporary) / "_staging" / "incomplete"
+            manager._staging_dir = staging
+            self.assertIsNone(manager.status()["staging_path"])
+            staging.mkdir(parents=True)
+            self.assertEqual(manager.status()["staging_path"], str(staging))
+
     def test_library_keeps_old_and_new_recording_directories_visible(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "rosbags"

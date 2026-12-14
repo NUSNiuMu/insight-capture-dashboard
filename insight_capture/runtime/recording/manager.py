@@ -18,7 +18,7 @@ from rosbags.rosbag2 import Reader
 
 from insight_capture.core.bag import MANIFEST_NAME, read_metadata
 from .clock_sync import ClockMonitor
-from .storage import probe_recording_root, valid_recording_subdirectory
+from .storage import is_task_directory, probe_recording_root, require_available_output, valid_recording_subdirectory
 from .recorder import (
     _normalize_topics,
     build_recording_topic_catalog,
@@ -174,6 +174,16 @@ class RecordingManager:
         resolved = path.resolve()
         for root in self._storage_browse_roots:
             if resolved == root or root in resolved.parents:
+                # A recording or task directory must never become the parent
+                # of another task. Apply the same rule to direct selections.
+                current = resolved
+                while current != root:
+                    if (current.name in {"_outputs", "_staging", "_distributed"}
+                            or current.name.startswith(".")
+                            or is_task_directory(current.name)
+                            or (current / "metadata.yaml").is_file()):
+                        return None
+                    current = current.parent
                 return root
         return None
 
@@ -202,9 +212,6 @@ class RecordingManager:
             try:
                 resolved = child.resolve()
                 if not resolved.is_dir() or self._storage_browse_root_for(resolved) is None:
-                    continue
-                # A rosbag is an output item, not another destination folder.
-                if (resolved / "metadata.yaml").is_file():
                     continue
                 directories.append({
                     "name": child.name,
@@ -538,8 +545,9 @@ class RecordingManager:
                     raise ValueError("Recording subdirectory must be a single safe task-set name.")
                 safe_subdirectory = candidate
             output_root = self.rosbag_root / safe_subdirectory if safe_subdirectory else self.rosbag_root
-            output_root.mkdir(parents=True, exist_ok=True)
             output_path = output_root / name
+            require_available_output(self.rosbag_root, output_path)
+            output_root.mkdir(parents=True, exist_ok=True)
             staging_dir = self.rosbag_root / "_staging" / name
             staging_dir.parent.mkdir(parents=True, exist_ok=True)
             if staging_dir.exists():
@@ -989,6 +997,7 @@ class RecordingManager:
             "recording_mode": self.recording_mode,
             "require_global_pose": self.require_global_pose,
             "output_path": self.output_path,
+            "staging_path": str(self._staging_dir) if self._staging_dir and self._staging_dir.is_dir() else None,
             "recording_timing": {
                 "source": "recorder",
                 "started_at_epoch_s": self.started_at,

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
-import os
 import shutil
 import threading
 import time
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Dict, Mapping, Optional
 
 from insight_capture.core.bag import recording_timing
-from .recording.storage import valid_recording_subdirectory
+from .recording.storage import valid_recording_subdirectory, validate_recording_tree
 from .tasks import CaptureTask, CaptureTaskCatalog
 from .recovered_take import recovered_take_info
 
@@ -269,38 +269,44 @@ class SessionTakeStore:
             return
         if not target.is_dir():
             raise RuntimeError("录制目录异常，不能删除。")
-        for directory, dirs, _ in os.walk(target, followlinks=False):
-            if Path(directory).is_mount() or any((Path(directory) / child).is_mount() for child in dirs):
-                raise RuntimeError("录制目录包含挂载点，不能删除。")
+        validate_recording_tree(target)
 
     def _take_data_paths(self, payload: Dict, raw_roots, *, folder=None) -> list[tuple[Path, Path]]:
+        # A rejected start never acquired a path. Its requested name may
+        # belong to a previous Take whose staging directory still exists.
+        if not payload.get("bag_path"):
+            return []
         roots = [Path(root).resolve() for root in raw_roots]
-        paths = []
+        bag = Path(payload["bag_path"])
         bag_name = payload["bag_name"]
-        if folder is None:
-            folder = payload.get("recording_subdirectory") or self._task_set_id(payload["task_id"])
-        if payload.get("bag_path"):
-            bag = Path(payload["bag_path"])
-            root = next((root for root in roots if bag.is_relative_to(root) and bag != root), None)
-            if root is None or bag.name != bag_name:
-                raise RuntimeError("录制目录与记录不匹配，不能删除。")
-            paths.append((bag, root))
-            # Recovery copies belong to this Take only when their manifest names
-            # its exact archived source. A similarly named ordinary bag is kept.
-            recovered = bag.with_name(bag.name + "_recovered")
-            manifest_path = recovered / "recording_manifest.json"
-            if manifest_path.is_file():
-                manifest = json.loads(manifest_path.read_text())
-                archive = root / "_staging" / ("." + bag_name + ".original")
-                if (manifest.get("recovered") is True and manifest.get("bag_name") == recovered.name
-                        and Path(manifest.get("recovery_source", "")) == archive):
-                    paths.extend([(recovered, root), (archive, root)])
-        for root in roots:
-            staging = root / "_staging" / bag_name
-            marker = staging / ".recording_target.json"
-            if marker.is_file() and json.loads(marker.read_text()).get("output_subdirectory") == folder:
-                paths.append((staging, root))
-        return list(dict.fromkeys(paths))
+        root = next((root for root in roots if bag.is_relative_to(root) and bag != root), None)
+        if root is None or bag.name != bag_name:
+            raise RuntimeError("录制目录与记录不匹配，不能删除。")
+        # The selected destination may be nested below the storage mount.
+        legacy = self._task_set_id(payload["task_id"])
+        folder = folder or payload.get("recording_subdirectory") or legacy
+        if bag.parent == root:
+            destination = root
+        elif bag.parent.name in {folder, legacy}:
+            destination = bag.parent.parent
+        else:
+            raise RuntimeError("录制任务目录与记录不匹配，不能删除。")
+        paths = [(bag, root)]
+        # Recovery copies belong to this Take only when their manifest names
+        # its exact archived source. A similarly named ordinary bag is kept.
+        recovered = bag.with_name(bag.name + "_recovered")
+        manifest_path = recovered / "recording_manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text())
+            archive = destination / "_staging" / ("." + bag_name + ".original")
+            if (manifest.get("recovered") is True and manifest.get("bag_name") == recovered.name
+                    and Path(manifest.get("recovery_source", "")) == archive):
+                paths.extend([(recovered, root), (archive, root)])
+        staging = destination / "_staging" / bag_name
+        marker = staging / ".recording_target.json"
+        if marker.is_file() and json.loads(marker.read_text()).get("output_subdirectory") == folder:
+            paths.append((staging, root))
+        return paths
 
     def _distributed_data_paths(self, payload: Dict, raw_roots) -> list[tuple[Path, Path]]:
         distributed = payload.get("distributed") or {}
@@ -312,11 +318,14 @@ class SessionTakeStore:
                 or distributed.get("take_id") != payload["take_id"]):
             raise RuntimeError("双端录制身份与记录不匹配，不能删除。")
         jetson = Path(distributed.get("jetson_path") or "")
+        base = jetson.parent
         root = next((Path(root).resolve() for root in raw_roots
-                     if jetson == Path(root).resolve() / "_distributed" / (sid + "_jetson")), None)
-        if root is None:
+                     if base.parent.is_relative_to(Path(root).resolve())), None)
+        output = Path(payload.get("bag_path") or "")
+        destination = root if output.parent == root else output.parent.parent
+        if (root is None or base.name != "_distributed" or jetson.name != sid + "_jetson"
+                or base.parent != destination):
             raise RuntimeError("双端原始录制目录与记录不匹配，不能删除。")
-        base = root / "_distributed"
         manifest = base / (sid + ".json")
         ego_copy = base / (sid + "_ego")
         self._validate_removal_path(manifest, root, allow_file=True)
@@ -337,7 +346,7 @@ class SessionTakeStore:
 
     def _validate_data_paths(self, paths, protected_paths=()) -> None:
         for target, root in paths:
-            manifest = target.parent == root / "_distributed" and re.fullmatch(r"[0-9a-f]{32}\.json", target.name)
+            manifest = target.parent.name == "_distributed" and re.fullmatch(r"[0-9a-f]{32}\.json", target.name)
             self._validate_removal_path(target, root, allow_file=bool(manifest))
             if any(Path(protected).resolve().is_relative_to(target.resolve()) for protected in protected_paths):
                 raise RuntimeError("请先停止该条录制的回放。")
@@ -415,11 +424,16 @@ class SessionTakeStore:
                 raise RuntimeError("录制条数已变化，请关闭并重新确认删除。")
             takes = self._list_takes_from(takes_root, include_timing=False)
             paths = []
+            containers = set()
             for take in takes:
                 if take.get("task_id") != task_id:
                     raise RuntimeError("录制记录与任务不匹配，不能删除。")
                 paths.extend(self._take_data_paths(take, raw_roots))
                 paths.extend(self._distributed_data_paths(take, raw_roots))
+                if take.get("bag_path"):
+                    parent = Path(take["bag_path"]).parent
+                    if parent.name == folder or parent.name.endswith(suffix):
+                        containers.add(parent)
             # A failed start can leave a staging marker without Take metadata.
             for raw_root in raw_roots:
                 root = Path(raw_root).resolve()
@@ -436,9 +450,12 @@ class SessionTakeStore:
                     if isinstance(destination, str) and (destination == folder or
                             (destination.endswith(suffix) and valid_recording_subdirectory(destination))):
                         paths.append((marker.parent, root))
-                paths.extend((named, root) for named in root.glob(f"*{suffix}")
-                             if valid_recording_subdirectory(named.name))
-            for root, name in [(Path(root), folder) for root in raw_roots] + [
+                containers.discard(root)
+                containers.add(root / folder)
+            for directory in containers:
+                if directory.is_symlink() or directory.is_mount():
+                    raise RuntimeError("任务目录含软链接或挂载点，不能删除。")
+            for root, name in [
                 (self.sessions_root, folder),
                 *([(self._task_catalog.managed_root, task_id)] if self._task_catalog.managed_root else []),
             ]:
@@ -450,6 +467,14 @@ class SessionTakeStore:
             # All paths are validated before any removal. Raw data is removed
             # before its catalog entry, so an I/O failure remains visible for retry.
             self._remove_data_paths(paths)
+            # Earlier releases allowed another task to record inside these
+            # folders. Only prune empty containers, never their other contents.
+            for directory in containers:
+                try:
+                    directory.rmdir()
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST}:
+                        raise
             if self.task_id == task_id:
                 self._active = False
                 self.task_id = self.session_id = self.task_instruction = self.capture_profile = ""
@@ -585,10 +610,13 @@ class SessionTakeStore:
             payload = self.current()
             if payload is None:
                 return None
-            if payload.get("state") in {"complete", "finalization_failed", "start_failed"}:
-                # Already settled: an extra stop request must not turn a failed
-                # Take into a passing one using the idle recorder's status.
+            if payload.get("state") in {"complete", "saved", "finalization_failed", "start_failed"}:
+                # Only complete_distributed may promote a saved Take, by
+                # session ID. A retried stop may refer to a different merge.
                 return payload
+            session_id = (payload.get("distributed") or {}).get("session_id")
+            if session_id and session_id != (recording_status.get("distributed") or {}).get("session_id"):
+                raise RuntimeError("双端录制编号与任务条目不匹配")
             return self._complete(payload, recording_status, self._path(payload["take_id"]))
 
     def complete_distributed(self, recording_status: Dict) -> Optional[Dict]:

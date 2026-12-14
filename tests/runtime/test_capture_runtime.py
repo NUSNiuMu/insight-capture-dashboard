@@ -1,4 +1,3 @@
-import json
 import sys
 import tempfile
 import threading
@@ -62,6 +61,8 @@ class CaptureRuntimeTest(unittest.TestCase):
         calls = []
         node = SimpleNamespace(
             _participant_watchdog=SimpleNamespace(close=lambda: calls.append("watchdog")),
+            _shared_preview_stop=SimpleNamespace(set=lambda: calls.append("stop_preview")),
+            _shared_preview_threads=[SimpleNamespace(join=lambda: calls.append("join_preview"))],
             camera_inputs=SimpleNamespace(close=lambda: calls.append("inputs")),
             _preview_manager=SimpleNamespace(close=lambda: calls.append("preview")),
             stop_webrtc_worker=lambda: calls.append("webrtc"),
@@ -69,7 +70,7 @@ class CaptureRuntimeTest(unittest.TestCase):
 
         PoseBridgeNode.close(node)
 
-        self.assertEqual(calls, ["watchdog", "inputs", "preview", "webrtc"])
+        self.assertEqual(calls, ["watchdog", "stop_preview", "join_preview", "inputs", "preview", "webrtc"])
 
     def test_pose_payload_keeps_configured_3d_model(self):
         with tempfile.TemporaryDirectory() as temporary:

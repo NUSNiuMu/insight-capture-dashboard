@@ -11,6 +11,7 @@ from insight_capture.api.context import capture_transition_lock
 from insight_capture.api.routes.tasks import TaskRoutes
 from insight_capture.api.routes.recording import RecordingRoutes
 from insight_capture.runtime.recording.distributed import DistributedRecordingManager
+from insight_capture.runtime.recording.manager import RecordingManager
 from insight_capture.runtime.take import SessionTakeStore
 from insight_capture.runtime.tasks import CaptureTaskCatalog
 from insight_capture.postprocess.bags import BagLibrary
@@ -73,6 +74,36 @@ class TaskDeletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.delete("qa")).status,200)
         self.assertEqual([t["task_id"] for t in CaptureTaskCatalog.load(self.config,managed_root=self.sessions).list()],["builtin"])
         self.assertTrue(self.store.task_status()["active"])
+
+    async def test_delete_preserves_other_tasks_and_unknown_files_in_old_task_folders(self):
+        parent = self.record().parent
+        note = parent / "operator.txt"
+        note.write_bytes(b"keep this")
+        legacy = self.raw / "builtin"
+        legacy.mkdir()
+        (legacy / "old.mcap").write_bytes(b"unknown origin")
+        self.store.create_task({"id": "other", "name": "Other", "instruction": "Keep"})
+        self.store.activate_task("other")
+        # Older clients could select a task's folder as a storage destination.
+        with patch.object(self, "raw", parent):
+            other = self.record()
+        response = await self.delete(count=1)
+        self.assertEqual(response.status, 200, response.text)
+        self.assertEqual(note.read_bytes(), b"keep this")
+        self.assertEqual((legacy / "old.mcap").read_bytes(), b"unknown origin")
+        self.assertEqual((other / "data.mcap").read_bytes(), b"synthetic test data")
+        self.assertEqual(self.store.current()["bag_path"], str(other))
+
+    async def test_delete_refuses_legacy_bag_containing_another_recording(self):
+        bag = self.record()
+        nested = bag / "older" / "take2" / "data.mcap"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"preserve")
+        self.assertEqual((await self.delete_take(1, bag.name)).status, 409)
+        self.assertEqual((await self.delete(count=1)).status, 409)
+        self.assertEqual(nested.read_bytes(), b"preserve")
+        self.assertTrue((bag / "data.mcap").exists())
+        self.assertEqual(self.store.current()["bag_path"], str(bag))
 
     async def test_stale_count_and_active_take_preserve_files(self):
         bag=self.record()
@@ -264,6 +295,20 @@ class TaskDeletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.delete_take(take["take_id"],take["bag_name"])).status,200)
         self.assertEqual(self.store.task_status()["stats"]["next_take_id"],2)
 
+    async def test_deleting_rejected_duplicate_start_preserves_previous_staging(self):
+        first = self.store.reserve_take("named")
+        bag = self.raw / first["recording_subdirectory"] / "named"
+        staging = self.raw / "_staging" / "named"
+        staging.mkdir(parents=True)
+        (staging / ".recording_target.json").write_text(json.dumps({"output_subdirectory": bag.parent.name}))
+        (staging / "data.mcap").write_bytes(b"unsaved")
+        self.store.mark_recording(bag)
+        self.store.complete_current({"output_path": str(bag), "merge_state": "error"})
+        second = self.store.reserve_take("named")
+        self.store.fail_start("staging already exists")
+        self.assertEqual((await self.delete_take(second["take_id"], bag.name)).status, 200)
+        self.assertEqual((staging / "data.mcap").read_bytes(), b"unsaved")
+
     async def test_single_delete_blocks_busy_capture_and_in_use_playback(self):
         first=self.record();second=self.record()
         current={"bag_name":"selected","state":"playing"}
@@ -332,6 +377,7 @@ class TaskDeletionTest(unittest.IsolatedAsyncioTestCase):
         manager.local = self.manager
         manager.local.is_recording = lambda: False
         manager._lock, manager._lifecycle = threading.RLock(), threading.Lock()
+        manager._manifest_dirs, manager._scanned_roots = set(), set()
         manager._session = session
         manager._bypass, manager._clock, manager._last_error = False, {}, None
         manager.state_path = self.root / "distributed-recording.json"
@@ -355,6 +401,92 @@ class TaskDeletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(manager.state_path.exists())
         with self.assertRaises(ValueError):
             manager.start_merge(session["session_id"])
+
+    async def test_manual_destination_survives_restart_and_can_merge_and_delete(self):
+        nested = self.raw / "campaign" / "day 2"
+        nested.mkdir(parents=True)
+        with patch.object(self, "raw", nested):
+            bag, session, manager = self.distributed_recording()
+        self.manager.storage_browse_roots = lambda: [self.raw]
+        self.manager.status = lambda: {"recording": False, "storage": {"active_path": str(self.raw)}}
+        manager._manifest_dirs.clear()
+        session["local_status"] = {"storage": {"active_path": str(nested)}, "staging_path": "/stale"}
+        self.assertEqual(manager.status()["storage"]["active_path"], str(self.raw))
+        self.assertIsNone(manager.status().get("staging_path"))
+        sid = session["session_id"]
+        self.assertEqual([item["session_id"] for item in manager.saved_sessions()], [sid])
+        with patch("insight_capture.runtime.recording.distributed.os.walk",
+                   side_effect=AssertionError("poll must not rescan storage")):
+            self.assertEqual(len(manager.saved_sessions()), 1)
+        with patch.object(manager, "_merge") as merge:
+            manager.start_merge(sid)
+            manager._worker.join(timeout=2)
+            merge.assert_called_once()
+        manager._update(phase="error")
+        response = await self.delete_take(1, bag.name)
+        self.assertEqual(response.status, 200, response.text)
+        for key in ("jetson_path", "ego_copy_path", "manifest_path"):
+            self.assertFalse(Path(session[key]).exists())
+        self.assertEqual(manager.saved_sessions(), [])
+
+    async def test_saved_unmerged_name_is_reserved_before_start(self):
+        bag, session, manager = self.distributed_recording()
+        self.assertFalse(bag.exists())
+        self.manager.rosbag_root = self.raw
+        self.manager._lock = threading.RLock()
+        self.manager._refresh_recording_storage_unlocked = lambda: None
+        manager.config = {"image_topics": ["/wrist"], "ego_topic_prefix": "/ego"}
+        manager.distributed_preflight = lambda: None
+        manager.ego.preflight = lambda: {"storage": {"media": {"token": "fixture"}}}
+        manager.ego.task = lambda *args: self.fail("must reject a duplicate before changing the remote task")
+        before = Path(session["manifest_path"]).read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "更换录制名称"):
+            manager.start(["/wrist"], bag.name, output_subdirectory=bag.parent.name)
+        self.assertEqual(Path(session["manifest_path"]).read_bytes(), before)
+        self.assertEqual(manager.saved_sessions(), [session])
+
+    async def test_local_recording_cannot_claim_unmerged_distributed_output(self):
+        bag, session, _ = self.distributed_recording()
+        local = RecordingManager({}, 0, self.raw, 1024, ["/wrist"])
+        with self.assertRaisesRegex(RuntimeError, "更换录制名称"):
+            local.start(["/wrist"], bag.name, output_subdirectory=bag.parent.name)
+        self.assertFalse(bag.exists())
+        self.assertTrue(Path(session["manifest_path"]).is_file())
+
+    async def test_poll_tracks_new_destination_without_following_an_outside_link(self):
+        outside = self.root / "external"
+        outside.mkdir()
+        with patch.object(self, "raw", outside):
+            _, session, manager = self.distributed_recording()
+        self.manager.storage_browse_roots = lambda: [self.raw]
+        (self.raw / "link").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(manager.saved_sessions(), [])
+        nested = self.raw / "new" / "_distributed"
+        for key in ("jetson_path", "ego_copy_path", "manifest_path"):
+            session[key] = str(nested / Path(session[key]).name)
+        session["output_path"] = str(nested.parent / "task" / "bag")
+        manager._save()
+        self.assertEqual(manager.saved_sessions(), [session])
+
+    async def test_retried_stop_after_merging_an_older_take_keeps_new_saved_take(self):
+        _, session, manager = self.distributed_recording()
+        self.manager.status = lambda: {"recording": False, "recording_mode": "capture"}
+        latest = self.store.reserve_take()
+        other_bag = self.raw / "builtin" / latest["bag_name"]
+        other = {"output_path": str(other_bag), "merge_state": "saved", "distributed": {
+            "session_id": "b" * 32, "task_id": "builtin", "take_id": 2,
+        }}
+        self.store.mark_recording(other_bag, other)
+        self.store.complete_current(other)
+        before = self.store._path(2).read_bytes()
+        manager._update(phase="done", finished_at_epoch_s=5)
+        self.store.complete_distributed(manager.status())
+        response = await RecordingRoutes(self.context).stop_recording(
+            expected_recording=(session["output_path"], "capture"))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.store._path(2).read_bytes(), before)
+        self.store.complete_distributed({**other, "merge_state": "done"})
+        self.assertEqual(self.store.current()["state"], "complete")
 
     async def test_task_delete_removes_owned_staging_recovery_and_distributed_data(self):
         bag, session, manager = self.distributed_recording()

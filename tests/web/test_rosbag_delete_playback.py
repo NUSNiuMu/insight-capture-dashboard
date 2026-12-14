@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from insight_capture.api.middleware import create_json_error_middleware
 from insight_capture.api.routes.playback import PlaybackRoutes
 from insight_capture.api.routes.recording import RecordingRoutes
 from insight_capture.postprocess.bags import BagLibrary
@@ -51,6 +52,18 @@ def test_in_use_bag_is_preserved(tmp_path, phase):
         assert bag.is_dir() and (bag / "capture.mcap").read_bytes() == b"isolated fixture"
         assert context.prepared_playback_manager.status()["state"] == phase
     asyncio.run(scenario())
+
+
+def test_library_deletion_refuses_nested_recordings(tmp_path):
+    context, routes, bag, _, reference = fixture(tmp_path, "idle")
+    nested = bag / "other" / "nested.mcap"
+    nested.parent.mkdir()
+    nested.write_bytes(b"preserve")
+    request = SimpleNamespace(match_info={"bag_name": reference})
+    response = asyncio.run(create_json_error_middleware(context)(request, routes._handle_rosbag_delete))
+    assert response.status == 409
+    assert nested.read_bytes() == b"preserve"
+    assert (bag / "capture.mcap").exists()
 
 
 def test_deleting_other_bag_does_not_interrupt_playback(tmp_path):

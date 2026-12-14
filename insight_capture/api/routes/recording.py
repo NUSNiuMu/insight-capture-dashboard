@@ -18,6 +18,7 @@ from insight_capture.runtime.recording import (
 )
 
 from insight_capture.api.context import DashboardContext, capture_transition_lock
+from insight_capture.runtime.recording.storage import validate_recording_tree
 from insight_capture.runtime.upgrade import recording_start_lock
 
 
@@ -453,6 +454,7 @@ class RecordingRoutes:
 
         def remove():
             bag_path = self._bag_library().resolve(bag_name)
+            validate_recording_tree(bag_path)
             shutil.rmtree(bag_path)
             return {"bag_path": bag_path}
 

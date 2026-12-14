@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -12,7 +13,7 @@ import uuid
 from .clock_sync import DEFAULT_CLOCK_BOUND_MS, measure_clocks
 from .distributed_merge import file_hash, merge_session, write_json
 from .ego_participant import EgoParticipant
-from .storage import valid_recording_subdirectory
+from .storage import require_available_output, saved_recordings, valid_recording_subdirectory
 
 
 TERMINAL = {"saved", "done", "error"}
@@ -31,6 +32,8 @@ class DistributedRecordingManager:
         self.ego = EgoParticipant(config)
         self._lock = threading.RLock()
         self._lifecycle = threading.Lock()
+        self._manifest_dirs = set()
+        self._scanned_roots = set()
         self._callbacks = []
         self._finished_callbacks = []
         self._clock = {}
@@ -75,6 +78,7 @@ class DistributedRecordingManager:
             path = self._session.get("manifest_path")
             if path:
                 write_json(Path(path), self._session)
+                self._manifest_dirs.add(Path(path).parent)
 
     def _update(self, **values):
         with self._lock:
@@ -115,10 +119,8 @@ class DistributedRecordingManager:
                 raise RuntimeError("Recording is already running.")
             self._bypass = False
             self.distributed_preflight()
-            remote = self.ego.preflight()
             task = task or {}
             task_name = task.get("task_name") or task.get("task") or output_subdirectory or "Ego capture"
-            task_id = self.ego.task(task_name, remote["storage"]["media"]["token"])
             sid = uuid.uuid4().hex
             selected = self.local.default_topics if topics is None else list(topics)
             selected = [topic for topic in selected if not topic.startswith(self.config["ego_topic_prefix"])]
@@ -138,8 +140,9 @@ class DistributedRecordingManager:
             if not name or any(c not in "-_" and not c.isalnum() for c in name):
                 raise ValueError("Invalid distributed recording name")
             target = root / output_subdirectory / name if output_subdirectory else root / name
-            if target.exists():
-                raise RuntimeError("录制输出已存在：" + str(target))
+            require_available_output(root, target)
+            remote = self.ego.preflight()
+            task_id = self.ego.task(task_name, remote["storage"]["media"]["token"])
             with self._lock:
                 self._session = {
                     "schema_version": 1, "session_id": sid, "phase": "starting",
@@ -297,11 +300,31 @@ class DistributedRecordingManager:
             self._lifecycle.release()
 
     def saved_sessions(self):
+        roots = self.local.storage_browse_roots()
+        # Discover historical manual destinations only once. New ones are
+        # registered in _save. Do not hold the recorder lock during the walk.
+        with self._lock:
+            pending = set(roots) - self._scanned_roots
+        for root in pending:
+            if not root.is_dir():
+                continue
+            found = {root / "_distributed"}
+            for parent, children, files in os.walk(root):
+                if "_distributed" in children:
+                    found.add(Path(parent) / "_distributed")
+                children[:] = [] if "metadata.yaml" in files else [
+                    name for name in children if not name.startswith(".")
+                    and name not in {"_staging", "_distributed", "_outputs"}
+                ]
+            with self._lock:
+                self._manifest_dirs.update(found)
+                self._scanned_roots.add(root)
+        with self._lock:
+            directories = self._manifest_dirs.copy()
         sessions = {}
-        for root in self.local.storage_browse_roots():
-            for path in Path(root, "_distributed").glob("*.json"):
-                session = json.loads(path.read_text())
-                if session.get("local_saved") and session.get("remote_saved"):
+        for directory in directories:
+            if any(directory.is_relative_to(root) for root in roots):
+                for session in saved_recordings(directory):
                     sessions[session["session_id"]] = session
         return sorted(sessions.values(), key=lambda s: s["created_at_epoch_s"], reverse=True)
 
@@ -420,7 +443,9 @@ class DistributedRecordingManager:
             active = phase in {"starting", "recording", "stop_pending"}
             if session:
                 if not active:
-                    result.update(session.get("local_status", {}))
+                    # Storage can be switched after saving this session.
+                    result.update({k: v for k, v in session.get("local_status", {}).items()
+                                   if k not in {"storage", "staging_path"}})
                 result.update(recording=active or local_recording, output_path=session["output_path"],
                               require_global_pose=session.get("require_global_pose", True),
                               merge_state="saved" if phase == "saved" else "done" if phase == "done" else "error" if phase == "error" else "merging" if phase in {"copying", "merging"} else "finalizing" if phase == "stop_pending" else "idle",
