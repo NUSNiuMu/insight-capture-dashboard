@@ -67,13 +67,20 @@ for ((i = 0; i < 100; i++)); do
 done
 [[ -S "$trial/map.sock" ]] || { echo "Private mapper did not start" >&2; exit 1; }
 
+# A Release host carries only the discovery modules. Import the full package
+# from the running image unless this is a complete development checkout.
+workspace=/workspaces/insight_capture
+source_mount=()
+if [[ -f "$root/pyproject.toml" && -f "$root/insight_capture/postprocess/bags/egohalo_uq2168.py" ]]; then
+    source_mount=(-v "$root:$workspace:ro")
+fi
 status=0
 docker run --rm --pull never --network none --runtime nvidia \
     -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all \
-    -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/source -e OPENBLAS_NUM_THREADS=1 \
-    -v "$root:/source:ro" -v "$take:/take:ro" -v "$trial:/run/trial" \
+    -e PYTHONDONTWRITEBYTECODE=1 -e OPENBLAS_NUM_THREADS=1 \
+    "${source_mount[@]}" -v "$take:/take:ro" -v "$trial:/run/trial" \
     -v "$matcher_volume:/run/superglue:ro" -v "$left:/left.json:ro" -v "$right:/right.json:ro" \
-    --workdir /source --entrypoint /bin/bash "$dashboard_image" \
+    --workdir "$workspace" --entrypoint /bin/bash "$dashboard_image" \
     -c 'source /opt/ros/humble/setup.bash && exec python3 -m insight_capture.postprocess.bags.egohalo_uq2168 "$@"' \
     trial /take --mapper /run/trial/map.sock --matcher /run/superglue/matcher.sock \
     --left-calibration /left.json --right-calibration /right.json \

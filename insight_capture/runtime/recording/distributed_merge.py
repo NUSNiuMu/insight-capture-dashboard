@@ -11,6 +11,7 @@ import time
 
 import numpy as np
 
+from insight_capture.core.bag import MANIFEST_NAME, read_manifest
 from insight_capture.media.h264 import nal_units, H264ReferenceSequence
 from insight_capture.quality.topic_rates import nominal_for
 
@@ -195,13 +196,10 @@ def merge_session(session: dict, config: dict, ego: Path, wrists: Path, output: 
     write_json(temporary / "distributed_session.json", session)
     write_json(temporary / "time_alignment.json", report)
     manifest = {"format": "rosbag2", "storage_id": "mcap", "distributed": True, "require_global_pose": session.get("require_global_pose", True), "session_id": session["session_id"], "raw_parts": [str(wrists), str(ego)]}
-    if aux_topics:
-        local_manifest = wrists / "recording_manifest.json"
-        if local_manifest.is_file():
-            camera_config = json.loads(local_manifest.read_text()).get("camera_configuration")
-            if camera_config:
-                manifest["camera_configuration"] = camera_config
-    write_json(temporary / "recording_manifest.json", manifest)
+    camera_config = read_manifest(wrists).get("camera_configuration")
+    if isinstance(camera_config, dict) and camera_config:
+        manifest["camera_configuration"] = camera_config
+    write_json(temporary / MANIFEST_NAME, manifest)
     os.replace(temporary, output)
     staging.rmdir()
     return report

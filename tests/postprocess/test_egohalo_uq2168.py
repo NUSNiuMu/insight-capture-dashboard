@@ -236,6 +236,11 @@ def test_same_take_egohalo_uq2168(tmp_path, monkeypatch):
         take, time_alignment["common_start_ns"], time_alignment["common_end_ns"]).values())
     raw_ego = Path(coordinator._session["ego_copy_path"])
     raw_wrists = Path(coordinator._session["jetson_path"])
+    # Profiles without UQ2168 auxiliary topics also need their original camera
+    # configuration after the host switches to a different rig.
+    ordinary = tmp_path / "ordinary"
+    merge_session(coordinator._session, {**video, "required_aux_topics": []}, raw_ego, raw_wrists, ordinary)
+    assert json.loads((ordinary / "recording_manifest.json").read_text())["camera_configuration"] == settings
     new_required = {**video, "required_aux_topics": ["/uvc_left/camera/missing_fixture"]}
     with pytest.raises(RuntimeError, match="missing_fixture"):
         merge_session(coordinator._session, new_required, raw_ego, raw_wrists, tmp_path / "incomplete")

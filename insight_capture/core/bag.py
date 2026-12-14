@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from functools import lru_cache
+import json
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -18,6 +19,15 @@ def _metadata(contents: bytes) -> dict:
         return {}
     info = payload.get("rosbag2_bagfile_information", {})
     return info if isinstance(info, dict) else {}
+
+
+def read_manifest(bag: Path) -> dict:
+    """Older recordings may lack a readable, object-valued capture manifest."""
+    try:
+        payload = json.loads((bag / MANIFEST_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def read_metadata(bag: Path) -> dict:

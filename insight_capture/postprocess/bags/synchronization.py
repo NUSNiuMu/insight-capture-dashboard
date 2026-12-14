@@ -19,7 +19,9 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from insight_capture.media.ros_image import decode_color_image
 from insight_capture.core.bag import iter_messages, source_files, topic_types as bag_topic_types
-from insight_capture.core.bag import MANIFEST_NAME
+from insight_capture.core.bag import read_manifest
+from insight_capture.core.config import build_dashboard_config, load_setup
+from insight_capture.core.paths import CONFIG_ROOT
 from .playback import _read_bag_topics
 
 
@@ -388,13 +390,32 @@ def _select_recorded_streams(
     return selected_cameras, selected_poses
 
 
-def _recording_mode(bag_path: Path) -> str:
-    """Read the capture mode without making a damaged manifest break normal playback."""
-    try:
-        payload = json.loads((bag_path / MANIFEST_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return ""
-    return str(payload.get("recording_mode") or "") if isinstance(payload, dict) else ""
+def _playback_streams(topics, cameras, poses, manifest):
+    """Prefer the captured rig. For legacy bags use the best topic coverage."""
+    mode = str(manifest.get("recording_mode") or "")
+    captured = manifest.get("camera_configuration")
+    if isinstance(captured, dict) and captured.get("cameras"):
+        try:
+            rig = build_dashboard_config(captured)
+            return _select_recorded_streams(topics, rig["cameras"], rig["poses"], recording_mode=mode)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass  # Incomplete or obsolete configuration. Check the bag itself.
+
+    # Keep site labels, orientation and calibration on equal coverage.
+    best = None
+    for path in [None, *sorted((CONFIG_ROOT / "devices").glob("*/cameras.json"))]:
+        try:
+            if path is not None:
+                rig = build_dashboard_config(load_setup(path))
+                cameras, poses = rig["cameras"], rig["poses"]
+            streams = _select_recorded_streams(topics, cameras, poses, recording_mode=mode)
+        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if best is None or len(streams[0]) > len(best[0]):
+            best = streams
+    if best is None:
+        raise ValueError("bag contains no configured camera image topic for playback")
+    return best
 
 
 def _bag_topic_stamps(
@@ -500,23 +521,9 @@ class PreparedPlaybackManager:
             recording_manager._cleanup_if_exited_unlocked()
             if recording_manager.processes:
                 raise RuntimeError("Cannot prepare playback while recording is active.")
-        recording_mode = _recording_mode(bag_path)
-        manifest_path = bag_path / MANIFEST_NAME
-        if manifest_path.is_file():
-            try:
-                raw_config = json.loads(manifest_path.read_text()).get("camera_configuration") or {}
-            except (OSError, ValueError, AttributeError):
-                raw_config = {}
-            if raw_config.get("distributed_recording", {}).get("required_aux_topics"):
-                from insight_capture.core.config import build_dashboard_config
-                recorded = build_dashboard_config(raw_config)
-                cameras, poses = recorded["cameras"], recorded["poses"]
-        cameras, poses = _select_recorded_streams(
-            _read_bag_topics(bag_path),
-            cameras,
-            poses,
-            recording_mode=recording_mode,
-        )
+        manifest = read_manifest(bag_path)
+        recording_mode = str(manifest.get("recording_mode") or "")
+        cameras, poses = _playback_streams(_read_bag_topics(bag_path), cameras, poses, manifest)
         signature = _source_signature(bag_path)
         configuration = {
             "recording_mode": recording_mode,

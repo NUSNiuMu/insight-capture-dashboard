@@ -14,6 +14,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from insight_capture.core.bag import read_manifest
+from insight_capture.core.config import build_dashboard_config, load_setup
+from insight_capture.core.paths import CONFIG_ROOT
 from insight_capture.postprocess.bags.synchronization import (  # noqa: E402
     SCHEMA_VERSION,
     PreparedPlaybackManager,
@@ -22,7 +25,7 @@ from insight_capture.postprocess.bags.synchronization import (  # noqa: E402
     _decode_review_image,
     _nearest_indices,
     _playback_frame,
-    _recording_mode,
+    _playback_streams,
     _review_cells,
     _review_content_size,
     _select_recorded_streams,
@@ -269,14 +272,28 @@ class PreparedPlaybackTest(unittest.TestCase):
                 json.dumps({"recording_mode": "vio_calibration"}), encoding="utf-8"
             )
 
-            self.assertEqual(_recording_mode(bag), "vio_calibration")
+            self.assertEqual(read_manifest(bag)["recording_mode"], "vio_calibration")
 
     def test_recording_mode_ignores_invalid_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bag = Path(directory)
             (bag / "recording_manifest.json").write_text("{", encoding="utf-8")
 
-            self.assertEqual(_recording_mode(bag), "")
+            self.assertEqual(read_manifest(bag), {})
+
+    def test_playback_follows_the_recorded_profile_after_device_switch(self):
+        original = load_setup(CONFIG_ROOT / "devices/jetson-nx/cameras.json")
+        original["cameras"][0]["dashboard_label"] = "Site label"
+        recorded = build_dashboard_config(original)
+        topics = [item["topic"] for item in recorded["cameras"] + recorded["poses"]]
+        for profile in ("jetson-nx-egohalo", "jetson-nx-egohalo-insight1"):
+            live = build_dashboard_config(load_setup(CONFIG_ROOT / "devices" / profile / "cameras.json"))
+            for manifest in ({"camera_configuration": original}, {}, {"camera_configuration": {"cameras": [None]}}):
+                with self.subTest(profile=profile, recorded=bool(manifest)):
+                    cameras, poses = _playback_streams(topics, live["cameras"], live["poses"], manifest)
+                    self.assertEqual([item["topic"] for item in cameras + poses], topics)
+                    if manifest.get("camera_configuration") is original:
+                        self.assertEqual(cameras[0]["label"], "Site label")
 
     def test_cache_key_includes_playback_schema(self) -> None:
         signature = [{"name": "bag.mcap", "size": 10, "mtime_ns": 20}]
