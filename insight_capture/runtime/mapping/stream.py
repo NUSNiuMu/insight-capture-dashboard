@@ -41,19 +41,28 @@ def localization_stage(status, head=None):
         return state
     if not status.get("clock_ready"):
         return "waiting_clock"
+    fusion = status.get("fusion")
+    if not isinstance(fusion, dict):
+        fusion = {}
     if head is None:
         if state == "building":
             if status.get("raw_landmarks") and status.get("multiview_landmarks") == 0:
                 return "waiting_multiview"
             return "building"
         if state == "mapping" and status.get("localized") and status.get("map_point_count"):
-            return "mapping"
+            return "correcting" if fusion.get("correcting") else "mapping"
         return "waiting_pose"
-    if localization_stage(head) != "mapping":
+    head_stage = localization_stage(head)
+    if head_stage not in ("mapping", "correcting"):
         return "waiting_map"
     if any(head.get(key) is None or status.get(key) != head[key] for key in ("session_id", "generation")):
         return "waiting_map"
     if status.get("localized"):
+        if fusion.get("correcting") or head_stage == "correcting":
+            return "correcting"
+        if (status.get("geometric_match") and not status.get("confirmed")
+                and fusion.get("mode") == "awaiting_relocalization"):
+            return "awaiting_relocalization"
         if status.get("waiting_for_fresh_match"):
             return "reacquiring"
         if status.get("holding_map_correction") and tracking == "TRACKING_STATIC":

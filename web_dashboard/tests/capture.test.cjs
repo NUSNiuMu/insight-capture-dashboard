@@ -57,16 +57,21 @@ test('head progress and wrist evidence stay distinct from a current map match',(
   assert.equal(show('map_matched').tone,'ready');
   assert.equal(show('map_matched',false).text,'离线');
   assert.equal(show('tracking_lost').tone,'bad');
-  for(const stage of ['reacquiring','static_hold','updating','vio_only','waiting_map','insufficient_correspondences']){
+  for(const stage of ['reacquiring','static_hold','updating','vio_only','waiting_map','insufficient_correspondences',
+                      'correcting','awaiting_relocalization']){
     assert.equal(show(stage).tone,'pending');
   }
   assert.equal(show('reacquiring').text,'等待重新匹配');
+  assert.equal(show('correcting').text,'位姿修正中');
+  assert.equal(show('awaiting_relocalization').text,'等待交叉验证');
   assert.equal(show('static_hold').text,'静止保持');
   assert.equal(show().text,'已定位');
   assert.equal(calibrationStatus(head,null,true).text,'离线');
   try {
     setLanguage('en');
     assert.equal(show('static_hold').text,'Static hold');
+    assert.equal(show('correcting').text,'Correcting pose');
+    assert.equal(show('awaiting_relocalization').text,'Awaiting verification');
     assert.equal(calibrationStatus(head,mapping,true).text,'Mapped · 433 points');
   } finally { setLanguage('zh'); }
 });

@@ -270,19 +270,90 @@ def publish_frame(node, wrist_x=2.):
     node.publish_poses()
 
 
-def wrist_match(node, correction, *, stamp=None):
+def wrist_match(node, correction, *, stamp=None, verified=False):
     state = node.cameras["wrist"]
     odom = np.eye(4)
     odom[0, 3] = state.buffer.lookup(state.latest_source_ns).translation[0]
     matched_pose = odom.copy()
     matched_pose[0, 3] += correction
-    item = S(view="wrist", generation=node.generation, tracking_epoch=state.tracking_epoch,
+    item = S(view="wrist", generation=node.generation, input_generation=node.input_generation,
+             tracking_epoch=state.tracking_epoch,
              stamp_ns=node.now if stamp is None else stamp)
     return node.commit_result(item, {
-        "localized": True, "map_from_imu": matched_pose, "verified_relocalization": False,
+        "localized": True, "map_from_imu": matched_pose, "verified_relocalization": verified,
         "map_revision": 2, "matches": 22, "inliers": 16, "grid_cells": 5,
         "reprojection_rms_px": .8, "gripper_mask_height_ratio": 0.,
     }, odom)
+
+
+def test_sdk_translation_revision_reopens_static_wrist_for_a_fresh_exposure(mapper):
+    wrist = mapper.cameras["wrist"]
+    mapper.on_tracking("wrist", "TRACKING_STATIC")
+    publish_frame(mapper)
+    assert wrist.stationary_correction is not None
+    publish_frame(mapper, wrist_x=5.)
+    jump = mapper.now
+    assert wrist.odometry.revisions == 1
+    assert wrist.resume_after_ns == jump
+    assert not wrist_match(mapper, 10., stamp=jump)
+    publish_frame(mapper, wrist_x=5.01)
+    assert mapper.pose_publishers["wrist"].values[-1].pose.position.x == pytest.approx(12.01)
+    assert not wrist_match(mapper, 10.2)
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert status["geometric_match"] and not status["confirmed"]
+    assert status["reason"] == "awaiting_relocalization"
+    assert status["waiting_for_fresh_match"]
+    assert wrist_match(mapper, 10.2, verified=True)
+    assert wrist.resume_after_ns is None
+
+
+def test_motion_cannot_refreeze_or_erase_an_accepted_large_correction(mapper):
+    wrist = mapper.cameras["wrist"]
+    mapper.on_tracking("wrist", "TRACKING_STATIC")
+    publish_frame(mapper)
+    mapper.on_tracking("wrist", "TRACKING")
+    publish_frame(mapper)
+    assert wrist_match(mapper, 10.3, verified=True)
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert status["confirmed"] and status["tracking_mode"] == "vio_only"
+    assert status["fusion"]["injection_remaining_mm"] == pytest.approx(300.)
+    assert status["fusion"]["correcting"]
+    mapper.on_tracking("wrist", "TRACKING_STATIC")
+    publish_frame(mapper)
+    mapper.on_tracking("wrist", "TRACKING")
+    assert wrist.stationary_correction is None
+    publish_frame(mapper)
+    assert not wrist_match(mapper, 12.)
+    assert wrist.fusion.posterior[0, 3] == pytest.approx(10.3)
+    for _ in range(30):
+        publish_frame(mapper)
+    poses = mapper.pose_publishers["wrist"].values
+    x = np.array([p.pose.position.x for p in poses])
+    ts = np.array([p.header.stamp.sec + p.header.stamp.nanosec * 1e-9 for p in poses])
+    assert np.all(np.diff(x) >= -1e-9)
+    assert np.all(np.diff(x) <= .15 * np.diff(ts) + 1e-9)
+    assert x[-1] == pytest.approx(12.3, abs=.0001)
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert not status["fusion"]["correcting"]
+    assert status["waiting_for_fresh_match"]
+
+
+def test_wrist_status_reports_prediction_while_common_pose_is_correcting(mapper):
+    assert wrist_match(mapper, 10.)
+    mapper.publish_status()
+    sink = mapper.status_publishers["wrist"]
+    assert json.loads(sink.values[-1].data)["tracking_mode"] == "map_match"
+    head = mapper.cameras["head"]
+    correction = np.eye(4)
+    correction[1, 3] = .3
+    assert head.fusion.observe(correction, np.eye(4), mapper.now, mapper.now, verified=True)
+    mapper.publish_status()
+    wrist = json.loads(sink.values[-1].data)
+    assert wrist["confirmed"] and not wrist["fusion"]["correcting"]
+    assert wrist["tracking_mode"] == "vio_only"
 
 
 def test_stationary_wrist_holds_its_map_transform_and_uses_its_vio(mapper):
@@ -294,7 +365,8 @@ def test_stationary_wrist_holds_its_map_transform_and_uses_its_vio(mapper):
 
     head_pose, wrist_pose, wrist_odom = np.eye(4), np.eye(4), np.eye(4)
     head_pose[0, 3], wrist_pose[0, 3], wrist_odom[0, 3] = .020, 12.030, 2.
-    assert mapper.commit_result(S(view="head", generation=0, tracking_epoch=0, stamp_ns=mapper.now), {
+    assert mapper.commit_result(S(view="head", generation=0, input_generation=0,
+                                  tracking_epoch=0, stamp_ns=mapper.now), {
         "mapped": True, "map_from_imu": head_pose, "verified_relocalization": True,
         "map_revision": 2, "landmarks": 20, "raw_landmarks": 20, "keyframes": 3,
         "localization_ready": True, "wrist_updates": [{
@@ -398,15 +470,22 @@ def test_startup_without_a_previous_vio_session_does_not_reset_a_map(mapper, nam
     assert not mapper.backend_calls
 
 @pytest.mark.parametrize("name", ["head", "wrist"])
-def test_inflight_old_epoch_result_cannot_restore_invalidated_calibration(mapper, name):
-    item = S(view=name, generation=mapper.generation,
+@pytest.mark.parametrize("renew", [False, True])
+def test_inflight_result_cannot_cross_an_sdk_restart_or_input_renewal(mapper, name, renew):
+    item = S(view=name, generation=mapper.generation, input_generation=mapper.input_generation,
              tracking_epoch=mapper.cameras[name].tracking_epoch, stamp_ns=mapper.now)
-    mapper.on_tracking(name, "RESTARTING")
+    if renew:
+        mapper.on_input_reconnect()
+    else:
+        mapper.on_tracking(name, "RESTARTING")
     result = {"mapped": True, "localized": True, "verified_relocalization": True,
               "map_from_imu": np.eye(4).tolist(), "map_revision": 7,
               "landmarks": 20, "wrist_updates": [], "localization_ready": True,
               "keyframes": 3, "raw_landmarks": 20}
     assert mapper.commit_result(item, result, np.eye(4)) is False
+    calls = len(mapper.backend_calls)
+    assert mapper.request(item, "map" if name == "head" else "localize") is None
+    assert len(mapper.backend_calls) == calls
 
 def test_wrist_reacquires_using_only_a_new_geometric_match(mapper):
     mapper.on_tracking("wrist", "RESTARTING")
@@ -488,6 +567,18 @@ def test_wall_clock_correction_restarts_common_ticks_without_replaying_missed_ti
         poses = mapper.pose_publishers[name].values
         assert poses and abs(poses[-1].header.stamp.sec - mapper.now // 1_000_000_000) <= 1
     assert mapper.pose_publishers['wrist'].values[-1].pose.position.x == pytest.approx(12.)
+    # A posterior accepted in the new time domain must start moving right
+    # away, even if the old wall clock was several seconds ahead.
+    ticks.additions = 0
+    assert wrist_match(mapper, 10.3, stamp=mapper.cameras["wrist"].latest_source_ns, verified=True)
+    mapper.now += 100_000_000
+    for name in mapper.names:
+        msg = message(11, 2. if name == "wrist" else 0.)
+        msg.header.stamp.nanosec = 110_000_000
+        mapper.on_frame_pose(name, msg.header, msg.pose)
+    mapper.publish_poses()
+    assert 12. < mapper.pose_publishers["wrist"].values[-1].pose.position.x <= 12.015001
+    assert mapper.cameras["head"].fusion.covariance[0, 0] < .001
 
 
 def test_clock_restart_resets_wrist_image_sampling_deadline(mapper):
@@ -499,7 +590,7 @@ def test_clock_restart_resets_wrist_image_sampling_deadline(mapper):
 def test_no_wrist_extraction_or_wait_for_pose_while_map_builds(mapper):
     mapper.reset_map(None, None)
     mapper.backend_calls.clear()
-    mapper.prepare(S(view="wrist", generation=mapper.generation, tracking_epoch=0))
+    mapper.prepare(S(view="wrist", generation=mapper.generation, input_generation=0, tracking_epoch=0))
     assert mapper.cameras["wrist"].diagnostics["reason"] == "map_not_ready"
     assert mapper.backend_calls == []
     assert not mapper.prepared.pending
@@ -507,7 +598,7 @@ def test_no_wrist_extraction_or_wait_for_pose_while_map_builds(mapper):
 
 
 def test_no_match_resumes_with_next_rank_only_for_this_wrist(mapper):
-    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, tracking_epoch=0)
+    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, input_generation=0, tracking_epoch=0)
     assert not mapper.commit_result(item, {
         "map_revision": 2, "localized": False, "reason": "no_geometric_match",
         "reference_attempts": 2, "best_support": 4, "next_reference": 2,

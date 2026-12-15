@@ -3,6 +3,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+RELOCALIZATION_DISTANCE_M = .05
+
+
 def _skew(v):
     x, y, z = v
     return np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
@@ -24,15 +27,37 @@ class PoseCorrectionFilter:
         self.influence = np.zeros((6, 6))
         self.cov_stamp = self.output_stamp = 0
         self.valid = False
-        self.diagnostics = {"mode": "uninitialized"}
+        self._decision = {"mode": "uninitialized"}
+
+    @property
+    def settled(self):
+        return self.valid and np.allclose(self.posterior @ self.native, self.emitted @ self.native,
+                                          atol=1e-4, rtol=0)
+
+    @property
+    def diagnostics(self):
+        # A newly accepted solution can still be far from the published camera.
+        # Report the current residual even before the next output tick.
+        if not self.valid:
+            return self._decision.copy()
+        remaining = _innovation(self.emitted @ self.native, self.posterior @ self.native)
+        distance = float(np.linalg.norm(remaining[:3]))
+        angle = float(np.rad2deg(np.linalg.norm(remaining[3:])))
+        return {**self._decision, "injection_remaining_mm": distance * 1000,
+                "injection_remaining_deg": angle,
+                "correcting": distance > RELOCALIZATION_DISTANCE_M or angle > 1.}
 
     def suspend(self, reason):
         self.valid = False
-        self.diagnostics = {"mode": "invalid", "reason": reason}
+        self._decision = {"mode": "invalid", "reason": reason}
+
+    def rebase_clock(self, stamp):
+        """Keep the estimate and remaining correction across a clock adjustment."""
+        self.cov_stamp = self.output_stamp = stamp
 
     def reject(self, reason):
-        self.diagnostics = {"mode": "predicting" if self.valid else "uninitialized",
-                            "accepted": False, "reason": reason}
+        self._decision = {"mode": "predicting" if self.valid else "uninitialized",
+                          "accepted": False, "reason": reason}
 
     def _predict(self, native, stamp):
         if self.posterior is None or stamp <= self.cov_stamp:
@@ -58,7 +83,7 @@ class PoseCorrectionFilter:
             estimate, measurement = self.posterior @ native, correction @ native
             innovation = _innovation(estimate, measurement)
             distance = float(np.linalg.norm(innovation[:3]))
-            if distance <= .05:
+            if distance <= RELOCALIZATION_DISTANCE_M:
                 gain = np.linalg.solve((self.covariance + self.measurement_noise).T,
                                        self.covariance.T).T
                 delta = gain @ innovation
@@ -86,7 +111,7 @@ class PoseCorrectionFilter:
             self.raw = correction.copy()
             self.anchor = native.copy()
             self.source_ns = source_ns
-        self.diagnostics = {"mode": mode, "accepted": accepted, "innovation_mm": distance * 1000}
+        self._decision = {"mode": mode, "accepted": accepted, "innovation_mm": distance * 1000}
         return accepted
 
     def revise(self, correction, native, stamp, source_ns):
@@ -96,7 +121,8 @@ class PoseCorrectionFilter:
             return False
         self._predict(native, stamp)
         distance = float(np.linalg.norm(_innovation(self.raw @ native, correction @ native)[:3]))
-        if distance <= .05:
+        accepted = distance <= RELOCALIZATION_DISTANCE_M
+        if accepted:
             delta = self.influence @ _innovation(self.raw @ self.anchor, correction @ self.anchor)
             estimate = self.posterior @ native
             estimate[:3, 3] += delta[:3]
@@ -106,14 +132,12 @@ class PoseCorrectionFilter:
             reset[3:, 3:] += .5 * _skew(delta[3:])
             self.covariance = reset @ self.covariance @ reset.T
             self.influence = reset @ self.influence
+            self.raw = correction.copy()
             mode = "map_revision"
         else:
             mode = "awaiting_relocalization"
-        if distance <= .05:
-            self.raw = correction.copy()
-        self.diagnostics = {"mode": mode, "accepted": distance <= .05,
-                            "innovation_mm": distance * 1000}
-        return distance <= .05
+        self._decision = {"mode": mode, "accepted": accepted, "innovation_mm": distance * 1000}
+        return accepted
 
     def output(self, native, stamp, *, speed=.15, lever_arm=0.):
         if not self.valid:
@@ -130,5 +154,4 @@ class PoseCorrectionFilter:
         emitted[:3, :3] = Rotation.from_rotvec(fraction * difference[3:]).as_matrix() @ emitted[:3, :3]
         self.emitted = emitted @ np.linalg.inv(native)
         self.output_stamp = max(self.output_stamp, stamp)
-        self.diagnostics["injection_remaining_mm"] = float(np.linalg.norm(target[:3, 3] - emitted[:3, 3]) * 1000)
         return self.emitted.copy()

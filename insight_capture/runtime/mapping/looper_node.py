@@ -104,6 +104,11 @@ class CameraState:
     last_pose_reset_wall_ns: int = 0
     last_pose_tick: int | None = None
 
+    def wait_for_new_match(self):
+        self.resume_after_ns = self.latest_source_ns
+        self.next_image = 0
+        self.diagnostics.pop("next_reference", None)
+
 
 class LooperNode(Node):
     def __init__(self, args):
@@ -445,12 +450,12 @@ class LooperNode(Node):
                           or state.correction is not None))
             if (name != self.head and tracking == "TRACKING" and state.tracking != tracking
                     and (state.tracking == "TRACKING_STATIC" or state.stationary_correction is not None)):
-                state.resume_after_ns = state.latest_source_ns
-                state.next_image = 0
-                state.diagnostics.pop("next_reference", None)
+                state.wait_for_new_match()
                 head_correction = self.cameras[self.head].correction
+                # A brief static SDK report must not freeze a partially
+                # injected relocalization or replace its target on resume.
                 if (state.stationary_correction is None and state.correction is not None
-                        and head_correction is not None):
+                        and head_correction is not None and state.fusion.settled):
                     state.stationary_correction = head_correction @ state.correction
             state.tracking = tracking
         if reset:
@@ -510,9 +515,13 @@ class LooperNode(Node):
         with self.lock:
             clock_was_ready = state.clock.ready
             state.clock.observe(source, received)
+            clock_started = not clock_was_ready and state.clock.ready
+            if clock_started:
+                # A wall-clock step is neither motion nor elapsed process time.
+                state.fusion.rebase_clock(source + state.clock.offset_ns)
             state.last_raw_source_ns = source
             state.last_raw_received_ns = received
-        if not clock_was_ready and state.clock.ready:
+        if clock_started:
             self.events.changed("source_clock", name, "ready", "Initial VIO clock samples collected")
 
     def on_imu(self, name, message):
@@ -534,6 +543,12 @@ class LooperNode(Node):
             state.buffer.append(sample)
             state.latest_source_ns = sample.stamp_ns
             state.last_vio_received_ns = self.get_clock().now().nanoseconds
+            if name != self.head and state.odometry.revision_streak:
+                # The SDK can revise its origin even while reporting STATIC.
+                # Keep VIO output, but require a post-revision image to re-anchor.
+                state.wait_for_new_match()
+                state.diagnostics = {"state": "predicting" if state.correction is not None else "searching",
+                                     "reason": "odometry_revision", "geometric_match": False, "confirmed": False}
 
     def publish_poses(self):
         with self.lock:
@@ -596,10 +611,8 @@ class LooperNode(Node):
                         correction = state.stationary_correction
                         if correction is None:
                             correction = head.correction @ state.correction
-                            native = anchors[name]
                             if (state.tracking == "TRACKING_STATIC" and state.resume_after_ns is None
-                                    and np.allclose(state.fusion.posterior @ native, state.correction @ native,
-                                                    atol=1e-4, rtol=0)):
+                                    and state.fusion.settled):
                                 state.stationary_correction = correction.copy()
                     corrections[name] = (state.tracking_epoch, correction.copy())
                 # Late VIO samples use the correction recorded for their tick.
@@ -641,9 +654,7 @@ class LooperNode(Node):
 
     def request(self, item, command, **metadata):
         with self.processing:
-            if (item.generation != self.generation
-                    or item.tracking_epoch != self.cameras[item.view].tracking_epoch
-                    or item.stamp_ns < self.cameras[item.view].reset_source_ns):
+            if not self.current_input(item) or item.stamp_ns < self.cameras[item.view].reset_source_ns:
                 return None
             if command == "localize":
                 # A failed live search may yield after one wrist interval.
@@ -698,8 +709,7 @@ class LooperNode(Node):
     def commit_result(self, item, result, odom_from_imu):
         state = self.cameras[item.view]
         with self.lock:
-            if (result is None or item.generation != self.generation
-                    or item.tracking_epoch != state.tracking_epoch):
+            if result is None or not self.current_input(item):
                 return False
             if item.view == self.head:
                 if result["mapped"]:
@@ -756,9 +766,12 @@ class LooperNode(Node):
                     state.resume_after_ns = None
                     state.last_match = time.monotonic()
                 state.map_revision = result["map_revision"]
+                reason = result.get("reason")
+                if result["localized"] and not confirmed:
+                    reason = state.fusion.diagnostics["mode"]
                 state.diagnostics = {"state": "tracking" if state.correction is not None else "searching",
                                      "geometric_match": result["localized"], "confirmed": bool(confirmed),
-                                     "reason": result.get("reason"),
+                                     "reason": reason,
                                      **{key: result[key] for key in MATCH_DETAILS if key in result}}
             return item.view == self.head or confirmed
 
@@ -773,7 +786,7 @@ class LooperNode(Node):
         state = self.cameras[item.view]
         if item.view != self.head:
             with self.lock:
-                if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
+                if not self.current_input(item):
                     return
                 if not self.ready or not self.stats.get("localization_ready"):
                     if state.correction is None:
@@ -788,8 +801,7 @@ class LooperNode(Node):
         except TransformException as exc:
             self.wait_for_inputs(item.view, [str(exc)])
             return
-        if (not configured or item.generation != self.generation
-                or item.tracking_epoch != self.cameras[item.view].tracking_epoch):
+        if not configured or not self.current_input(item):
             return
         if item.view != self.head and not self.wrist_match_allowed(state, item.stamp_ns):
             return
@@ -832,7 +844,7 @@ class LooperNode(Node):
 
     def prepare_mono(self, item, state):
         with self.lock:
-            if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
+            if not self.current_input(item):
                 return
             info = state.info
             identity = (info.header.frame_id, self.head_image_size)
@@ -841,14 +853,14 @@ class LooperNode(Node):
             rotation = np.asarray(info.r).reshape(3, 3)
             model, maps, center = wrist_rectification(info.k, info.d, rotation, identity[1])
             with self.processing, self.lock:
-                if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
+                if not self.current_input(item):
                     return
                 self.backend.request("camera", camera_id=self.names.index(item.view) + 1, camera=model)
                 state.geometry_id, state.rectification_maps, state.center = identity, maps, center
         image = calibrated_jpeg(item.images[0], info)
         if image is None:
             with self.lock:
-                if item.generation == self.generation and item.tracking_epoch == state.tracking_epoch:
+                if self.current_input(item):
                     state.diagnostics = {"state": "waiting_for_inputs", "reason": "uvc_image_calibration_mismatch"}
             return
         rectified = cv2.remap(image, *state.rectification_maps, cv2.INTER_LINEAR)
@@ -866,8 +878,7 @@ class LooperNode(Node):
                               camera_id=camera_id, stamp_ns=item.stamp_ns, tracking_epoch=item.tracking_epoch,
                               odom_from_imu=np.eye(4).tolist())
         with self.lock:
-            if (result is None or item.generation != self.generation or item.tracking_epoch != state.tracking_epoch
-                    or time.monotonic() - item.received >= 1.):
+            if result is None or not self.current_input(item) or time.monotonic() - item.received >= 1.:
                 return
             head_correction = self.cameras[self.head].correction
             geometric_match = result["localized"]
@@ -914,13 +925,12 @@ class LooperNode(Node):
         if item.view == self.head and result["mapped"] and state.clock.ready and time.monotonic() - self.last_geometry >= 1.:
             geometry = self.request(item, "geometry")
             with self.lock:
-                if (geometry is not None and item.generation == self.generation
-                        and item.tracking_epoch == state.tracking_epoch and state.clock.ready):
+                if geometry is not None and self.current_input(item) and state.clock.ready:
                     self.publish_geometry(item.images[0], geometry["arrays"])
                     self.last_geometry = time.monotonic()
 
     def current_input(self, item):
-        # Extraction may complete after a reconnect cleared both queues.
+        # Feature extraction or a backend request can outlive both queues.
         return (item.input_generation == self.input_generation and item.generation == self.generation
                 and item.tracking_epoch == self.cameras[item.view].tracking_epoch)
 
@@ -956,6 +966,7 @@ class LooperNode(Node):
     def publish_status(self):
         with self.lock:
             now = self.get_clock().now().nanoseconds
+            head_fusion = self.cameras[self.head].fusion.diagnostics
             for name, state in self.cameras.items():
                 payload = self.stats if name == self.head else state.diagnostics
                 if state.mono:
@@ -965,7 +976,7 @@ class LooperNode(Node):
                              and state.tracking in {"TRACKING", "TRACKING_STATIC"}
                              and 0 <= now - state.last_vio_received_ns <= 2_000_000_000)
                 payload = {**payload, "algorithm": "LooperVIO", "localized": localized,
-                           "fusion": state.fusion.diagnostics,
+                           "fusion": head_fusion if name == self.head else state.fusion.diagnostics,
                            "odometry": state.odometry.diagnostics,
                            "camera": name, "tracking_status": state.tracking, "generation": self.generation,
                            "tracking_epoch": state.tracking_epoch,
@@ -987,9 +998,11 @@ class LooperNode(Node):
                     payload["match_age_sec"] = age
                     payload["holding_map_correction"] = state.stationary_correction is not None
                     payload["waiting_for_fresh_match"] = state.resume_after_ns is not None
+                    matched = (state.stationary_correction is None and state.resume_after_ns is None
+                               and not head_fusion.get("correcting") and not payload["fusion"].get("correcting")
+                               and payload.get("confirmed") and age is not None and age < 1.)
                     payload["tracking_mode"] = ("unlocalized" if not localized else
-                        "map_match" if state.stationary_correction is None and payload.get("confirmed")
-                            and age is not None and age < 1. else "vio_only")
+                                                "map_match" if matched else "vio_only")
                 self.status_publishers[name].publish(String(data=json.dumps(payload)))
 
     def publish_mono_status(self, name, state):

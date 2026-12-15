@@ -332,6 +332,7 @@ QVariantMap Dashboard::localizationSummary(const QVariantMap &status, bool vioFr
         return result("waiting_tracking", "SDK tracking lost", warning);
     if (!status.value("clock_ready").toBool())
         return result("waiting_clock", "Synchronizing clock", waiting);
+    if (stage == "correcting") return result(stage, "Correcting pose", warning);
     if (head) {
         if (stage == "waiting_multiview") return result(stage, "Waiting for shared features", warning);
         if (stage == "building" && status.contains("required_landmarks"))
@@ -347,6 +348,7 @@ QVariantMap Dashboard::localizationSummary(const QVariantMap &status, bool vioFr
         static const QHash<QString, QString> labels{
             {"updating", "Updating pose"}, {"static_hold", "Static hold"},
             {"reacquiring", "Waiting for a new match"}, {"vio_only", "VIO prediction"},
+            {"awaiting_relocalization", "Awaiting verification"},
             {"no_supported_reference", "Too few reference points"},
             {"insufficient_query_features", "Too few image features"},
             {"insufficient_correspondences", "Too few shared features"},
@@ -388,6 +390,11 @@ void Dashboard::updateLocalization() {
         if (reason.isEmpty())
             reason = missing.isEmpty() ? status.value("reason").toString() : missing.join("\n");
         if (!reason.isEmpty()) details << reason;
+        const auto fusion = status.value("fusion").toMap();
+        if (fusion["correcting"].toBool())
+            details << QString("Remaining correction %1 mm, %2°")
+                .arg(fusion["injection_remaining_mm"].toDouble(), 0, 'f', 1)
+                .arg(fusion["injection_remaining_deg"].toDouble(), 0, 'f', 1);
         if (status.value("online").toBool() && head && status.contains("map_update_hz"))
             details << QString("Map updates %1 Hz · Input reconnects %2\nLast reset: %3")
                 .arg(status["map_update_hz"].toDouble()).arg(status["transport_renewals"].toInt())

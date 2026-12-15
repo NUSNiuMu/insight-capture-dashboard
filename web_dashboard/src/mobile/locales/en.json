@@ -725,6 +725,8 @@
   "正在更新定位": "Updating pose",
   "静止保持": "Static hold",
   "等待重新匹配": "Waiting for a new match",
+  "位姿修正中": "Correcting pose",
+  "等待交叉验证": "Awaiting verification",
   "VIO 推算": "VIO prediction",
   "参考帧地图点不足": "Too few reference points",
   "画面特征不足": "Too few image features",

@@ -89,6 +89,9 @@ int main(int argc, char **argv) {
                         {"map_update_hz", 0.35}, {"transport_renewals", 2}, {"localization_stage", "building"}};
                     QJsonObject wrist{{"online", true}, {"clock_ready", true}, {"tracking_status", "TRACKING_STATIC"},
                         {"tracking_mode", "map_match"}, {"confirmed", true}, {"localization_stage", wristStage}};
+                    if (wristStage == "correcting")
+                        wrist["fusion"] = QJsonObject{{"correcting", true}, {"injection_remaining_mm", 120.},
+                                                      {"injection_remaining_deg", 1.3}};
                     data = {{"map_point_count", 1}, {"statuses", QJsonObject{{"insight9", head}, {"insight1_b", wrist}}}};
                 } else if (path == "/api/recording/status") {
                     data = {{"recording", fixtureRecording}, {"merge_state", mergeState},
@@ -128,6 +131,12 @@ int main(int argc, char **argv) {
     wristStage = "static_hold";
     if (!waitFor([&] { return localization("insight1_b")["label"] == "Static hold"; })) return 51;
     const auto holdColor = localization("insight1_b")["color"];
+    wristStage = "awaiting_relocalization";
+    if (!waitFor([&] { return localization("insight1_b")["label"] == "Awaiting verification"; })) return 53;
+    wristStage = "correcting";
+    if (!waitFor([&] { return localization("insight1_b")["label"] == "Correcting pose" &&
+            localization("insight1_b")["detail"].toString().contains("120.0 mm, 1.3°") &&
+            localization("insight1_b")["color"] == holdColor; })) return 54;
     wristStage = "map_matched";
     if (!waitFor([&] { return localization("insight1_b")["mode"] == "map_matched" &&
             localization("insight1_b")["color"] != holdColor; })) return 52;

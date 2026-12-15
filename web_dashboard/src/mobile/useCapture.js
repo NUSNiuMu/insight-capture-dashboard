@@ -7,6 +7,7 @@ const mapStages={
   waiting_for_inference:'等待推理服务',waiting_for_inputs:'等待建图数据',waiting_for_frame_pose:'等待图像对应位姿',
   waiting_clock:'等待校时',waiting_pose:'等待定位数据',waiting_multiview:'等待多帧共视',waiting_map:'等待头部地图',
   map_matched:'已匹配地图',updating:'正在更新定位',static_hold:'静止保持',reacquiring:'等待重新匹配',
+  correcting:'位姿修正中',awaiting_relocalization:'等待交叉验证',
   vio_only:'VIO 推算',no_supported_reference:'参考帧地图点不足',insufficient_query_features:'画面特征不足',
   insufficient_correspondences:'共同特征不足',geometry_rejected:'几何验证未通过',searching:'正在匹配地图',
 };
