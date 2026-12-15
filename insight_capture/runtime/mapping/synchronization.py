@@ -12,12 +12,14 @@ import math
 import threading
 from collections import deque
 from dataclasses import dataclass
+from operator import attrgetter
 from typing import Deque, Generic, Optional, Tuple, TypeVar
 
 from .geometry import PoseSample, interpolate_pose
 
 
 T = TypeVar("T")
+_stamp = attrgetter("stamp_ns")
 
 
 class SourceClock:
@@ -91,18 +93,19 @@ class PoseBuffer:
         """Return an interpolated pose, or ``None`` when no tight bracket exists."""
 
         stamp_ns = int(stamp_ns)
+        # Most calls are for the newest pose or its immediate predecessor.
+        # Only retain the immutable samples needed for interpolation.
         with self._lock:
-            samples = tuple(self._samples)
-        if not samples:
-            return None
-        stamps = [sample.stamp_ns for sample in samples]
-        index = bisect.bisect_left(stamps, stamp_ns)
-        if index < len(samples) and samples[index].stamp_ns == stamp_ns:
-            return samples[index]
-        # 不外推到缓存范围之外；缺少包围样本时由调用方等待后续 VIO。
-        if index == 0 or index == len(samples):
-            return None
-        first, second = samples[index - 1], samples[index]
+            samples = self._samples
+            if not samples or stamp_ns > samples[-1].stamp_ns or stamp_ns < samples[0].stamp_ns:
+                return None
+            if stamp_ns == samples[-1].stamp_ns:
+                return samples[-1]
+            index = bisect.bisect_left(samples, stamp_ns, key=_stamp)
+            second = samples[index]
+            if second.stamp_ns == stamp_ns:
+                return second
+            first = samples[index - 1]
         if (
             stamp_ns - first.stamp_ns > self._max_bracket_gap_ns
             or second.stamp_ns - stamp_ns > self._max_bracket_gap_ns

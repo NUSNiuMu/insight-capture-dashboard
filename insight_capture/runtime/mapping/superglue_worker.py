@@ -183,7 +183,7 @@ class InferenceServer:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", default="/run/superglue/matcher.sock")
+    parser.add_argument("--socket", default=os.getenv("INSIGHT_SUPERGLUE_SOCKET") or "/run/superglue/matcher.sock")
     parser.add_argument("--keypoint-threshold", type=float, default=0.005)
     parser.add_argument("--engine-dir", default="/opt/insight/engines")
     return parser

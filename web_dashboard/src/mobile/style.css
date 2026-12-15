@@ -169,6 +169,7 @@ select, input { width: 100%; min-height: 46px; border: 1px solid #7b8494; border
 .text-link {background:transparent;color:#596273;font-size: 0.75rem;padding:6px;min-height:32px}
 .calibration-row,.device-row {display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid #edf0f3;font-size: 0.8125rem}
 .calibration-row strong {color:#17663d;font-weight:500}.bad,.calibration-row strong.bad {color:#a52118}
+.calibration-row strong.pending {color:#895609}
 .device-row small {display:block;color:#596273;margin-top:5px;font-size: 0.75rem}
 .device-row>span {color:#596273;text-align:right}.storage-path {font-size: 0.75rem;overflow-wrap:anywhere;color:#596273}
 .device-cameras h2 { margin: 0 0 12px; font-size: 1.125rem; }

@@ -1,5 +1,6 @@
 // Copyright 2020 DeepMirror Inc. All rights reserved.
 #include "vio/map/loop_closure.h"
+#include <chrono>
 #include <memory>
 #include <vector>
 #include <Eigen/Eigenvalues>
@@ -150,7 +151,7 @@ bool LoopClosure::Process(KeyFrame* cur_kf) {
     // Bind the two map regions after correction instead of retaining duplicates.
     std::vector<MapPoint*> loop_points;
     for(auto point:loop_frm0->map_points(loop_frm0->master_cam_id()))
-      if(point && !point->IsBad() && point->NumOfObs()>=3 && point->state().refined)
+      if(point && point->UsableForLocalization())
         loop_points.push_back(point);
     ORBMatcher fusion(60,100,.8);
     fusion.Fuse(cur_kf,loop_points,3.,"loop fusion");
@@ -164,17 +165,45 @@ bool LoopClosure::Process(KeyFrame* cur_kf) {
   return true;
 }
 
-std::optional<dm::math::Rigid3d> LoopClosure::Localize(KeyFrame* query, const MatchReference& match) {
+std::optional<dm::math::Rigid3d> LoopClosure::Localize(
+    KeyFrame* query, const MatchReference& match, ReferenceSearch& search) {
   evidence_={};
-  auto candidates = map_->RetrieveSimilarFrames(query->bow_vecs(query->master_cam_id()), 5);
+  if (query->FeatureSize(query->master_cam_id()) < kLocalizationMinInliers) return std::nullopt;
+  const auto started = std::chrono::steady_clock::now();
+  // Rank first, then fill all five slots with references that could pass PnP.
+  // A high appearance score alone says nothing about multi-view support.
+  std::vector<KeyFrame*> references;
+  for (const auto& candidate : map_->RetrieveSimilarFrames(
+           query->bow_vecs(query->master_cam_id()), map_->KeyFramesSize())) {
+    auto* frame = candidate.kf;
+    std::set<FeatureId> support;
+    for (auto* point : frame->map_points(frame->master_cam_id())) {
+      if (point && point->UsableForLocalization()) support.insert(point->point_id());
+      if (support.size() >= kLocalizationMinInliers) break;
+    }
+    if (support.size() >= kLocalizationMinInliers) references.push_back(frame);
+    if (references.size() == 5) break;
+  }
   std::vector<std::pair<dm::math::Rigid3d,Evidence>> hypotheses;
-  for (const auto& candidate : candidates) {
-    auto matched = match(candidate.kf);
+  for (size_t i = 0; i < references.size(); ++i) {
+    const size_t rank = (search.offset + i) % references.size();
+    // Yield only an unsuccessful live search. Once a pose exists, finish
+    // cross-checking this same exposure. Offline queries have no time budget.
+    if (i && hypotheses.empty() && search.budget_ms &&
+        std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(search.budget_ms)) {
+      search.next_offset = rank;
+      break;
+    }
+    auto* reference = references[rank];
+    auto matched = match(reference);
+    ++search.attempts;
+    const size_t support = std::count_if(matched.begin(), matched.end(), [](auto p) { return p; });
+    search.best_support = std::max(search.best_support, support);
     auto initial = EstimatePose(query, matched, kLocalizationMinInliers);
     if (!initial) continue;
-    auto refined = OptimizeLoopPose(query, candidate.kf, *initial, kLocalizationMinInliers);
+    auto refined = OptimizeLoopPose(query, reference, *initial, kLocalizationMinInliers);
     if (!refined) continue;
-    evidence_.reference=candidate.kf;
+    evidence_.reference=reference;
     evidence_.verified_references=1;
     const auto camera_pose=*refined*KeyFrame::Extrinsic(query->master_cam_id());
     for(auto& previous:hypotheses) {
@@ -296,8 +325,7 @@ std::optional<dm::math::Rigid3d> LoopClosure::OptimizeLoopPose(KeyFrame* query_k
   if (!kfs.empty()) loop_kfs.insert(kfs.begin(), kfs.end());
   map_->AcquireMptMutex();
   for (auto& kf : loop_kfs) {
-    auto mpts = kf->map_points(kf->master_cam_id());
-    for (auto& mpt : mpts) {
+    for (auto* mpt : kf->map_points(kf->master_cam_id())) {
       if (!mpt || mpt->IsBad()) continue;
       mpt->set_forced_retention(true);
       local_mpts.insert(mpt);
@@ -317,12 +345,12 @@ std::optional<dm::math::Rigid3d> LoopClosure::RefinePose(KeyFrame* query_kf,
   evidence_={};
   size_t matched_cnt=0;
   for(auto point:matched_mpts)
-    matched_cnt+=point && !point->IsBad() && point->NumOfObs()>=3 && point->state().refined;
+    matched_cnt+=point && point->UsableForLocalization();
   if(matched_cnt<minimum_inliers) return std::nullopt;
 
   ceres::Problem problem;
   auto query_cam = query_kf->master_cam_id();
-  auto xys = query_kf->key_points_undistorted(query_cam);
+  const auto& xys = query_kf->key_points_undistorted(query_cam);
   Eigen::Vector6d opt_pose = RigidToVector(query_Twi);
   ceres::Manifold* local_parameterization = new dm::vio::PoseManifold();
   problem.AddParameterBlock(opt_pose.data(), 6, local_parameterization);
@@ -335,8 +363,7 @@ std::optional<dm::math::Rigid3d> LoopClosure::RefinePose(KeyFrame* query_kf,
   std::vector<ceres::ResidualBlockId> residuals(matched_mpts.size(), nullptr);
 
   for (size_t i = 0; i < matched_mpts.size(); i++) {
-    if (!matched_mpts[i] || matched_mpts[i]->IsBad() ||
-        matched_mpts[i]->NumOfObs()<3 || !matched_mpts[i]->state().refined) continue;
+    if (!matched_mpts[i] || !matched_mpts[i]->UsableForLocalization()) continue;
     pt3ds[i] = matched_mpts[i]->WorldPoint3d();
     ceres::CostFunction* projection_cost_function = new dm::vio::CameraProjectionFactor(
         extrinsic, xys[i], Eigen::Vector2d(1.0, 1.0));

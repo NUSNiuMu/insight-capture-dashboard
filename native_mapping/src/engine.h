@@ -25,6 +25,7 @@ class Engine {
   std::set<int> configured_cameras_;
   uint64_t last_map_stamp_ = 0;
   uint64_t map_revision_ = 0;
+  bool localization_ready_ = false;
   struct Query {
     Json request;
     dm::vio::lm::KeyFrame* anchor;

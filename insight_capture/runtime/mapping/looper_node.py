@@ -30,6 +30,7 @@ from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformBroadcaster, StaticTransformBroadcaster, TransformException
 
 from insight_capture.core.config import dashboard_streams
+from insight_capture.media.rate import observed_frame_rate
 from .geometry import PoseSample, matrix_from_pose, matrix_from_transform
 from .looper_backend import LooperBackend
 from .looper_features import stereo_arrays, query_arrays
@@ -43,6 +44,13 @@ from .rig import LatestViewQueue
 from .synchronization import PoseBuffer, SourceClock, StereoPairSynchronizer, select_timestamp
 from insight_capture.core.paths import runtime_config_path
 from insight_capture.core.localization_settings import load_gripper_mask_height_ratio
+
+
+HEAD_HZ = 2.
+WRIST_HZ = 4.
+MATCH_DETAILS = ("matches", "inliers", "grid_cells", "reprojection_rms_px",
+                 "gripper_mask_height_ratio", "reference_attempts", "best_support",
+                 "next_reference", "match_failure")
 
 
 def stamp_ns(stamp):
@@ -128,11 +136,11 @@ class LooperNode(Node):
         self.frames = {name: name + "_global_camera_center" for name in self.names}
         self.frames[self.head] = self.inputs[self.head]["mapping_camera_frame"]
         self.backend = LooperBackend(args.socket)
-        self.features = IpcSuperGlueBackend(Path("/run/superglue/matcher.sock"))
+        self.features = IpcSuperGlueBackend(Path(os.getenv("INSIGHT_SUPERGLUE_SOCKET") or "/run/superglue/matcher.sock"))
         self.lock = threading.RLock()
         self.processing = threading.Lock()
-        self.work = LatestViewQueue((*self.names[1:], self.head))
-        self.prepared = LatestViewQueue((*self.names[1:], self.head))
+        self.work = LatestViewQueue(self.names, primary=self.head)
+        self.prepared = LatestViewQueue(self.names, primary=self.head)
         self.stop = threading.Event()
         self.sync = StereoPairSynchronizer(tolerance_ns=2_000_000)
         self.tf_buffer = Buffer()
@@ -142,6 +150,10 @@ class LooperNode(Node):
         self.generation = 0
         self.session_id = uuid.uuid4().hex
         self.last_reset_wall_ns = self.get_clock().now().nanoseconds
+        self.last_reset_reason = "startup"
+        self.last_reconnect_wall_ns = 0
+        self.input_generation = 0
+        self.map_times = deque(maxlen=32)
         self.last_map_source_ns = 0
         self.head_raw_correction = None
         self.stats = {"state": "waiting_for_inputs", "map_point_count": 0}
@@ -150,7 +162,7 @@ class LooperNode(Node):
         self.status_publishers = {}
         geometry_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                                  reliability=ReliabilityPolicy.RELIABLE)
-        self.camera_inputs = CameraInputs(self)
+        self.camera_inputs = CameraInputs(self, before_reconnect=self.on_input_reconnect)
         self.camera_inputs.create_subscription(TFMessage, "/tf_static", self.on_static_tf,
                                  QoSProfile(depth=100, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.feature_publisher = self.create_publisher(PointCloud2, "/insight9_sparse_map/features", geometry_qos)
@@ -295,7 +307,7 @@ class LooperNode(Node):
                 models.append(model)
             with self.processing, self.lock:
                 if name == self.head:
-                    self.clear()
+                    self.clear("geometry_changed" if self.ready else "startup")
                     self.backend.request("initialize", cameras=models)
                     for wrist in self.names[1:]:
                         self.cameras[wrist].geometry_id = None
@@ -325,9 +337,24 @@ class LooperNode(Node):
                 self.stats = {**self.stats, **diagnostics}
         self.events.changed("geometry", name, "waiting_for_inputs", "; ".join(missing), level="warning")
 
-    def clear(self):
+    def on_input_reconnect(self):
+        # Don't combine images from two DDS participants. A transport renewal
+        # alone is not evidence of a new VIO world or a new calibration.
+        with self.lock:
+            self.last_reconnect_wall_ns = self.get_clock().now().nanoseconds
+            self.input_generation += 1
+            self.sync.clear()
+            self.work.clear()
+            self.prepared.clear()
+            for state in self.cameras.values():
+                state.next_image = 0
+
+    def clear(self, reason):
         self.generation += 1
         self.last_reset_wall_ns = self.get_clock().now().nanoseconds
+        self.last_reset_reason = reason
+        self.map_times.clear()
+        self.events.changed("map_reset", self.head, reason, f"generation={self.generation}")
         self.last_map_source_ns = 0
         self.head_raw_correction = None
         self.work.clear()
@@ -351,11 +378,14 @@ class LooperNode(Node):
         self.stats = {"state": "building", "map_point_count": 0}
         self.publish_geometry(None, [np.empty((0, 259), np.float32), np.empty((0, 5), np.float32)])
 
-    def reset_map(self, request, response):
+    def reset_world(self, reason):
         with self.processing, self.lock:
             if self.ready:
                 self.backend.request("reset")
-            self.clear()
+            self.clear(reason)
+
+    def reset_map(self, request, response):
+        self.reset_world("requested")
         return response
 
     def on_mono_info(self, name, info):
@@ -381,7 +411,8 @@ class LooperNode(Node):
             received = time.monotonic()
             state.last_mono_frame = received
             self.work.put_nowait(SimpleNamespace(view=name, stamp_ns=stamp, images=(image,),
-                generation=self.generation, tracking_epoch=state.tracking_epoch, received=received))
+                generation=self.generation, tracking_epoch=state.tracking_epoch,
+                input_generation=self.input_generation, received=received))
 
     def on_image(self, name, eye, message):
         state = self.cameras[name]
@@ -394,14 +425,15 @@ class LooperNode(Node):
                 return
             stamp = pair.stamp_ns
             item = SimpleNamespace(view=name, stamp_ns=stamp, images=(pair.left, pair.right))
-            target_hz = 2.
+            target_hz = HEAD_HZ
         else:
             item = SimpleNamespace(view=name, stamp_ns=stamp, images=(message,))
-            target_hz = 4.
+            target_hz = WRIST_HZ
         due, state.next_image = select_timestamp(stamp, state.next_image, target_hz)
         if due:
             item.generation = self.generation
             item.tracking_epoch = state.tracking_epoch
+            item.input_generation = self.input_generation
             self.work.put_nowait(item)
 
     def on_tracking(self, name, tracking):
@@ -415,17 +447,18 @@ class LooperNode(Node):
                     and (state.tracking == "TRACKING_STATIC" or state.stationary_correction is not None)):
                 state.resume_after_ns = state.latest_source_ns
                 state.next_image = 0
+                state.diagnostics.pop("next_reference", None)
                 head_correction = self.cameras[self.head].correction
                 if (state.stationary_correction is None and state.correction is not None
                         and head_correction is not None):
                     state.stationary_correction = head_correction @ state.correction
             state.tracking = tracking
         if reset:
-            self.invalidate_camera(name)
+            self.invalidate_camera(name, tracking)
         self.events.changed("sdk_tracking", name, tracking,
                             level="info" if tracking in {"TRACKING", "TRACKING_STATIC"} else "warning")
 
-    def invalidate_camera(self, name):
+    def invalidate_camera(self, name, reason="clock_rollback"):
         with self.lock:
             state = self.cameras[name]
             state.correction = None
@@ -445,7 +478,7 @@ class LooperNode(Node):
             state.last_match = 0.
             state.diagnostics = {"state": "waiting_for_vio", "geometric_match": False}
         if name == self.head:
-            self.reset_map(None, Empty.Response())
+            self.reset_world(reason)
 
     def on_vio(self, name, message):
         source = stamp_ns(message.header.stamp)
@@ -612,6 +645,11 @@ class LooperNode(Node):
                     or item.tracking_epoch != self.cameras[item.view].tracking_epoch
                     or item.stamp_ns < self.cameras[item.view].reset_source_ns):
                 return None
+            if command == "localize":
+                # A failed live search may yield after one wrist interval.
+                # Each wrist resumes at its own next rank on a fresh exposure.
+                metadata["search_budget_ms"] = round(1000 / WRIST_HZ)
+                metadata["reference_offset"] = self.cameras[item.view].diagnostics.get("next_reference", 0)
             return self.backend.request(command, **metadata)
 
     def publish_geometry(self, image, arrays):
@@ -657,7 +695,7 @@ class LooperNode(Node):
         state.correction = state.fusion.emitted if state.fusion.valid else None
         return accepted
 
-    def commit_result(self, item, result, O):
+    def commit_result(self, item, result, odom_from_imu):
         state = self.cameras[item.view]
         with self.lock:
             if (result is None or item.generation != self.generation
@@ -665,7 +703,8 @@ class LooperNode(Node):
                 return False
             if item.view == self.head:
                 if result["mapped"]:
-                    self.head_raw_correction = np.asarray(result["map_from_imu"]) @ np.linalg.inv(O)
+                    self.map_times.append(time.monotonic())
+                    self.head_raw_correction = np.asarray(result["map_from_imu"]) @ np.linalg.inv(odom_from_imu)
                     if result["verified_relocalization"] or state.fusion.posterior is None:
                         self.update_correction(state, self.head_raw_correction, item.stamp_ns,
                                                partial(state.fusion.observe, verified=result["verified_relocalization"]))
@@ -701,15 +740,16 @@ class LooperNode(Node):
                         geometric_match=bool(update["localized"]), confirmed=accepted,
                         reason=update["reason"] if not update["localized"] else wrist.fusion.diagnostics["mode"])
                     wrist.diagnostics["map_update_alignment"] = update["alignment"]
-                self.stats = {"state": "mapping" if result["localization_ready"] else "building", "map_point_count": result["landmarks"],
+                self.stats = {"state": "mapping" if result["localization_ready"] else "building",
+                              "localization_ready": result["localization_ready"], "map_point_count": result["landmarks"],
                               "geometric_match": result["verified_relocalization"],
-                              "keyframes": result["keyframes"], "raw_landmarks": result["raw_landmarks"]}
+                              "keyframes": result["keyframes"], "raw_landmarks": result["raw_landmarks"],
+                              **{k: result[k] for k in ("multiview_landmarks", "required_landmarks") if k in result}}
             else:
                 if not self.wrist_match_allowed(state, item.stamp_ns):
                     return False
-                M = np.asarray(result["map_from_imu"]) if result["localized"] else None
-                confirmed = (M is not None and self.update_correction(
-                    state, M @ np.linalg.inv(O), item.stamp_ns,
+                confirmed = (result["localized"] and self.update_correction(
+                    state, np.asarray(result["map_from_imu"]) @ np.linalg.inv(odom_from_imu), item.stamp_ns,
                     partial(state.fusion.observe, verified=result["verified_relocalization"])))
                 if confirmed:
                     state.stationary_correction = None
@@ -718,8 +758,8 @@ class LooperNode(Node):
                 state.map_revision = result["map_revision"]
                 state.diagnostics = {"state": "tracking" if state.correction is not None else "searching",
                                      "geometric_match": result["localized"], "confirmed": bool(confirmed),
-                                     "reason": result.get("reason"), **{key: result[key] for key in
-                                      ("matches", "inliers", "grid_cells", "reprojection_rms_px", "gripper_mask_height_ratio") if key in result}}
+                                     "reason": result.get("reason"),
+                                     **{key: result[key] for key in MATCH_DETAILS if key in result}}
             return item.view == self.head or confirmed
 
     @staticmethod
@@ -731,6 +771,14 @@ class LooperNode(Node):
 
     def prepare(self, item):
         state = self.cameras[item.view]
+        if item.view != self.head:
+            with self.lock:
+                if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
+                    return
+                if not self.ready or not self.stats.get("localization_ready"):
+                    if state.correction is None:
+                        state.diagnostics = {"state": "searching", "reason": "map_not_ready"}
+                    return
         if state.mono:
             self.prepare_mono(item, state)
             return
@@ -786,9 +834,6 @@ class LooperNode(Node):
         with self.lock:
             if item.generation != self.generation or item.tracking_epoch != state.tracking_epoch:
                 return
-            if not self.ready or self.stats["state"] != "mapping":
-                state.diagnostics = {"state": "searching", "reason": "map_not_ready"}
-                return
             info = state.info
             identity = (info.header.frame_id, self.head_image_size)
             configured = state.geometry_id == identity
@@ -833,8 +878,7 @@ class LooperNode(Node):
             state.map_revision = result["map_revision"]
             state.diagnostics = {"state": "tracking" if confirmed else "searching", "confirmed": confirmed,
                                  "geometric_match": geometric_match, "reason": reason,
-                                 **{key: result[key] for key in ("matches", "inliers", "grid_cells",
-                                    "reprojection_rms_px") if key in result}}
+                                 **{key: result[key] for key in MATCH_DETAILS if key in result}}
             if not confirmed:
                 return
             pose = np.asarray(result["map_from_imu"]) @ state.center
@@ -875,22 +919,29 @@ class LooperNode(Node):
                     self.publish_geometry(item.images[0], geometry["arrays"])
                     self.last_geometry = time.monotonic()
 
+    def current_input(self, item):
+        # Extraction may complete after a reconnect cleared both queues.
+        return (item.input_generation == self.input_generation and item.generation == self.generation
+                and item.tracking_epoch == self.cameras[item.view].tracking_epoch)
+
     def run(self, pending, callback):
         while not self.stop.is_set():
             try:
                 item = pending.get(timeout=.25)
                 if item is None:
                     break
-                if item.generation != self.generation:
+                if not self.current_input(item):
                     continue
                 callback(item)
             except queue.Empty:
                 continue
             except InferenceUnavailable as exc:
                 with self.lock:
+                    if not self.current_input(item):
+                        continue
                     state = self.cameras[item.view]
                     state.diagnostics = {"state": "waiting_for_inference", "error": str(exc)}
-                    if not state.mono:
+                    if item.view == self.head:
                         self.stats = {**self.stats, **state.diagnostics}
                 self.events.changed("inference", item.view, "unavailable", str(exc), level="warning")
             except Exception as exc:
@@ -925,7 +976,13 @@ class LooperNode(Node):
                 payload["source_clock_offset_ns"] = state.clock.offset_ns
                 payload["clock_ready"] = state.clock.ready
                 payload["clock_method"] = "initial_receive_delay_minimum"
-                if name != self.head:
+                if name == self.head:
+                    payload.update(last_reset_reason=self.last_reset_reason,
+                                   last_reconnect_wall_ns=self.last_reconnect_wall_ns,
+                                   transport_renewals=self.input_generation,
+                                   map_update_hz=round(observed_frame_rate(
+                                       self.map_times, time.monotonic(), window_sec=10.), 2))
+                else:
                     age = time.monotonic() - state.last_match if state.last_match else None
                     payload["match_age_sec"] = age
                     payload["holding_map_correction"] = state.stationary_correction is not None

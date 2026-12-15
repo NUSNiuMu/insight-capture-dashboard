@@ -42,7 +42,15 @@ class LoopClosure : public vio::VioThread {
   void Run();
   bool Process(KeyFrame* current);
   using MatchReference = std::function<std::vector<MapPoint*>(KeyFrame*)>;
-  std::optional<dm::math::Rigid3d> Localize(KeyFrame* query, const MatchReference& match);
+  struct ReferenceSearch {
+    size_t offset = 0;
+    unsigned budget_ms = 0;
+    size_t attempts = 0;
+    size_t best_support = 0;
+    size_t next_offset = 0;
+  };
+  std::optional<dm::math::Rigid3d> Localize(KeyFrame* query, const MatchReference& match,
+                                          ReferenceSearch& search);
 
   std::optional<dm::math::Rigid3d> OptimizeLoopPose(KeyFrame* query_kf,
                                                     KeyFrame* loop_kf,

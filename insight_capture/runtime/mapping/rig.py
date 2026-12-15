@@ -24,12 +24,16 @@ def calibration_identity(infos, transforms):
 
 
 class LatestViewQueue:
-    """Keep one pair per view and serve ready views in round-robin order."""
+    """Keep one item per view. Alternate a busy primary with round-robin peers."""
 
-    def __init__(self, names):
+    def __init__(self, names, *, primary=None):
         self.names = tuple(names)
         if not self.names or len(set(self.names)) != len(self.names):
             raise ValueError("Rig view names must be unique and nonempty")
+        if primary is not None and primary not in self.names:
+            raise ValueError("Primary view must be a configured rig view")
+        self.primary = primary
+        self.last = None
         self.pending = {}
         self.cursor = 0
         self.stopped = False
@@ -55,10 +59,14 @@ class LatestViewQueue:
                 self.condition.wait(remaining)
             if self.stopped:
                 return None
+            if self.primary in self.pending and (self.last != self.primary or len(self.pending) == 1):
+                self.last = self.primary
+                return self.pending.pop(self.primary)
             for offset in range(len(self.names)):
                 index = (self.cursor + offset) % len(self.names)
                 name = self.names[index]
-                if name in self.pending:
+                if name != self.primary and name in self.pending:
+                    self.last = name
                     self.cursor = (index + 1) % len(self.names)
                     return self.pending.pop(name)
             raise queue.Empty
@@ -69,6 +77,8 @@ class LatestViewQueue:
     def clear(self):
         with self.condition:
             self.pending.clear()
+            self.cursor = 0
+            self.last = None
 
 
 def stereo_views(config):

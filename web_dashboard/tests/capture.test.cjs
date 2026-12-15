@@ -19,7 +19,8 @@ buildSync({ stdin: { contents: `
   import { renderToString } from 'vue/server-renderer';
   import { useCapture, takeDuration, takeDisplayState, deviceStage, deviceHint } from './src/mobile/useCapture.js';
   export { takeDuration, takeDisplayState, deviceStage, deviceHint };
-  export { savedCapture, needsClockRecovery } from './src/mobile/useCapture.js';
+  export { savedCapture, needsClockRecovery, calibrationStatus } from './src/mobile/useCapture.js';
+  export { setLanguage } from './src/mobile/i18n.js';
   export async function capture() {
     let result;
     await renderToString(createSSRApp({setup(){result=useCapture();return ()=>null;}}));
@@ -34,12 +35,41 @@ buildSync({ stdin: { contents: `
     return {value:result,unmount:()=>app.unmount()};
   }`, resolveDir: path.resolve(__dirname, '..') },
   bundle: true, platform: 'node', format: 'cjs', outfile });
-const { capture, liveCapture, nextTick, takeDuration, takeDisplayState, deviceStage, deviceHint, savedCapture, needsClockRecovery } = require(outfile);
+const { capture, liveCapture, nextTick, takeDuration, takeDisplayState, deviceStage, deviceHint, savedCapture, needsClockRecovery, calibrationStatus, setLanguage } = require(outfile);
 rmSync(temp, { recursive: true });
 const snapshot = (state='idle', task='qa', output='/take/1') => ({
   state, output_path: output, task_status: { task: { task_id: task } },
 });
 const response = (value, status=200) => ({ ok: status < 400, status, json: async()=>value });
+
+test('head progress and wrist evidence stay distinct from a current map match',()=>{
+  const head={role:'head',name:'egohalo'},wrist={role:'left_hand',name:'insight1_b'};
+  const h={online:true,localization_stage:'building',required_landmarks:10};
+  const s={online:true,localized:true,clock_ready:true,tracking_mode:'map_match',map_revision:5};
+  const mapping={statuses:{insight9:h,insight1_b:s},map_point_count:1};
+  const show=(stage,online=true)=>calibrationStatus(wrist,{...mapping,statuses:{
+    insight9:h,insight1_b:{...s,localization_stage:stage}}},online);
+  assert.equal(calibrationStatus(head,mapping,true).text,'建图中 · 1/10 点');
+  h.localization_stage='mapping';
+  h.map_revision=5;
+  mapping.map_point_count=433;
+  assert.equal(calibrationStatus(head,mapping,true).text,'已建图 · 433 点');
+  assert.equal(show('map_matched').tone,'ready');
+  assert.equal(show('map_matched',false).text,'离线');
+  assert.equal(show('tracking_lost').tone,'bad');
+  for(const stage of ['reacquiring','static_hold','updating','vio_only','waiting_map','insufficient_correspondences']){
+    assert.equal(show(stage).tone,'pending');
+  }
+  assert.equal(show('reacquiring').text,'等待重新匹配');
+  assert.equal(show('static_hold').text,'静止保持');
+  assert.equal(show().text,'已定位');
+  assert.equal(calibrationStatus(head,null,true).text,'离线');
+  try {
+    setLanguage('en');
+    assert.equal(show('static_hold').text,'Static hold');
+    assert.equal(calibrationStatus(head,mapping,true).text,'Mapped · 433 points');
+  } finally { setLanguage('zh'); }
+});
 
 test('elapsed time uses the recorder start and freezes during saving',()=>{
   const take={task_id:'qa',take_id:1,bag_path:'/take/1',start_epoch_s:100};

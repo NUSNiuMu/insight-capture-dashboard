@@ -15,6 +15,7 @@ from sensor_msgs.msg import CameraInfo, CompressedImage
 from insight_capture.runtime.diagnostics import DiagnosticEvents
 from insight_capture.runtime.mapping.looper_node import CameraState, LooperNode
 from insight_capture.runtime.mapping.rig import LatestViewQueue
+from insight_capture.runtime.mapping.superglue_backend import InferenceUnavailable
 from insight_capture.runtime.mapping.synchronization import StereoPairSynchronizer
 from insight_capture.runtime.uvc_bridge import mapping_frames
 
@@ -93,6 +94,7 @@ def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_pat
     assert [args["camera_id"] for args in registered] == [2, 3]
     assert all(args["camera"]["imu_from_camera"][0][3] == .02 for args in registered)
     queries = [args for command, args in mapper.backend_calls if command == "localize"]
+    assert all(args["search_budget_ms"] == 250 and args["reference_offset"] == 0 for args in queries)
     assert [args["odom_from_imu"][0][3] for args in queries] == [1., 2.]
     assert all(args["images"][0].shape == (64, 48) and args["stamp_ns"] == 10**10 for args in queries)
     mapper.now += 40_000_000
@@ -163,11 +165,11 @@ def test_two_uvc_wrists_query_the_live_head_map_at_their_exposure_stamps(mapper,
         return mapper.work.get_nowait()
 
     left, right = push(devices[0]), push(devices[1], 80_000_000)
-    mapper.stats["state"] = "building"
+    mapper.stats.update(state="building", localization_ready=False)
     mapper.prepare(left)
     assert mapper.cameras[left.view].diagnostics["reason"] == "map_not_ready"
     assert not mapper.backend_calls
-    mapper.stats["state"] = "mapping"
+    mapper.stats.update(state="mapping", localization_ready=True)
     for item in (left, right):
         mapper.prepare(item)
         mapper.process(mapper.prepared.get_nowait())
@@ -208,6 +210,9 @@ def mapper():
     node.ready, node.generation, node.session_id = True, 0, "fixture"
     node.now = node.last_map_source_ns = 10_000_000_000
     node.last_reset_wall_ns, node.last_geometry = 0, 0.
+    node.last_reset_reason, node.last_reconnect_wall_ns = "startup", 0
+    node.input_generation = 0
+    node.map_times = deque(maxlen=32)
     node.last_pose_tick, node.head_raw_correction = None, np.eye(4)
     node.pose_corrections = deque(maxlen=1000)
     node.work, node.prepared = LatestViewQueue(node.names), LatestViewQueue(node.names)
@@ -219,7 +224,7 @@ def mapper():
     node.feature_publisher, node.reference_points, node.reference_image = Sink(), Sink(), Sink()
     node.backend_calls = []
     node.backend = S(request=lambda *a, **k: node.backend_calls.append((a, k)))
-    node.stats = {"state": "mapping", "map_point_count": 20}
+    node.stats = {"state": "mapping", "map_point_count": 20, "localization_ready": True}
     node.get_clock = lambda: S(now=lambda: S(nanoseconds=node.now))
     logger = S(info=lambda *a: None, warning=lambda *a: None, error=lambda *a: None)
     node.get_logger = lambda: logger
@@ -489,3 +494,81 @@ def test_clock_restart_resets_wrist_image_sampling_deadline(mapper):
     mapper.cameras["wrist"].next_image = 100_000_000_000
     mapper.invalidate_camera("wrist")
     assert mapper.cameras["wrist"].next_image == 0
+
+
+def test_no_wrist_extraction_or_wait_for_pose_while_map_builds(mapper):
+    mapper.reset_map(None, None)
+    mapper.backend_calls.clear()
+    mapper.prepare(S(view="wrist", generation=mapper.generation, tracking_epoch=0))
+    assert mapper.cameras["wrist"].diagnostics["reason"] == "map_not_ready"
+    assert mapper.backend_calls == []
+    assert not mapper.prepared.pending
+    assert mapper.last_reset_reason == "requested"
+
+
+def test_no_match_resumes_with_next_rank_only_for_this_wrist(mapper):
+    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, tracking_epoch=0)
+    assert not mapper.commit_result(item, {
+        "map_revision": 2, "localized": False, "reason": "no_geometric_match",
+        "reference_attempts": 2, "best_support": 4, "next_reference": 2,
+        "match_failure": "insufficient_correspondences",
+    }, np.eye(4))
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert status["best_support"] == 4 and status["tracking_mode"] == "vio_only"
+    mapper.request(item, "localize")
+    assert mapper.backend_calls[-1][1]["reference_offset"] == 2
+    mapper.on_tracking("wrist", "RESTARTING")
+    assert mapper.request(item, "localize") is None
+    assert len(mapper.backend_calls) == 1
+    assert "next_reference" not in mapper.cameras["wrist"].diagnostics
+
+
+def test_input_renewal_flushes_pairs_but_preserves_map_until_sdk_reset(mapper):
+    mapper.on_image("wrist", 0, message(10))
+    extracting = mapper.work.get_nowait()
+    assert mapper.current_input(extracting)
+    mapper.sync.push_left(123, object())
+    mapper.work.put_nowait(S(view="head"))
+    mapper.prepared.put_nowait(S(view="wrist"))
+    mapper.cameras["head"].next_image = 123
+    mapper.on_input_reconnect()
+    assert not mapper.current_input(extracting)
+    assert mapper.sync.push_right(123, object()) is None
+    assert not mapper.work.pending and not mapper.prepared.pending
+    assert mapper.cameras["head"].next_image == 0
+    assert mapper.generation == 0 and not mapper.backend_calls
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["head"].values[-1].data)
+    assert status["map_point_count"] == 20 and status["localized"]
+    assert status["transport_renewals"] == 1 and status["last_reconnect_wall_ns"] == mapper.now
+    mapper.on_tracking("head", "TRACKING_LOST")
+    assert mapper.generation == 0
+    mapper.on_tracking("head", "RESTARTING")
+    mapper.on_tracking("head", "NOT_INITED")
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["head"].values[-1].data)
+    assert status["last_reset_reason"] == "RESTARTING" and status["generation"] == 1
+    assert status["map_point_count"] == status["map_update_hz"] == 0
+    assert not status["localized"] and len(mapper.backend_calls) == 1
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_wrist_inference_failure_cannot_override_the_head_or_a_new_input(mapper, renew):
+    mapper.stop = threading.Event()
+    mapper.on_image("wrist", 0, message(10))
+    wrist = mapper.cameras["wrist"]
+    original = wrist.diagnostics.copy()
+
+    def fail(item):
+        mapper.stop.set()
+        if renew:
+            mapper.on_input_reconnect()
+        raise InferenceUnavailable("fixture")
+
+    mapper.run(mapper.work, fail)
+    assert mapper.stats["state"] == "mapping" and mapper.stats["localization_ready"]
+    if renew:
+        assert wrist.diagnostics == original
+    else:
+        assert wrist.diagnostics["state"] == "waiting_for_inference"

@@ -83,9 +83,9 @@ class Map {
   void EraseKeyFrame(KeyFrame *kf);
 
   std::vector<KeyFrame *> GetBestCovisibilityKeyFramesTS(KeyFrame* query_kf, int n = -1);
-  std::map<FrameId, KeyFrame*> key_frames() const { return key_frames_; }
+  const std::map<FrameId, KeyFrame*>& key_frames() const { return key_frames_; }
 
-  std::map<FeatureId, MapPoint*> map_points() const { return map_points_; }
+  const std::map<FeatureId, MapPoint*>& map_points() const { return map_points_; }
   int MapPointsInMap() { return map_points_.size(); }
   void ObservationCountAnalyze(const std::string& tag = "");
 

@@ -103,6 +103,9 @@ class MapPoint {
   void ReplacedByMapPoint(MapPoint* map_point, const std::string& tag = "");
 
   uint32_t NumOfObs();
+  bool UsableForLocalization() const {
+    return !is_bad_ && observations_.size() >= 3 && state_.refined;
+  }
 
   double* point3d_data() { return point3d_.data(); }
   const double* point3d_data() const { return point3d_.data(); }

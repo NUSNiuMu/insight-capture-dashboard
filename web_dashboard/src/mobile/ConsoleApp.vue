@@ -4,7 +4,7 @@ import CameraPreview from '../preview/components/CameraPreview.vue';
 import { guardModalScroll } from '../modal-scroll.js';
 import RecordsPage from './RecordsPage.vue';
 import TrajectoryPanel from './TrajectoryPanel.vue';
-import { useCapture, api, roleLabel, stateLabel, size, duration, takeDuration, deviceStage, deviceHint, cameraClocks, deviceClock, needsClockRecovery, savedCapture } from './useCapture.js';
+import { useCapture, api, roleLabel, stateLabel, size, duration, takeDuration, deviceStage, deviceHint, cameraClocks, deviceClock, needsClockRecovery, savedCapture, calibrationStatus } from './useCapture.js';
 import { t, language, setLanguage } from './i18n.js';
 const {status,mapping,tasks,tasksError,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks}=useCapture();
 const endpoint=location.host;
@@ -90,12 +90,8 @@ const captureNeedsAttention=computed(()=>online.value&&!active.value&&(attention
 const dockLabel=computed(()=>!online.value?t('连接中，录制状态待确认'):uiState.value==='saved'?saveLabel.value:stateLabel(uiState.value));
 const head=computed(()=>devices.value.find(d=>d.role==='head'));
 const title=computed(()=>t(page.value==='capture'?'采集':page.value==='history'?'记录':route.value==='settings/language'?'语言':route.value==='settings/diagnostics'?'诊断':'设备'));
-const calibration=computed(()=>{
- const h=mapping.value?.statuses?.insight9||{};
- return devices.value.map(d=>{const s=d.role==='head'?h:mapping.value?.statuses?.[d.name]||{};
- const good=online.value&&s.online&&s.localized&&s.clock_ready&&s.state!=='error'&&(d.role==='head'?s.state==='mapping'&&mapping.value?.map_point_count>0:s.map_revision===h.map_revision&&s.tracking_mode!=='vio_only');
- return {name:d.name,label:roleLabel(d.role),good,text:t(!online.value||!s.online?'离线':good?'已定位':s.tracking_mode==='vio_only'?'仅本地 VIO':'等待定位')};});
-});
+const calibration=computed(()=>devices.value.map(d=>calibrationStatus(d,mapping.value,online.value)));
+const headMap=computed(()=>mapping.value?.statuses?.insight9);
 const viewPositions=new Map();
 let pendingView,viewGeneration=0,previousScrollRestoration;
 function historyLink(value){return [...(shell.value?.querySelectorAll('[data-history-route]')||[])].find(node=>node.dataset.historyRoute===value);}
@@ -259,8 +255,10 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <CameraPreview v-show="route!=='capture/trajectory'" :preview="status?.preview||{}" :online="online" :recording="active" :active="page==='capture'&&route!=='capture/trajectory'&&visible&&status?.state!=='playback'" @notify="previewError=$event" @recovered="previewError=''"/>
 <TrajectoryPanel v-if="route==='capture/trajectory'"/>
 <section class="card calibration-card"><div class="section-title"><h2>{{t('校准与定位')}}</h2><button id="calibrate" class="secondary compact" :disabled="!online||!mapping||pending||['starting','saving','playback'].includes(status?.state)||!health[head?.name]?.ready" @click="calibrate">{{t('重新校准')}}</button></div>
-<div v-for="item in calibration" :key="item.name" class="calibration-row"><span>{{item.label}}</span><strong :class="{bad:!item.good}">{{item.text}}</strong></div>
-<p class="section-description">{{t('重新校准会重建公共地图。')}}</p><details class="secondary-details"><summary>{{t('校准说明')}}</summary><p class="section-description">{{t('先开始录制再校准，可将校准过程一同保存。原始采集不要求已定位。')}}</p></details></section>
+<div v-for="item in calibration" :key="item.name" class="calibration-row"><span>{{item.label}}</span><strong :class="item.tone">{{item.text}}</strong></div>
+<p class="section-description">{{t('重新校准会重建公共地图。')}}</p><details class="secondary-details"><summary>{{t('校准说明')}}</summary>
+<p v-if="online&&headMap?.online&&headMap.map_update_hz!=null" class="section-description">{{t('建图更新 {0} Hz · 输入重连 {1} 次',headMap.map_update_hz,headMap.transport_renewals)}}</p>
+<p class="section-description">{{t('先开始录制再校准，可将校准过程一同保存。原始采集不要求已定位。')}}</p></details></section>
 </div>
 <RecordsPage v-if="page==='history'" :route="route" :tasks="tasks" :tasks-error="tasksError" :status="status" :busy="busy" :online="online" :action="action" :delete-task="deleteTask" :delete-take="deleteTake" :action-error="error" @create-task="openTasks(true)" @navigate="navigate" @ready="restoreView(true)" @refresh-tasks="loadTasks().catch(()=>{})"/>
 <div v-if="page==='settings'">

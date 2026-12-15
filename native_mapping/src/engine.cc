@@ -26,6 +26,7 @@ Json Engine::Initialize(const Json& config) {
   pending_queries_.clear();
   last_map_stamp_=0;
   map_revision_=0;
+  localization_ready_=false;
   configured_cameras_.clear();
   std::vector<dm::common::ImageUndistortion> intrinsics;
   std::vector<dm::math::Rigid3d> extrinsics;
@@ -69,12 +70,16 @@ Json Engine::Map(const Json& request, const std::vector<cv::Mat>& images) {
   frame->is_master={{0,true},{1,false}}; frame->owner_cam_id={{0,0},{1,0}};
   mapping_->Runt(frame); last_map_stamp_=stamp;
   ++map_revision_;
-  auto result=Stats(); auto last=mapping_->map()->LastKeyFrame();
-  result["mapped"]=last && last->timestamp()==stamp;
-  result["verified_relocalization"]=false;
-  if(result["mapped"].get<bool>()) {
-    const bool loop=loops_->Process(last);
-    result["verified_relocalization"]=loop || mapping_->pose_inliers()>=40;
+  auto last=mapping_->map()->LastKeyFrame();
+  const bool mapped=last && last->timestamp()==stamp;
+  const bool loop=mapped && loops_->Process(last);
+  // Loop fusion can replace landmarks. Count the map that will actually be queried.
+  auto result=Stats();
+  // Only a map transaction changes landmark support. Wrist queries share its result.
+  localization_ready_=result.at("localization_ready").get<bool>();
+  result["mapped"]=mapped;
+  result["verified_relocalization"]=mapped && (loop || mapping_->pose_inliers()>=40);
+  if(mapped) {
     result["map_from_imu"]=Matrix(last->pose());
   }
   // Refit the accepted image correspondences against the optimized map, without rematching.
@@ -87,7 +92,7 @@ Json Engine::Map(const Json& request, const std::vector<cv::Mat>& images) {
     for(auto& observation:query.observations) {
       auto point=mapping_->map()->ResolveMapPoint(observation.second);
       if(point) observation.second=point->point_id();
-      if(!point || point->IsBad() || point->NumOfObs()<3 || !point->state().refined ||
+      if(!point || !point->UsableForLocalization() ||
          !identities.insert(point->point_id()).second) continue;
       matched[observation.first]=point;
       ++retained;
@@ -118,7 +123,7 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
   if(arrays.size()!=3) throw std::runtime_error("localization expects image, pixels and descriptors");
   const auto& image=arrays[0];
   if (!mapping_) throw std::runtime_error("mapping is not initialized");
-  if (!Stats().at("localization_ready").get<bool>())
+  if (!localization_ready_)
     return {{"localized",false},{"reason","map_not_ready"},{"map_revision",map_revision_}};
   int camera_id=request.at("camera_id");
   if(camera_id<2 || camera_id>3 || !configured_cameras_.count(camera_id))
@@ -130,18 +135,32 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
   frame->feature_descriptors={{camera_id,arrays[2]}};
   frame->owner_cam_id={{camera_id,camera_id}};
   auto query=std::make_unique<KeyFrame>(frame, std::numeric_limits<FrameId>::max(), cv::Mat());
+  LoopClosure::ReferenceSearch search;
+  search.offset=request.value("reference_offset",0u);
+  search.budget_ms=request.value("search_budget_ms",0u);
   auto pose=loops_->Localize(query.get(), [&](KeyFrame* reference) {
     return MatchReference(query.get(), reference);
-  });
-  if(!pose) return {{"localized",false},{"reason","no_geometric_match"},{"map_revision",map_revision_}};
+  }, search);
+  Json result={{"localized",pose.has_value()},{"map_revision",map_revision_},
+               {"reference_attempts",search.attempts},{"best_support",search.best_support},
+               {"next_reference",search.next_offset}};
+  if(!pose) {
+    result["reason"]="no_geometric_match";
+    result["match_failure"]=query->FeatureSize(camera_id)<LoopClosure::kLocalizationMinInliers
+        ? "insufficient_query_features" : !search.attempts ? "no_supported_reference"
+        : search.best_support<LoopClosure::kLocalizationMinInliers ? "insufficient_correspondences"
+        : "geometry_rejected";
+    return result;
+  }
   auto evidence=loops_->evidence();
   query->set_pose(*pose);
   pending_queries_[camera_id]={request,evidence.reference,evidence.reference->pose(),std::move(query),
                               std::move(evidence.observations)};
-  return {{"localized",true},{"map_from_imu",Matrix(*pose)},{"map_revision",map_revision_},
+  result.update({{"map_from_imu",Matrix(*pose)},
     {"verified_relocalization",evidence.verified_references>=2},
     {"matches",evidence.matches},{"inliers",evidence.inliers},
-    {"grid_cells",evidence.cells},{"reprojection_rms_px",evidence.rms_px}};
+    {"grid_cells",evidence.cells},{"reprojection_rms_px",evidence.rms_px}});
+  return result;
 }
 Json Engine::Accept(const Json& request) {
   const int camera_id=request.at("camera_id");
@@ -159,13 +178,15 @@ Json Engine::Accept(const Json& request) {
 }
 Json Engine::Stats() const {
   if (!mapping_) return {{"keyframes",0},{"landmarks",0},{"map_revision",map_revision_}};
-  size_t valid=0;
+  size_t valid=0, multiview=0;
   for(const auto& entry:mapping_->map()->map_points()) {
     auto point=entry.second;
-    valid+=!point->IsBad() && point->NumOfObs()>=3 && point->state().refined;
+    multiview+=!point->IsBad() && point->NumOfObs()>=3;
+    valid+=point->UsableForLocalization();
   }
   return {{"keyframes",mapping_->map()->KeyFramesSize()},{"landmarks",valid},
           {"localization_ready",valid>=LoopClosure::kLocalizationMinInliers},{"map_revision",map_revision_},
+          {"required_landmarks",LoopClosure::kLocalizationMinInliers},{"multiview_landmarks",multiview},
           {"raw_landmarks",mapping_->map()->MapPointsSize()}};
 }
 std::vector<cv::Mat> Engine::Geometry() const {
@@ -173,7 +194,7 @@ std::vector<cv::Mat> Engine::Geometry() const {
   if(!mapping_) return {features,reference};
   for(const auto& entry:mapping_->map()->map_points()) {
     auto point=entry.second;
-    if(point->IsBad() || point->NumOfObs()<3 || !point->state().refined) continue;
+    if(!point->UsableForLocalization()) continue;
     cv::Mat row(1,259,CV_32F);
     for(int j=0;j<3;++j) row.at<float>(0,j)=point->WorldPoint3d()[j];
     point->GetDescriptor().copyTo(row.colRange(3,259));
@@ -185,7 +206,7 @@ std::vector<cv::Mat> Engine::Geometry() const {
     const auto& pixels=last->key_points(0);
     for(size_t i=0;i<points.size();++i) {
       auto point=points[i];
-      if(!point || point->IsBad() || point->NumOfObs()<3 || !point->state().refined) continue;
+      if(!point || !point->UsableForLocalization()) continue;
       cv::Mat row(1,5,CV_32F);
       for(int j=0;j<3;++j) row.at<float>(0,j)=point->WorldPoint3d()[j];
       row.at<float>(0,3)=pixels[i].pt.x; row.at<float>(0,4)=pixels[i].pt.y;
@@ -203,5 +224,6 @@ void Engine::Reset() {
   }
   last_map_stamp_=0;
   map_revision_=0;
+  localization_ready_=false;
 }
 }

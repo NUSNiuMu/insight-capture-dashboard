@@ -311,12 +311,16 @@ QVariantMap Dashboard::localizationSummary(const QVariantMap &status, bool vioFr
     };
     const QString waiting = "#84775f", warning = "#aa741b", good = "#417b51", bad = "#b45d51";
     const bool visualOnly = status.value("visual_only").toBool();
-    if (!vioFresh && !visualOnly)
-        return result("waiting_pose", "Pose input lost", warning);
+    const auto stage = status.value("localization_stage").toString();
     if (!status.value("online").toBool())
         return result("service_offline", head ? "Mapper offline" : "Localizer offline", bad);
     if (status.value("state") == "error")
         return result("error", head ? "Mapping error" : "Localization error", bad);
+    if (stage == "recovering") return result(stage, "SDK recovering", warning);
+    if (stage == "tracking_lost") return result(stage, "SDK tracking lost", bad);
+    if (stage == "resetting") return result(stage, "Rebuilding map", waiting);
+    if ((!vioFresh && !visualOnly) || stage == "waiting_pose")
+        return result("waiting_pose", "Pose input lost", warning);
     if (status.value("state") == "waiting_for_inference")
         return result("waiting_inference", "Inference unavailable", warning);
     if (status.value("state") == "waiting_for_frame_pose")
@@ -329,10 +333,27 @@ QVariantMap Dashboard::localizationSummary(const QVariantMap &status, bool vioFr
     if (!status.value("clock_ready").toBool())
         return result("waiting_clock", "Synchronizing clock", waiting);
     if (head) {
+        if (stage == "waiting_multiview") return result(stage, "Waiting for shared features", warning);
+        if (stage == "building" && status.contains("required_landmarks"))
+            return result(stage, QString("Building %1/%2").arg(status["map_point_count"].toInt())
+                          .arg(status["required_landmarks"].toInt()), warning);
         if (status.value("state") == "building")
             return result("building", "Building map", warning);
         return result("mapping", "Mapping", good);
     }
+    if (!stage.isEmpty()) {
+        if (stage == "map_matched") return result(stage, "Map matched", good);
+        if (stage == "waiting_map") return result(stage, "Waiting for map", waiting);
+        static const QHash<QString, QString> labels{
+            {"updating", "Updating pose"}, {"static_hold", "Static hold"},
+            {"reacquiring", "Waiting for a new match"}, {"vio_only", "VIO prediction"},
+            {"no_supported_reference", "Too few reference points"},
+            {"insufficient_query_features", "Too few image features"},
+            {"insufficient_correspondences", "Too few shared features"},
+            {"geometry_rejected", "Geometry check failed"}};
+        return result(stage, labels.value(stage, "Matching map"), warning);
+    }
+    // Retain support for servers without localization_stage.
     const auto mode = status.value("tracking_mode").toString();
     if (mode == "map_match" && status.value("confirmed").toBool())
         return result("map_matched", "Map matched", good);
@@ -362,9 +383,19 @@ void Dashboard::updateLocalization() {
             status["online"] = false;
         auto summary = localizationSummary(status, m_nativeVioFresh.value(device, false).toBool(), head);
         auto missing = status.value("missing_inputs").toStringList();
-        summary["detail"] = status.value("error").toString();
-        if (summary["detail"].toString().isEmpty())
-            summary["detail"] = missing.isEmpty() ? status.value("reason").toString() : missing.join("\n");
+        QStringList details;
+        auto reason = status.value("error").toString();
+        if (reason.isEmpty())
+            reason = missing.isEmpty() ? status.value("reason").toString() : missing.join("\n");
+        if (!reason.isEmpty()) details << reason;
+        if (status.value("online").toBool() && head && status.contains("map_update_hz"))
+            details << QString("Map updates %1 Hz · Input reconnects %2\nLast reset: %3")
+                .arg(status["map_update_hz"].toDouble()).arg(status["transport_renewals"].toInt())
+                .arg(status["last_reset_reason"].toString());
+        if (status.value("online").toBool() && status.value("reference_attempts").toInt() > 0)
+            details << QString("Last search: %1 references · Best support: %2")
+                .arg(status["reference_attempts"].toInt()).arg(status["best_support"].toInt());
+        summary["detail"] = details.join("\n");
         summaries[device] = summary;
     }
     if (summaries != m_localization) {

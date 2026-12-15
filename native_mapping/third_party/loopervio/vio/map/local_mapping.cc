@@ -124,7 +124,7 @@ size_t LocalMapping::PnpOptimize() {
   std::vector<size_t> supported;
   for(size_t i=0;i<points.size();++i) {
     auto point=points[i];
-    if(point && !point->IsBad() && point->NumOfObs()>=3 && point->state().refined)
+    if(point && point->UsableForLocalization())
       supported.push_back(i);
   }
   const auto support=supported.size();
@@ -166,7 +166,7 @@ size_t LocalMapping::PnpOptimize() {
     auto xyz=camera_from_map*point->WorldPoint3d();
     double error=(xyz.head(2)/xyz[2]-pixels[i]).norm()*intrinsic.f();
     inlier[i]=xyz[2]>0 && std::isfinite(error) && error<=3.;
-    if(!inlier[i] || point->NumOfObs()<3 || !point->state().refined) continue;
+    if(!inlier[i] || !point->UsableForLocalization()) continue;
     ++good;
     const auto p=current_key_frame_->key_points(camera)[i].pt;
     cells.insert(int(p.y*4/intrinsic.height())*4+int(p.x*4/intrinsic.width()));
@@ -1039,14 +1039,16 @@ bool LocalMapping::GrabLocalMapInLBA(
     }
   }
 
-  auto first_frm = *(kfs_need_optimize->begin());
-  if (first_frm->frame_id() == 0) {
+  // A change of view can leave a whole covisible window disconnected from
+  // frame zero. Keep its oldest VIO pose fixed in the existing world frame,
+  // just as we fix frame zero, instead of waiting for the window to overflow.
+  auto first_frm = *kfs_need_optimize->begin();
+  if (first_frm->frame_id() == 0 || filtered_fixed_kfs->empty()) {
     kfs_need_optimize->erase(kfs_need_optimize->begin());
     filtered_fixed_kfs->insert(first_frm);
   }
 
-  if (filtered_fixed_kfs->empty()) return false;
-  return true;
+  return !mappoints_need_optimize->empty();
 }
 
 void LocalMapping::LocalBA() {

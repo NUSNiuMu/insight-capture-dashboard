@@ -27,6 +27,50 @@ STATUS_TOPICS = {
 }
 
 
+def localization_stage(status, head=None):
+    """Describe the current evidence, keeping localization and map freshness separate."""
+    if not status.get("online"):
+        return "offline"
+    state = status.get("state")
+    if state in ("error", "resetting", "waiting_for_inference"):
+        return state
+    tracking = status.get("tracking_status")
+    if not status.get("visual_only") and tracking not in (None, "TRACKING", "TRACKING_STATIC"):
+        return "recovering" if tracking in ("RESTARTING", "NOT_INITED") else "tracking_lost"
+    if state in ("waiting_for_inputs", "waiting_for_frame_pose"):
+        return state
+    if not status.get("clock_ready"):
+        return "waiting_clock"
+    if head is None:
+        if state == "building":
+            if status.get("raw_landmarks") and status.get("multiview_landmarks") == 0:
+                return "waiting_multiview"
+            return "building"
+        if state == "mapping" and status.get("localized") and status.get("map_point_count"):
+            return "mapping"
+        return "waiting_pose"
+    if localization_stage(head) != "mapping":
+        return "waiting_map"
+    if any(head.get(key) is None or status.get(key) != head[key] for key in ("session_id", "generation")):
+        return "waiting_map"
+    if status.get("localized"):
+        if status.get("waiting_for_fresh_match"):
+            return "reacquiring"
+        if status.get("holding_map_correction") and tracking == "TRACKING_STATIC":
+            return "static_hold"
+        if status.get("tracking_mode") == "map_match" and status.get("confirmed"):
+            revision = status.get("map_revision")
+            return "map_matched" if revision is not None and revision == head.get("map_revision") else "updating"
+        return "vio_only"
+    if status.get("reason") == "map_not_ready":
+        return "waiting_map"
+    failure = status.get("match_failure")
+    if failure in ("insufficient_query_features", "no_supported_reference",
+                   "insufficient_correspondences", "geometry_rejected"):
+        return failure
+    return "searching"
+
+
 class MappingStream:
     """保存地图计数与在线状态，不转发三维几何数据。"""
 
@@ -170,6 +214,10 @@ class MappingStream:
                 age = now - self._last_received[name]
                 status["online"] = self._last_received[name] > 0.0 and age <= 2.0
                 statuses[name] = status
+            for name, status in statuses.items():
+                if "clock_ready" in status:
+                    head = None if name == "insight9" else statuses["insight9"]
+                    status["localization_stage"] = localization_stage(status, head)
             payload: Dict[str, object] = {
                 "type": "mapping_update",
                 "map_point_count": self._map_point_count,

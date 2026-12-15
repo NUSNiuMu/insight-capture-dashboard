@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
     const QString staging = "/bags/_staging/recording_a";
     QString fixtureTaskId = "task_a";
     const qint64 fixtureTakeId = 1;
+    QString wristStage = "reacquiring";
     QObject::connect(&server, &QTcpServer::newConnection, &app, [&] {
         while (auto *socket = server.nextPendingConnection()) {
             auto buffer = std::make_shared<QByteArray>();
@@ -79,6 +80,16 @@ int main(int argc, char **argv) {
                             {"output_path", fixtureOutput}, {"recording_mode", fixtureMode},
                             {"staging_path", staging}, {"merge_error", mergeState == "error" ? "MCAP incomplete" : ""}};
                     }
+                } else if (path == "/api/cameras") {
+                    data = {{"cameras", QJsonArray{QJsonObject{{"name", "egohalo"}},
+                        QJsonObject{{"name", "insight1_b"}}}}};
+                } else if (path == "/api/mapping") {
+                    QJsonObject head{{"online", true}, {"clock_ready", true}, {"tracking_status", "TRACKING"},
+                        {"state", "building"}, {"map_point_count", 1}, {"required_landmarks", 10},
+                        {"map_update_hz", 0.35}, {"transport_renewals", 2}, {"localization_stage", "building"}};
+                    QJsonObject wrist{{"online", true}, {"clock_ready", true}, {"tracking_status", "TRACKING_STATIC"},
+                        {"tracking_mode", "map_match"}, {"confirmed", true}, {"localization_stage", wristStage}};
+                    data = {{"map_point_count", 1}, {"statuses", QJsonObject{{"insight9", head}, {"insight1_b", wrist}}}};
                 } else if (path == "/api/recording/status") {
                     data = {{"recording", fixtureRecording}, {"merge_state", mergeState},
                         {"merge_error", mergeState == "error" ? "Save failed on poll" : ""},
@@ -110,6 +121,16 @@ int main(int argc, char **argv) {
     Workspace workspace(url);
     dashboard.start();
     if (!waitFor([&] { return dashboard.state().value("task").toMap().value("active").toBool(); })) return 3;
+    auto localization = [&](const QString &name) { return dashboard.localization().value(name).toMap(); };
+    if (!waitFor([&] { return localization("egohalo")["label"] == "Building 1/10" &&
+            localization("egohalo")["detail"].toString().contains("Input reconnects 2") &&
+            localization("insight1_b")["mode"] == "reacquiring"; })) return 50;
+    wristStage = "static_hold";
+    if (!waitFor([&] { return localization("insight1_b")["label"] == "Static hold"; })) return 51;
+    const auto holdColor = localization("insight1_b")["color"];
+    wristStage = "map_matched";
+    if (!waitFor([&] { return localization("insight1_b")["mode"] == "map_matched" &&
+            localization("insight1_b")["color"] != holdColor; })) return 52;
     dashboard.command("endTask");
     if (!waitFor([&] { return requests.size() == 1 && dashboard.message() != "Connecting…"; })) return 4;
     // A server-side capture precedes delivery of the HTTP response to Qt.

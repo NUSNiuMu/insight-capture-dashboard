@@ -4,6 +4,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -41,7 +42,11 @@ std::vector<dm::vio::lm::MapPoint*> MatchReference(
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
-  std::strcpy(address.sun_path, "/run/superglue/matcher.sock");
+  const char* path = std::getenv("INSIGHT_SUPERGLUE_SOCKET");
+  if (!path || !*path) path = "/run/superglue/matcher.sock";
+  if (std::strlen(path) >= sizeof(address.sun_path))
+    throw InferenceUnavailable("SuperGlue socket path is too long");
+  std::strcpy(address.sun_path, path);
   if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)))
     throw InferenceUnavailable("Cannot reach SuperGlue inference socket");
   nlohmann::json metadata = {{"command", "match"}, {"height", left.rows},
@@ -79,7 +84,7 @@ std::vector<dm::vio::lm::MapPoint*> MatchReference(
     auto q=query_ids.find(Identity(qp[i])), r=reference_ids.find(Identity(rp[i]));
     if (q==query_ids.end() || r==reference_ids.end()) continue;
     auto point=reference->GetMapPoint(rcam, r->second);
-    if (point && !point->IsBad() && point->NumOfObs()>=3 && point->state().refined)
+    if (point && point->UsableForLocalization())
       matched[q->second]=point;
   }
   return matched;

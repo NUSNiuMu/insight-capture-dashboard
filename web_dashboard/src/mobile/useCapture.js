@@ -2,6 +2,38 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { t } from './i18n.js';
 import { phoneTimeSync } from './phoneTime.js';
 const vioStages={NOT_INITED:'定位尚未初始化',RESTARTING:'正在恢复定位',STOPPED:'定位已停止',TRACKING_LOST:'定位跟踪丢失',DATA_LOST:'定位输入中断',NO_CALIBRATION:'缺少相机标定'};
+const mapStages={
+  offline:'离线',error:'定位异常',resetting:'正在重建地图',recovering:'正在恢复定位',tracking_lost:'定位跟踪丢失',
+  waiting_for_inference:'等待推理服务',waiting_for_inputs:'等待建图数据',waiting_for_frame_pose:'等待图像对应位姿',
+  waiting_clock:'等待校时',waiting_pose:'等待定位数据',waiting_multiview:'等待多帧共视',waiting_map:'等待头部地图',
+  map_matched:'已匹配地图',updating:'正在更新定位',static_hold:'静止保持',reacquiring:'等待重新匹配',
+  vio_only:'VIO 推算',no_supported_reference:'参考帧地图点不足',insufficient_query_features:'画面特征不足',
+  insufficient_correspondences:'共同特征不足',geometry_rejected:'几何验证未通过',searching:'正在匹配地图',
+};
+export function calibrationStatus(device,mapping,online) {
+  const head=device.role==='head';
+  const h=mapping?.statuses?.insight9;
+  const s=head?h:mapping?.statuses?.[device.name];
+  const stage=!online||!s?.online?'offline':s.localization_stage;
+  let text=t(mapStages[stage]||'等待定位');
+  let tone=['offline','error','tracking_lost'].includes(stage)?'bad':'pending';
+  if(stage==='mapping'){
+    text=t('已建图 · {0} 点',mapping.map_point_count);
+    tone='ready';
+  }else if(stage==='building'){
+    text=s.required_landmarks?t('建图中 · {0}/{1} 点',mapping.map_point_count,s.required_landmarks):t('正在建图');
+  }else if(stage==='map_matched'){
+    tone='ready';
+  }else if(!stage){
+    // Older mapping nodes do not publish progress or confirmation stages.
+    if(s.localized&&s.clock_ready&&s.state!=='error'&&(head?s.state==='mapping'&&mapping.map_point_count>0:
+        h?.online&&s.map_revision===h.map_revision&&s.tracking_mode!=='vio_only')){
+      text=t('已定位');
+      tone='ready';
+    }else if(s.tracking_mode==='vio_only')text=t('仅本地 VIO');
+  }
+  return {name:device.name,label:roleLabel(device.role),tone,text};
+}
 const vioHints={
  NOT_INITED:'请确认镜头未遮挡、光线充足且画面有纹理；必要时缓慢移动设备，观察定位是否恢复。',
  RESTARTING:'相机正在恢复定位，请保持供电并等待状态更新。',
