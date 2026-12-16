@@ -105,6 +105,7 @@ Json Engine::Map(const Json& request, const std::vector<cv::Mat>& images) {
         {"original",query.observations.size()},{"inliers",evidence.inliers},
         {"reprojection_rms_px",evidence.rms_px},{"grid_cells",evidence.cells},
         {"condition_ratio",evidence.condition_ratio}}}};
+    query.aligned = pose.has_value();
     if(pose) {
       updated["map_from_imu"]=Matrix(*pose);
       query.frame->set_pose(*pose);
@@ -120,7 +121,9 @@ Json Engine::Map(const Json& request, const std::vector<cv::Mat>& images) {
   return result;
 }
 Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
-  if(arrays.size()!=3) throw std::runtime_error("localization expects image, pixels and descriptors");
+  const bool track = request.value("track_landmarks", false);
+  if(arrays.size()!=3 && !(track && arrays.size()==1))
+    throw std::runtime_error("localization expects image, pixels and descriptors");
   const auto& image=arrays[0];
   if (!mapping_) throw std::runtime_error("mapping is not initialized");
   if (!localization_ready_)
@@ -131,21 +134,49 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
   auto frame=std::make_shared<FrameMeta>(request.at("stamp_ns").get<uint64_t>(), request.at("stamp_ns").get<uint64_t>());
   frame->odo_pose=Transform(request.at("odom_from_imu")); frame->SetPose(frame->odo_pose);
   frame->images[camera_id]=image; frame->is_master={{camera_id,true}};
-  frame->feature_pixels={{camera_id,arrays[1]}};
-  frame->feature_descriptors={{camera_id,arrays[2]}};
   frame->owner_cam_id={{camera_id,camera_id}};
-  auto query=std::make_unique<KeyFrame>(frame, std::numeric_limits<FrameId>::max(), cv::Mat());
+  std::unique_ptr<KeyFrame> query;
   LoopClosure::ReferenceSearch search;
   search.offset=request.value("reference_offset",0u);
   search.budget_ms=request.value("search_budget_ms",0u);
-  auto pose=loops_->Localize(query.get(), [&](KeyFrame* reference) {
-    return MatchReference(query.get(), reference);
-  }, search);
+  search.verification_budget_ms=request.value("verification_budget_ms",0u);
+  search.verify_reprojection=request.value("verify_reprojection",false);
+  const auto stamp = frame->timestamp;
+  auto previous = queries_.find(camera_id);
+  std::optional<dm::math::Rigid3d> pose;
+  // Only an accepted observation can seed another query. Limit both the
+  // single-frame gap and the age of the independent head reference.
+  if (track && previous != queries_.end()) {
+    const auto& prior = previous->second;
+    const auto last = prior.frame->timestamp();
+    if (prior.aligned && prior.request.at("tracking_epoch") == request.at("tracking_epoch") &&
+        stamp > last && stamp <= prior.TrackUntil())
+      query = loops_->TrackLandmarks(frame, prior.frame.get(), prior.observations,
+                                    request.value("gripper_mask_height_ratio", 0.));
+  }
+  const bool tracked = bool(query);
+  if (tracked) {
+    pose = query->pose();
+  } else {
+    if (arrays.size() == 1)
+      return {{"localized",false},{"needs_features",true},{"map_revision",map_revision_}};
+    frame->feature_pixels={{camera_id,arrays[1]}};
+    frame->feature_descriptors={{camera_id,arrays[2]}};
+    query=std::make_unique<KeyFrame>(frame, std::numeric_limits<FrameId>::max(), cv::Mat());
+    pose = loops_->Localize(query.get(), [&](KeyFrame* reference) {
+      return MatchReference(query.get(), reference);
+    }, search);
+  }
   Json result={{"localized",pose.has_value()},{"map_revision",map_revision_},
+               {"match_method",tracked ? "landmark_tracking" : "reference"},
                {"reference_attempts",search.attempts},{"best_support",search.best_support},
                {"next_reference",search.next_offset}};
   if(!pose) {
     result["reason"]="no_geometric_match";
+    if (search.best_support >= LoopClosure::kLocalizationMinInliers) {
+      result["geometry_failure"] = search.rejection;
+      result["pnp_inliers"] = search.pnp_inliers;
+    }
     result["match_failure"]=query->FeatureSize(camera_id)<LoopClosure::kLocalizationMinInliers
         ? "insufficient_query_features" : !search.attempts ? "no_supported_reference"
         : search.best_support<LoopClosure::kLocalizationMinInliers ? "insufficient_correspondences"
@@ -153,11 +184,16 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
     return result;
   }
   auto evidence=loops_->evidence();
+  auto* anchor = tracked ? previous->second.anchor : evidence.reference;
+  const auto reference_ns = tracked ? previous->second.reference_ns : stamp;
   query->set_pose(*pose);
-  pending_queries_[camera_id]={request,evidence.reference,evidence.reference->pose(),std::move(query),
-                              std::move(evidence.observations)};
+  pending_queries_[camera_id]={request,anchor,anchor->pose(),std::move(query),
+                              std::move(evidence.observations),reference_ns};
   result.update({{"map_from_imu",Matrix(*pose)},
+    {"track_until_ns",pending_queries_.at(camera_id).TrackUntil()},
     {"verified_relocalization",evidence.verified_references>=2},
+    {"mutual_reprojection",evidence.mutual_reprojection},
+    {"translation_sigma_m",evidence.translation_sigma_m},{"rotation_sigma_rad",evidence.rotation_sigma_rad},
     {"matches",evidence.matches},{"inliers",evidence.inliers},
     {"grid_cells",evidence.cells},{"reprojection_rms_px",evidence.rms_px}});
   return result;

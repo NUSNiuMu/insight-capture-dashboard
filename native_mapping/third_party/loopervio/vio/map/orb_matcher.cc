@@ -22,6 +22,19 @@ float CompueEpipolarDist(const Eigen::Vector2d& x0, const Eigen::Vector2d& x1,
   return std::fabs(d);
 }
 
+namespace {
+// For a weaker SuperPoint match, require the predicted landmark to agree
+// with both current stereo measurements, not just the left search window.
+bool StereoSupport(KeyFrame* frame, CameraId cam, int index, MapPoint* point, int distance) {
+  if (index < 0 || distance > 150 || !(ComputeProjectError(point, frame, cam, index) <= 3.))
+    return false;
+  const auto stereo = frame->GetStereoAssociation(cam, index);
+  return !stereo.empty() && std::all_of(stereo.begin(), stereo.end(), [&](const auto& eye) {
+    return ComputeProjectError(point, frame, eye.cam_id, eye.feat_idx) <= 3.;
+  });
+}
+}  // namespace
+
 std::vector<cv::DMatch> ORBMatcher::SearchByProjection(KeyFrame* query_kf, CameraId query_cam,
                                                        KeyFrame* train_kf, CameraId train_cam,
                                                        float search_radius,
@@ -94,11 +107,10 @@ std::vector<cv::DMatch> ORBMatcher::SearchByProjection(KeyFrame* query_kf, Camer
     const cv::Mat descriptor = train_kf->descriptor(train_cam).row(mpt2feat_idx.second);
     int best_dist = 256, second_dist = 256;
     int best_idx = -1;
-    const auto& kp2 = train_kf->key_points(train_cam)[mpt2feat_idx.second];
 
     for (size_t j = 0; j < feat_indices.size(); ++j) {
       const size_t idx = feat_indices[j];
-      if (query_kf->GetMapPoint(query_cam, idx) || vMatches12[idx] != -1) {
+      if (query_kf->GetMapPoint(query_cam, idx)) {
         continue;
       }
 
@@ -109,22 +121,24 @@ std::vector<cv::DMatch> ORBMatcher::SearchByProjection(KeyFrame* query_kf, Camer
       } else if(dist<second_dist) second_dist=dist;
     }
 
-    if (best_dist <= TH_HIGH && best_dist < nnratio_ * second_dist) {
-      vMatches12[best_idx] = mpt2feat_idx.second;
-      best_dists[best_idx] = best_dist;
-      const auto& kp1 = query_kf->key_points(query_cam)[best_idx];
-      if (check_orientation_) {
-        float rot = kp1.angle - kp2.angle;
-        if (rot < 0.0) rot += 360.0f;
-        int bin = round(rot * factor);
-        if (bin == HISTO_LENGTH) bin = 0;
-        assert(bin >= 0 && bin < HISTO_LENGTH);
-        rotHist[bin].push_back(best_idx);
-      }
-    }
+    if (best_idx < 0 || best_dist >= nnratio_ * second_dist ||
+        best_dist >= best_dists[best_idx]) continue;
+    if (best_dist > TH_HIGH && !StereoSupport(query_kf, query_cam, best_idx, mpt, best_dist))
+      continue;
+    vMatches12[best_idx] = mpt2feat_idx.second;
+    best_dists[best_idx] = best_dist;
   }
 
   if (check_orientation_) {
+    for (size_t i = 0; i < vMatches12.size(); ++i) {
+      if (vMatches12[i] < 0) continue;
+      float rot = query_kf->key_points(query_cam)[i].angle -
+                  train_kf->key_points(train_cam)[vMatches12[i]].angle;
+      if (rot < 0.0) rot += 360.0f;
+      int bin = round(rot * factor);
+      if (bin == HISTO_LENGTH) bin = 0;
+      rotHist[bin].push_back(i);
+    }
     int ind1 = -1;
     int ind2 = -1;
     int ind3 = -1;
@@ -198,7 +212,7 @@ int ORBMatcher::SearchByProjection(KeyFrame* F, const MapPointSet& map_points,
     }
 
     // make sure that the best_dist feat and best_dist_2 feat are sufficiently different
-    if (best_dist <= TH_HIGH) {
+    if (best_dist <= TH_HIGH || StereoSupport(F, master_cam, best_idx, map_point, best_dist)) {
       if (best_level == best_level_2 && best_dist > best_dist_2 * nnratio_) continue;
       F->AddMapPoint(map_point, master_cam, best_idx, "admp10");
       ++n_matchers;
@@ -267,8 +281,7 @@ float ORBMatcher::RadiusByViewingCos(float view_cos) {
     return 4.0;
 }
 
-// Bit set count operation from
-// http://graphics.stanford.edu/~seander/bithacks.html#CountBitsSetParallel
+// Scaled L2 between normalized SuperPoint descriptors.
 int ORBMatcher::DescriptorDistance(const cv::Mat& a, const cv::Mat& b) {
   return static_cast<int>(std::lround(200.0 * cv::norm(a, b, cv::NORM_L2)));
 }

@@ -5,6 +5,7 @@ import pytest
 
 from insight_capture.runtime.mapping.frame_odometry import FrameOdometry
 from insight_capture.runtime.mapping.geometry import PoseSample
+from insight_capture.runtime.mapping.wrist_motion import Drift
 
 
 def pose(i, x):
@@ -40,6 +41,47 @@ def test_single_coordinate_shift_keeps_measured_velocity():
     output, stream = trace(raw)
     np.testing.assert_allclose(output, motion, atol=1e-8)
     assert stream.revisions == 1
+
+
+def test_stereo_check_only_attenuates_ongoing_drift_without_feedback():
+    _, stream = trace(np.arange(9) / 30.)
+    check = Drift(0, pose(8, 0.).stamp_ns, np.array([1., 0., 0.]), .1, 55)
+    stream.check_drift(check)
+    start = stream.last.translation[0]
+    for i in range(9, 21):
+        raw = pose(i, i / 30.)
+        point = stream.update(raw)
+        assert point.translation[0] == pytest.approx(start + .1 * (i - 8) / 30.)
+        assert raw.translation[0] == i / 30.
+    assert stream.diagnostics["stereo_adjusted_steps"] == 12
+    assert stream.diagnostics["stereo_suppressed_m"] == pytest.approx(.36)
+    assert stream.diagnostics["stereo_support"] == 55
+    # The evidence has expired. Resume full measured motion with no jump.
+    assert stream.update(pose(21, .7)).translation[0] == pytest.approx(.34)
+    assert stream.drift is None and stream.revisions == 0
+    stream.check_drift(check)
+    assert stream.drift is None
+
+
+@pytest.mark.parametrize("change", [-.01, .002, .067])
+def test_new_gesture_cancels_stereo_limit_immediately(change):
+    _, stream = trace(np.arange(9) / 30.)
+    stream.check_drift(Drift(0, stream.last.stamp_ns, np.array([1., 0., 0.]), .01, 33))
+    x = 8 / 30. + change
+    assert stream.update(pose(9, x)).translation[0] == pytest.approx(x)
+    assert stream.drift is None
+
+
+def test_stereo_check_cannot_cross_a_revision_or_input_reset():
+    _, stream = trace(np.arange(9) / 30.)
+    check = Drift(0, stream.last.stamp_ns, np.array([1., 0., 0.]), .01, 33)
+    stream.check_drift(check)
+    stream.update(pose(9, 5.))
+    stream.check_drift(check)
+    assert stream.drift is None and stream.revisions == 1
+    stream.reset_motion()
+    stream.check_drift(check)
+    assert stream.drift is None
 
 
 def test_adjacent_outliers_never_reuse_a_synthetic_step():

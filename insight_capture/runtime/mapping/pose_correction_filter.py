@@ -71,9 +71,15 @@ class PoseCorrectionFilter:
         self.influence = transition @ self.influence
         self.native, self.cov_stamp = native.copy(), stamp
 
-    def observe(self, correction, native, stamp, source_ns, *, verified=False):
+    def observe(self, correction, native, stamp, source_ns, *, verified=False, holding=False,
+                translation_sigma_m=0., rotation_sigma_rad=0.):
+        # Retain the existing noise floor for older backends and close,
+        # well-conditioned observations. Weak depth geometry gets less weight.
+        noise = np.maximum(self.measurement_noise,
+                           np.diag([translation_sigma_m**2] * 3 + [rotation_sigma_rad**2] * 3))
         if self.posterior is None:
             self.posterior = self.emitted = correction.copy()
+            self.covariance = noise.copy()
             self.native, self.cov_stamp, self.output_stamp = native.copy(), stamp, stamp
             self.valid = True
             self.influence = np.eye(6)
@@ -83,15 +89,25 @@ class PoseCorrectionFilter:
             estimate, measurement = self.posterior @ native, correction @ native
             innovation = _innovation(estimate, measurement)
             distance = float(np.linalg.norm(innovation[:3]))
-            if distance <= RELOCALIZATION_DISTANCE_M:
-                gain = np.linalg.solve((self.covariance + self.measurement_noise).T,
+            if holding:
+                # Repeated views of a stationary scene check the frozen transform.
+                # Do not integrate their correlated noise or pull the pose around.
+                accepted = bool(distance <= RELOCALIZATION_DISTANCE_M
+                                and np.linalg.norm(innovation[3:]) <= np.deg2rad(3.))
+                self._decision = {"mode": "stationary_confirmed" if accepted else "stationary_disagreement",
+                                  "accepted": accepted, "innovation_mm": distance * 1000}
+                return accepted
+            # A large correction still needs independent reference agreement.
+            # If its size is within measurement noise, fuse it progressively.
+            if distance <= RELOCALIZATION_DISTANCE_M or (verified and distance <= 3 * translation_sigma_m):
+                gain = np.linalg.solve((self.covariance + noise).T,
                                        self.covariance.T).T
                 delta = gain @ innovation
                 estimate[:3, 3] += delta[:3]
                 estimate[:3, :3] = Rotation.from_rotvec(delta[3:]).as_matrix() @ estimate[:3, :3]
                 self.posterior = estimate @ np.linalg.inv(native)
                 residual = np.eye(6) - gain
-                covariance = residual @ self.covariance @ residual.T + gain @ self.measurement_noise @ gain.T
+                covariance = residual @ self.covariance @ residual.T + gain @ noise @ gain.T
                 reset = np.eye(6)
                 reset[3:, 3:] += .5 * _skew(delta[3:])
                 self.covariance = reset @ covariance @ reset.T
@@ -101,7 +117,7 @@ class PoseCorrectionFilter:
             else:
                 if verified:
                     self.posterior = correction.copy()
-                    self.covariance = self.measurement_noise.copy()
+                    self.covariance = noise.copy()
                     self.influence = np.eye(6)
                     self.valid = True
                     mode, accepted = "relocalizing", True

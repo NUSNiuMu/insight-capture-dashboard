@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <memory>
 #include <map>
 #include <set>
@@ -32,6 +33,11 @@ class Engine {
     dm::math::Rigid3d anchor_pose;
     std::unique_ptr<dm::vio::lm::KeyFrame> frame;
     std::vector<std::pair<size_t, dm::vio::FeatureId>> observations;
+    uint64_t reference_ns;
+    bool aligned = true;
+    uint64_t TrackUntil() const {
+      return std::min(frame->timestamp() + 1'000'000'000, reference_ns + 2'000'000'000);
+    }
   };
   std::map<int, Query> queries_;
   std::map<int, Query> pending_queries_;

@@ -74,6 +74,17 @@ class LatestViewQueue:
     def get_nowait(self):
         return self.get(timeout=0)
 
+    def peek(self, name):
+        """Inspect the newest frame without advancing the normal queue order."""
+        with self.condition:
+            return None if self.stopped else self.pending.get(name)
+
+    def discard(self, item):
+        """A producer may have replaced this frame while it was being checked."""
+        with self.condition:
+            if self.pending.get(item.view) is item:
+                del self.pending[item.view]
+
     def clear(self):
         with self.condition:
             self.pending.clear()

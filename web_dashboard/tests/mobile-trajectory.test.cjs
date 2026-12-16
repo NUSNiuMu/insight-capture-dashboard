@@ -15,8 +15,35 @@ async function scenario(){document.hidden=false;const v=await (await ready)();v.
 const point=n=>[n,n%2,0];
 function send(socket,{mode='delta',generation=1,from,to,drop=1}){const points=Array.from({length:Math.max(0,to-from+1)},(_,i)=>point(from+i));socket.onmessage({data:JSON.stringify({type:'pose_update',poses:[{name:'cam',role:'head',visible:true,trace_update:{mode,generation,from_seq:from,to_seq:to,drop_before_seq:drop,points}}]})});}
 const xs=v=>v.poses.value[0]?.points.map(p=>p[0]);
+test('delayed reference marks use retained sample sequences without changing the trace',async()=>{
+ const {v,socket}=await scenario();
+ send(socket,{mode:'snapshot',from:1,to:5});
+ const mark=seqs=>socket.onmessage({data:JSON.stringify({type:'pose_update',poses:[
+  {name:'cam',role:'head',visible:true,reference_seqs:seqs,
+   trace_update:{mode:'delta',generation:1,from_seq:6,to_seq:5,drop_before_seq:3,points:[]}}]})});
+ mark([1,4,6]);
+ assert.deepEqual(xs(v),[3,4,5]);
+ assert.deepEqual(v.plotted.value[0].marks,[{seq:4,xy:v.project(point(4))}]);
+ send(socket,{mode:'snapshot',generation:2,from:6,to:8});
+ assert.deepEqual(v.plotted.value[0].marks,[]);
+});
 test('a late viewer does not reappend shared deltas already present in its snapshot',async()=>{
  const{v,socket}=await scenario();send(socket,{mode:'snapshot',from:1,to:6});send(socket,{from:4,to:6});assert.deepEqual(xs(v),[1,2,3,4,5,6]);
+});
+test('the first match before the trace is visible separately and never spliced into the line',async()=>{
+ const{v,socket}=await scenario();
+ send(socket,{mode:'snapshot',from:1,to:3});
+ const update=(extra)=>socket.onmessage({data:JSON.stringify({type:'pose_update',poses:[
+  {name:'cam',role:'left_hand',visible:true,...extra,
+   trace_update:{mode:'delta',generation:1,from_seq:4,to_seq:3,drop_before_seq:2,points:[]}}]})});
+ update({unpaired_references:[[1,point(-100)],[2,point(-1)]]});
+ assert.deepEqual(xs(v),[2,3]);
+ const plot=v.plotted.value[0];
+ assert.equal(plot.marks.length,1);
+ assert.deepEqual(plot.marks[0].xy,v.project(point(-1)));
+ assert.equal(plot.line.split(' ').length,2);
+ update({reference_seqs:[2]});
+ assert.deepEqual(v.plotted.value[0].marks,[{seq:2,xy:v.project(point(2))}]);
 });
 test('overlapping deltas append only genuinely newer points',async()=>{
  const{v,socket}=await scenario();send(socket,{mode:'snapshot',from:1,to:6});send(socket,{from:4,to:8});assert.deepEqual(xs(v),[1,2,3,4,5,6,7,8]);

@@ -20,6 +20,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
+from rclpy.exceptions import InvalidTopicNameException
+from rclpy.validate_topic_name import validate_topic_name
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rclpy.time import Time
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
@@ -31,12 +33,13 @@ from tf2_ros import Buffer, TransformBroadcaster, StaticTransformBroadcaster, Tr
 
 from insight_capture.core.config import dashboard_streams
 from insight_capture.media.rate import observed_frame_rate
-from .geometry import PoseSample, matrix_from_pose, matrix_from_transform
+from .geometry import PoseSample, matrix_from_pose, matrix_from_transform, vio_from_imu
 from .looper_backend import LooperBackend
-from .looper_features import stereo_arrays, query_arrays
+from .looper_features import align_wrist, stereo_arrays, query_arrays
 from .mono_wrist import wrist_rectification
 from .pose_correction_filter import PoseCorrectionFilter
 from .frame_odometry import FrameOdometry
+from .wrist_motion import WristMotion
 from .superglue_backend import IpcSuperGlueBackend, InferenceUnavailable
 from insight_capture.runtime.diagnostics import DiagnosticEvents
 from insight_capture.runtime.ros_inputs import CameraInputs
@@ -48,13 +51,31 @@ from insight_capture.core.localization_settings import load_gripper_mask_height_
 
 HEAD_HZ = 2.
 WRIST_HZ = 4.
+FISHEYE_FOCAL_SCALE = .95
+FISHEYE_VIEW_PITCH_DEG = 25.
+STATIC_RECHECK_NS = 3_000_000_000
+MONO_MAX_AGE_SEC = 1.
 MATCH_DETAILS = ("matches", "inliers", "grid_cells", "reprojection_rms_px",
                  "gripper_mask_height_ratio", "reference_attempts", "best_support",
-                 "next_reference", "match_failure")
+                 "next_reference", "match_failure", "match_method", "geometry_failure", "pnp_inliers",
+                 "translation_sigma_m", "rotation_sigma_rad", "query_roll_deg", "mutual_reprojection")
 
 
 def stamp_ns(stamp):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def wrist_view(camera, logger):
+    """Choose which rays from the fisheye are used in the localization image."""
+    def setting(key, default, low, high):
+        value = camera.get(key, default)
+        if type(value) in (int, float) and low <= value <= high:
+            return value
+        logger.warning(f"{camera['name']}: expected {key} in [{low}, {high}]. Using {default}.")
+        return default
+
+    return dict(focal_scale=setting("wrist_focal_scale", FISHEYE_FOCAL_SCALE, .5, 2.),
+                view_pitch_deg=setting("wrist_view_pitch_deg", FISHEYE_VIEW_PITCH_DEG, -45., 45.))
 
 
 def gray(message):
@@ -82,12 +103,16 @@ class CameraState:
     last_mono_frame: float = 0.
     buffer: PoseBuffer = field(default_factory=PoseBuffer)
     odometry: FrameOdometry = field(default_factory=FrameOdometry)
+    motion: WristMotion | None = None
     fusion: PoseCorrectionFilter = field(default_factory=PoseCorrectionFilter)
     correction: object = None
     stationary_correction: np.ndarray | None = None
+    next_static_check_ns: int = 0
     resume_after_ns: int | None = None
     info: object = None
     center: object = None
+    model: dict | None = None
+    image_up: np.ndarray | None = None
     geometry_id: object = None
     next_image: int = 0
     clock: SourceClock = field(default_factory=SourceClock)
@@ -99,15 +124,77 @@ class CameraState:
     tracking: str = "UNKNOWN"
     diagnostics: dict = field(default_factory=dict)
     last_match: float = 0.
+    track_until_ns: int = 0
+    match_results: deque = field(default_factory=deque)
+    reference_anchors: deque = field(default_factory=lambda: deque(maxlen=16))
+    reference_count: int = 0
+    last_reference: float = 0.
     map_revision: int = 0
     tracking_epoch: int = 0
     last_pose_reset_wall_ns: int = 0
     last_pose_tick: int | None = None
 
+    def clear_matches(self):
+        self.clear_motion_check()
+        self.last_match = 0.
+        self.next_static_check_ns = 0
+        self.track_until_ns = 0
+        self.image_up = None
+        self.match_results.clear()
+        self.reference_anchors.clear()
+        self.reference_count = 0
+        self.last_reference = 0.
+
+    def clear_motion_check(self):
+        if self.motion is not None:
+            self.motion.clear()
+            self.odometry.drift = None
+
+    def add_reference(self, item, result, map_from_center, now):
+        # Snapshot the direct image measurement at its exposure, before
+        # smoothing. Tracking and refits never create independent anchors.
+        self.reference_count += 1
+        self.last_reference = self.last_match
+        anchor = {"source_ns": item.stamp_ns,
+                  "stamp_ns": item.stamp_ns + (0 if self.mono else self.clock.offset_ns),
+                  "map_revision": result["map_revision"],
+                  "position_m": map_from_center[:3, 3].tolist(),
+                  "orientation_xyzw": Rotation.from_matrix(map_from_center[:3, :3]).as_quat().tolist(),
+                  "verified_relocalization": result["verified_relocalization"]}
+        for key in ("inliers", "grid_cells", "reprojection_rms_px", "translation_sigma_m", "rotation_sigma_rad",
+                    "mutual_reprojection"):
+            if key in result:
+                anchor[key] = result[key]
+        self.reference_anchors.append((now, anchor))
+
+    def match_rates(self, now):
+        # Only completed image queries enter the ten-second window. Revising
+        # an old observation after BA must not create another measurement.
+        while self.match_results and self.match_results[0][0] <= now - 10.:
+            self.match_results.popleft()
+        # A short overlap tolerates a missed status heartbeat. Recorders
+        # can de-duplicate by camera epoch and image source timestamp.
+        while self.reference_anchors and self.reference_anchors[0][0] <= now - 1.5:
+            self.reference_anchors.popleft()
+        return {"match_attempt_hz": len(self.match_results) / 10.,
+                "match_hz": sum(method is not None for _, method in self.match_results) / 10.,
+                "reference_match_hz": sum(method == "reference" for _, method in self.match_results) / 10.}
+
+    @property
+    def holding(self):
+        return (self.tracking == "TRACKING_STATIC" and self.stationary_correction is not None
+                and self.resume_after_ns is None)
+
     def wait_for_new_match(self):
         self.resume_after_ns = self.latest_source_ns
+        self.track_until_ns = 0
         self.next_image = 0
         self.diagnostics.pop("next_reference", None)
+
+    def match_status(self, now):
+        return {**self.match_rates(now), "reference_count": self.reference_count,
+                "reference_age_sec": now - self.last_reference if self.last_reference else None,
+                "reference_anchors": [anchor for _, anchor in self.reference_anchors]}
 
 
 class LooperNode(Node):
@@ -134,7 +221,8 @@ class LooperNode(Node):
             if camera.get("wrist_fisheye_vio"):
                 stream = dashboard_streams(camera)[0]
                 self.inputs[name].update(left_info_topic=stream["camera_info_topic"],
-                                         left_image_topic=stream["topic"], fisheye_jpeg=True)
+                                         left_image_topic=stream["topic"], fisheye_jpeg=True,
+                                         **wrist_view(camera, self.get_logger()))
         self.inputs[self.head] = config["mapping"]
         self.cameras = {name: CameraState(mono=bool(wrists.get(name, {}).get("local_uvc")))
                         for name in self.names}
@@ -151,6 +239,7 @@ class LooperNode(Node):
         self.processing = threading.Lock()
         self.work = LatestViewQueue(self.names, primary=self.head)
         self.prepared = LatestViewQueue(self.names, primary=self.head)
+        self.motion_work = LatestViewQueue(self.names)
         self.stop = threading.Event()
         self.sync = StereoPairSynchronizer(tolerance_ns=2_000_000)
         self.tf_buffer = Buffer()
@@ -212,6 +301,9 @@ class LooperNode(Node):
             self.camera_inputs.create_subscription(Imu, f"/{name}/camera/imu",
                                      lambda m, n=name: self.on_imu(n, m), qos_profile_sensor_data)
             fisheye_jpeg = inputs.get("fisheye_jpeg", False)
+            right = wrists.get(name, {}).get("wrist_motion_right")
+            if fisheye_jpeg and right:
+                self.subscribe_wrist_motion(name, right)
             if name == self.head or fisheye_jpeg:
                 self.camera_inputs.create_subscription(PoseStamped, f"/{name}/camera/vio_image",
                     lambda m, n=name: self.on_frame_pose(n, m.header, m.pose), qos_profile_sensor_data)
@@ -238,7 +330,29 @@ class LooperNode(Node):
                                        name="looper-owner", daemon=True)
         self.extractor.start()
         self.worker.start()
+        self.motion_worker = None
+        if any(state.motion is not None for state in self.cameras.values()):
+            self.motion_worker = threading.Thread(target=self.run, args=(self.motion_work, self.check_wrist_motion),
+                                                  name="wrist-stereo", daemon=True)
+            self.motion_worker.start()
         self.camera_inputs.start()
+
+    def subscribe_wrist_motion(self, name, right):
+        try:
+            for key in ("camera_info_topic", "topic"):
+                if not isinstance(right, dict) or not isinstance(right.get(key), str):
+                    raise ValueError(f"Missing {key}")
+                validate_topic_name(right[key])
+            if right["topic"] == self.inputs[name]["left_image_topic"]:
+                raise ValueError("Left and right image topics must differ")
+            motion = WristMotion()
+            self.camera_inputs.create_subscription(CameraInfo, right["camera_info_topic"],
+                lambda m: setattr(motion, "info", m), qos_profile_sensor_data)
+            self.camera_inputs.create_subscription(CompressedImage, right["topic"],
+                partial(self.on_image, name, 1), qos_profile_sensor_data)
+            self.cameras[name].motion = motion
+        except (ValueError, InvalidTopicNameException) as exc:
+            self.get_logger().warning(f"{name}: check wrist_motion_right ({exc}), skipping stereo motion checks.")
 
     def lookup(self, target, source):
         t = self.tf_buffer.lookup_transform(target, source, Time()).transform
@@ -281,17 +395,20 @@ class LooperNode(Node):
         if name != self.head and not self.ready:
             self.wait_for_inputs(name, [self.head + "/geometry"])
             return False
-        extrinsic = self.lookup(imu, infos[0].header.frame_id)
-        left = self.lookup(imu, inputs["center_left_frame"])
-        right = self.lookup(imu, inputs["center_right_frame"])
+        body = vio_from_imu(self.tf_buffer, imu, Time())
+        extrinsic = body @ self.lookup(imu, infos[0].header.frame_id)
+        left = body @ self.lookup(imu, inputs["center_left_frame"])
+        right = body @ self.lookup(imu, inputs["center_right_frame"])
         center = left.copy()
         center[:3, 3] = (left[:3, 3] + right[:3, 3]) / 2
         models = []
         maps = None
         if fisheye_jpeg:
             info = infos[0]
+            scale = inputs.get("focal_scale", FISHEYE_FOCAL_SCALE)
+            pitch = inputs.get("view_pitch_deg", FISHEYE_VIEW_PITCH_DEG)
             identity = (info.header.frame_id, info.width, info.height, tuple(info.k), tuple(info.d),
-                        self.head_image_size, tuple(np.round(extrinsic, 10).ravel()))
+                        self.head_image_size, scale, pitch, tuple(np.round(extrinsic, 10).ravel()))
         else:
             rectified = np.eye(4)
             rectified[:3, :3] = np.asarray(infos[0].r).reshape(3, 3).T
@@ -312,8 +429,13 @@ class LooperNode(Node):
         identity += (tuple(np.round(center, 10).ravel()),)
         if identity != state.geometry_id:
             if fisheye_jpeg:
-                model, maps, _ = wrist_rectification(info.k, info.d, np.eye(3), self.head_image_size)
-                model["imu_from_camera"] = extrinsic.tolist()
+                # Positive pitch moves the query above the back of the hand.
+                # Rectification maps physical rays into this virtual view.
+                rotation = Rotation.from_euler("x", -pitch, degrees=True).as_matrix()
+                model, maps, left_from_view = wrist_rectification(
+                    info.k, info.d, rotation, self.head_image_size, focal_scale=scale)
+                model["imu_from_camera"] = (extrinsic @ left_from_view).tolist()
+                model["imu_from_left"] = extrinsic.tolist()
                 models.append(model)
             with self.processing, self.lock:
                 if name == self.head:
@@ -332,9 +454,10 @@ class LooperNode(Node):
                         state.stationary_correction = None
                         state.resume_after_ns = None
                         state.fusion = PoseCorrectionFilter()
-                        state.last_match = 0.
+                        state.clear_matches()
                     self.backend.request("camera", camera_id=self.names.index(name) + 1, camera=models[0])
                 state.center, state.rectification_maps = center, maps
+                state.model = models[0]
                 state.geometry_id = identity
             self.events.changed("geometry", name, "ready", "CameraInfo and required TF configured")
         return True
@@ -358,6 +481,7 @@ class LooperNode(Node):
             self.prepared.clear()
             for state in self.cameras.values():
                 state.next_image = 0
+                state.clear_motion_check()
 
     def clear(self, reason):
         self.generation += 1
@@ -382,7 +506,7 @@ class LooperNode(Node):
             state.fusion = PoseCorrectionFilter()
             state.next_image = 0
             state.diagnostics = {}
-            state.last_match = 0.
+            state.clear_matches()
             state.map_revision = 0
             state.last_pose_tick = None
         self.stats = {"state": "building", "map_point_count": 0}
@@ -407,7 +531,8 @@ class LooperNode(Node):
             state.tracking_epoch += 1
             state.last_pose_reset_wall_ns = max(self.last_reset_wall_ns, stamp_ns(info.header.stamp))
             state.geometry_id = None
-            state.last_match = state.last_mono_frame = 0.
+            state.clear_matches()
+            state.last_mono_frame = 0.
             state.diagnostics = {}
 
     def on_mono_image(self, name, image):
@@ -429,6 +554,11 @@ class LooperNode(Node):
         if state.tracking not in {"TRACKING", "TRACKING_STATIC"} or not state.clock.ready:
             return
         stamp = stamp_ns(message.header.stamp)
+        if state.motion is not None:
+            with self.lock:
+                state.motion.push(eye, stamp, message)
+            if eye:
+                return
         if name == self.head:
             pair = (self.sync.push_left if eye == 0 else self.sync.push_right)(stamp, message)
             if pair is None:
@@ -437,7 +567,7 @@ class LooperNode(Node):
             item = SimpleNamespace(view=name, stamp_ns=stamp, images=(pair.left, pair.right))
             target_hz = HEAD_HZ
         else:
-            item = SimpleNamespace(view=name, stamp_ns=stamp, images=(message,))
+            item = SimpleNamespace(view=name, stamp_ns=stamp, images=(message,), received=time.monotonic())
             target_hz = WRIST_HZ
         due, state.next_image = select_timestamp(stamp, state.next_image, target_hz)
         if due:
@@ -485,7 +615,7 @@ class LooperNode(Node):
             state.reset_source_ns = 0
             state.next_image = 0
             state.last_raw_source_ns = state.last_raw_received_ns = 0
-            state.last_match = 0.
+            state.clear_matches()
             state.diagnostics = {"state": "waiting_for_vio", "geometric_match": False}
         if name == self.head:
             self.reset_world(reason)
@@ -508,6 +638,7 @@ class LooperNode(Node):
                     state.last_pose_tick = None
                     state.latest_source_ns = state.last_vio_received_ns = 0
                     state.next_image = 0
+                    state.clear_matches()
                     state.tracking_epoch += 1
                     state.last_pose_reset_wall_ns = received
                 self.events.changed("source_clock", name, "resynchronizing",
@@ -515,6 +646,7 @@ class LooperNode(Node):
             elif received_delta > 2_000_000_000:
                 with self.lock:
                     state.odometry.reset_motion()
+                    state.clear_motion_check()
                 self.events.changed("source_clock", name, "resumed",
                                     "Transport gap ended with continuous SDK time")
         with self.lock:
@@ -542,9 +674,21 @@ class LooperNode(Node):
                             np.array([q.x, q.y, q.z, q.w]))
         with self.lock:
             state = self.cameras[name]
-            sample = state.odometry.update(sample)
+            raw = sample
+            sample = state.odometry.update(raw)
             if sample is None:
                 return
+            if state.motion is not None:
+                state.motion.raw.append(raw)
+                # Don't tie a short motion baseline to mapper queue delays
+                # or the frequency of static map checks. No decoding here.
+                if state.model is not None and state.info is not None:
+                    window = state.motion.sample(raw.stamp_ns, last_revision_ns=state.odometry.last_revision_ns)
+                    if window is not None:
+                        self.motion_work.put_nowait(SimpleNamespace(
+                            view=name, window=window, left=state.info, model=state.model,
+                            input_generation=self.input_generation, generation=self.generation,
+                            tracking_epoch=state.tracking_epoch))
             state.buffer.append(sample)
             state.latest_source_ns = sample.stamp_ns
             state.last_vio_received_ns = self.get_clock().now().nanoseconds
@@ -619,6 +763,7 @@ class LooperNode(Node):
                             if (state.tracking == "TRACKING_STATIC" and state.resume_after_ns is None
                                     and state.fusion.settled):
                                 state.stationary_correction = correction.copy()
+                                state.next_static_check_ns = state.latest_source_ns + STATIC_RECHECK_NS
                     corrections[name] = (state.tracking_epoch, correction.copy())
                 # Late VIO samples use the correction recorded for their tick.
                 self.pose_corrections.append((tick, corrections))
@@ -664,8 +809,15 @@ class LooperNode(Node):
             if command == "localize":
                 # A failed live search may yield after one wrist interval.
                 # Each wrist resumes at its own next rank on a fresh exposure.
+                state = self.cameras[item.view]
                 metadata["search_budget_ms"] = round(1000 / WRIST_HZ)
-                metadata["reference_offset"] = self.cameras[item.view].diagnostics.get("next_reference", 0)
+                metadata["reference_offset"] = state.diagnostics.get("next_reference", 0)
+                # After the independent reference expires, a failed exposure
+                # must not erase the need to verify the next plausible fix.
+                # Only a geometric solution unlocks extra work in the solver.
+                if (not state.mono and not state.holding and state.correction is not None
+                        and time.monotonic() - state.last_reference >= 2.):
+                    metadata["verification_budget_ms"] = 4 * metadata["search_budget_ms"]
             return self.backend.request(command, **metadata)
 
     def publish_geometry(self, image, arrays):
@@ -719,6 +871,8 @@ class LooperNode(Node):
             if item.view == self.head:
                 if result["mapped"]:
                     self.map_times.append(time.monotonic())
+                    if state.model is not None:
+                        state.image_up = (odom_from_imu @ np.asarray(state.model["imu_from_camera"]))[2, :2]
                     self.head_raw_correction = np.asarray(result["map_from_imu"]) @ np.linalg.inv(odom_from_imu)
                     if result["verified_relocalization"] or state.fusion.posterior is None:
                         self.update_correction(state, self.head_raw_correction, item.stamp_ns,
@@ -750,10 +904,13 @@ class LooperNode(Node):
                     else:
                         wrist.fusion.reject(update["reason"])
                         accepted = False
-                    wrist.diagnostics.update(
-                        state="tracking" if accepted else "predicting" if wrist.correction is not None else "searching",
-                        geometric_match=bool(update["localized"]), confirmed=accepted,
-                        reason=update["reason"] if not update["localized"] else wrist.fusion.diagnostics["mode"])
+                    # A refit of an old exposure can invalidate its alignment.
+                    # It cannot turn a newer failed image query into a success.
+                    if wrist.diagnostics.get("confirmed"):
+                        wrist.diagnostics.update(
+                            state="tracking" if accepted else "predicting" if wrist.correction is not None else "searching",
+                            geometric_match=bool(update["localized"]), confirmed=accepted,
+                            reason=update["reason"] if not update["localized"] else wrist.fusion.diagnostics["mode"])
                     wrist.diagnostics["map_update_alignment"] = update["alignment"]
                 self.stats = {"state": "mapping" if result["localization_ready"] else "building",
                               "localization_ready": result["localization_ready"], "map_point_count": result["landmarks"],
@@ -763,13 +920,29 @@ class LooperNode(Node):
             else:
                 if not self.wrist_match_allowed(state, item.stamp_ns):
                     return False
+                holding = state.holding
+                if holding:
+                    state.next_static_check_ns = item.stamp_ns + STATIC_RECHECK_NS
+                correction = (np.asarray(result["map_from_imu"]) @ np.linalg.inv(odom_from_imu)
+                              if result["localized"] else None)
                 confirmed = (result["localized"] and self.update_correction(
-                    state, np.asarray(result["map_from_imu"]) @ np.linalg.inv(odom_from_imu), item.stamp_ns,
-                    partial(state.fusion.observe, verified=result["verified_relocalization"])))
+                    state, correction, item.stamp_ns,
+                    partial(state.fusion.observe, verified=result["verified_relocalization"],
+                            holding=holding,
+                            translation_sigma_m=result.get("translation_sigma_m", 0.),
+                            rotation_sigma_rad=result.get("rotation_sigma_rad", 0.))))
+                now = time.monotonic()
+                method = result.get("match_method", "reference") if confirmed else None
+                state.match_results.append((now, method))
                 if confirmed:
-                    state.stationary_correction = None
+                    if not holding:
+                        state.stationary_correction = None
                     state.resume_after_ns = None
-                    state.last_match = time.monotonic()
+                    state.last_match = getattr(item, "received", now)
+                    state.track_until_ns = result.get("track_until_ns", 0)
+                    if method == "reference":
+                        physical = getattr(item, "odom", odom_from_imu)
+                        state.add_reference(item, result, correction @ physical @ state.center, now)
                 state.map_revision = result["map_revision"]
                 reason = result.get("reason")
                 if result["localized"] and not confirmed:
@@ -784,8 +957,10 @@ class LooperNode(Node):
     def wrist_match_allowed(state, stamp):
         if state.resume_after_ns is not None:
             return state.tracking in {"TRACKING", "TRACKING_STATIC"} and stamp > state.resume_after_ns
-        return state.tracking == "TRACKING" or (
-            state.tracking == "TRACKING_STATIC" and state.correction is None)
+        if state.tracking == "TRACKING_STATIC":
+            return state.correction is None or (
+                state.stationary_correction is not None and stamp >= state.next_static_check_ns)
+        return state.tracking == "TRACKING"
 
     def prepare(self, item):
         state = self.cameras[item.view]
@@ -839,13 +1014,23 @@ class LooperNode(Node):
         item.odom = matrix_from_pose(pose)
         if item.view == self.head:
             item.arrays = stereo_arrays(*item.gray, self.features.match(*item.gray))
+            self.events.changed("inference", item.view, "available")
         else:
-            features = self.features.extract(item.gray[0])
             item.mask_ratio = load_gripper_mask_height_ratio(self.runtime_config)
-            item.arrays = query_arrays(features.keypoints, features.descriptors,
-                                       item.gray[0].shape[0], item.mask_ratio)
-        self.events.changed("inference", item.view, "available")
         self.prepared.put_nowait(item)
+
+    def check_wrist_motion(self, item):
+        state = self.cameras[item.view]
+        try:
+            mask = load_gripper_mask_height_ratio(self.runtime_config)
+            drift = state.motion.check(item.window, item.left, item.model, self.lookup, mask)
+            self.events.changed("wrist_stereo", item.view, "available")
+        except (cv2.error, TransformException, ValueError, OSError, np.linalg.LinAlgError) as exc:
+            self.events.changed("wrist_stereo", item.view, "unavailable", str(exc), level="warning")
+            return
+        with self.lock:
+            if self.current_input(item):
+                state.odometry.check_drift(drift)
 
     def prepare_mono(self, item, state):
         with self.lock:
@@ -876,19 +1061,26 @@ class LooperNode(Node):
         self.prepared.put_nowait(item)
 
     def process_mono(self, item, state):
-        if time.monotonic() - item.received >= 1.:
+        remaining = MONO_MAX_AGE_SEC - (time.monotonic() - item.received)
+        if remaining <= 0.:
             return
         camera_id = self.names.index(item.view) + 1
         result = self.request(item, "localize", images=item.gray, arrays=item.arrays,
                               camera_id=camera_id, stamp_ns=item.stamp_ns, tracking_epoch=item.tracking_epoch,
+                              verification_budget_ms=max(1, int(1000 * remaining)),
                               odom_from_imu=np.eye(4).tolist())
         with self.lock:
-            if result is None or not self.current_input(item) or time.monotonic() - item.received >= 1.:
+            if result is None or not self.current_input(item):
+                return
+            now = time.monotonic()
+            if now - item.received >= MONO_MAX_AGE_SEC:
+                state.match_results.append((now, None))
                 return
             head_correction = self.cameras[self.head].correction
             geometric_match = result["localized"]
             verified = geometric_match and result["verified_relocalization"]
             confirmed = verified and head_correction is not None and self.head_raw_correction is not None
+            state.match_results.append((now, "reference" if confirmed else None))
             reason = result.get("reason") if not geometric_match else (
                 "unverified_relocalization" if not verified else None if confirmed else "map_not_ready")
             state.map_revision = result["map_revision"]
@@ -897,34 +1089,72 @@ class LooperNode(Node):
                                  **{key: result[key] for key in MATCH_DETAILS if key in result}}
             if not confirmed:
                 return
-            pose = np.asarray(result["map_from_imu"]) @ state.center
-            pose = head_correction @ np.linalg.solve(self.head_raw_correction, pose)
+            measurement = np.asarray(result["map_from_imu"]) @ state.center
+            pose = head_correction @ np.linalg.solve(self.head_raw_correction, measurement)
             tf = self.publish_camera_pose(item.view, item.stamp_ns, pose)
             self.tf_broadcaster.sendTransform(tf)
             state.last_match = item.received
+            state.add_reference(item, result, measurement, now)
         self.request(item, "accept", camera_id=camera_id, stamp_ns=item.stamp_ns,
                      tracking_epoch=item.tracking_epoch)
 
-    def process(self, item):
+    def process(self, item, *, tracking_only=False):
         state = self.cameras[item.view]
         if state.mono:
             self.process_mono(item, state)
             return
-        metadata = {"stamp_ns": item.stamp_ns, "odom_from_imu": item.odom.tolist(),
+        query_odom = item.odom
+        metadata = {"stamp_ns": item.stamp_ns, "odom_from_imu": query_odom.tolist(),
                     "tracking_epoch": item.tracking_epoch}
         if item.view == self.head:
             result = self.request(item, "map", images=item.gray, arrays=item.arrays, **metadata)
         else:
-            if not self.wrist_match_allowed(state, item.stamp_ns):
+            if not self.current_input(item) or not self.wrist_match_allowed(state, item.stamp_ns):
                 return
-            result = self.request(item, "localize", images=item.gray, arrays=item.arrays,
-                                  camera_id=self.names.index(item.view) + 1, **metadata)
+            metadata.update(camera_id=self.names.index(item.view) + 1, images=item.gray, verify_reprojection=True,
+                            gripper_mask_height_ratio=item.mask_ratio)
+            # A queued wrist frame can be superseded before the solver sees
+            # it. Only spend GPU time on a selected exposure that needs it.
+            result = None
+            if (state.correction is not None and state.resume_after_ns is None and state.tracking == "TRACKING"
+                    and item.stamp_ns <= state.track_until_ns and not getattr(item, "tracking_attempted", False)):
+                result = self.request(item, "localize", track_landmarks=True, **metadata)
+                if result is None:
+                    return
+            if result is None or result.get("needs_features"):
+                if tracking_only:
+                    item.tracking_attempted = result is not None
+                    return
+                head_up = self.cameras[self.head].image_up
+                # A failed roll-compensated search can mean the common
+                # region was cropped out. Try the full view on the next frame.
+                if state.diagnostics.get("query_roll_deg") and not state.diagnostics.get("geometric_match"):
+                    head_up = None
+                image, query_odom, inverse, roll = align_wrist(
+                    item.gray[0], item.odom, state.model, head_up, item.mask_ratio)
+                features = self.features.extract(image)
+                arrays = query_arrays(features.keypoints, features.descriptors, image.shape[0],
+                                      item.mask_ratio, source_from_query=inverse, width=image.shape[1])
+                metadata.update(images=[image], odom_from_imu=query_odom.tolist())
+                result = self.request(item, "localize", arrays=arrays, **metadata)
+                if result is not None:
+                    result["query_roll_deg"] = roll
+                self.events.changed("inference", item.view, "available")
             if result is not None:
                 result["gripper_mask_height_ratio"] = item.mask_ratio
-        committed = self.commit_result(item, result, item.odom)
+        if tracking_only:
+            self.prepared.discard(item)
+        committed = self.commit_result(item, result, query_odom)
         if result is not None and item.view != self.head and committed:
             self.request(item, "accept", camera_id=self.names.index(item.view)+1,
                          stamp_ns=item.stamp_ns, tracking_epoch=item.tracking_epoch)
+            # A long reference solve may already have a fresh successor.
+            # Try one cheap track before it expires. No extra GPU search or
+            # chain of priority jobs, and a miss keeps its normal queue slot.
+            if not tracking_only and state.tracking == "TRACKING" and state.track_until_ns:
+                newer = self.prepared.peek(item.view)
+                if newer is not None and item.stamp_ns < newer.stamp_ns <= state.track_until_ns:
+                    self.process(newer, tracking_only=True)
         if not committed:
             return
         if item.view == self.head and result["mapped"] and state.clock.ready and time.monotonic() - self.last_geometry >= 1.:
@@ -977,10 +1207,11 @@ class LooperNode(Node):
                 if state.mono:
                     self.publish_mono_status(name, state)
                     continue
-                localized = (state.correction is not None and state.clock.ready
-                             and state.tracking in {"TRACKING", "TRACKING_STATIC"}
-                             and 0 <= now - state.last_vio_received_ns <= 2_000_000_000)
+                pose_fresh = state.last_vio_received_ns > 0 and 0 <= now - state.last_vio_received_ns <= 2_000_000_000
+                localized = (state.correction is not None and state.clock.ready and pose_fresh
+                             and state.tracking in {"TRACKING", "TRACKING_STATIC"})
                 payload = {**payload, "algorithm": "LooperVIO", "localized": localized,
+                           "frame_pose_fresh": pose_fresh,
                            "fusion": head_fusion if name == self.head else state.fusion.diagnostics,
                            "odometry": state.odometry.diagnostics,
                            "camera": name, "tracking_status": state.tracking, "generation": self.generation,
@@ -999,7 +1230,9 @@ class LooperNode(Node):
                                    map_update_hz=round(observed_frame_rate(
                                        self.map_times, time.monotonic(), window_sec=10.), 2))
                 else:
-                    age = time.monotonic() - state.last_match if state.last_match else None
+                    measured = time.monotonic()
+                    payload.update(state.match_status(measured))
+                    age = measured - state.last_match if state.last_match else None
                     payload["match_age_sec"] = age
                     payload["holding_map_correction"] = state.stationary_correction is not None
                     payload["waiting_for_fresh_match"] = state.resume_after_ns is not None
@@ -1019,7 +1252,8 @@ class LooperNode(Node):
             payload = {"state": "waiting_for_inputs", "reason": "uvc_calibration_missing_or_invalid"}
         elif not recent:
             payload = {"state": "waiting_for_inputs", "reason": "uvc_image_unavailable"}
-        localized = bool(recent and payload.get("confirmed") and age is not None and age < 1.)
+        localized = bool(recent and payload.get("confirmed") and age is not None and age < MONO_MAX_AGE_SEC)
+        payload.update(state.match_status(now))
         payload.update(camera=name, algorithm="LooperVIO", visual_only=True, localized=localized,
                        confirmed=localized, clock_ready=recent, clock_method="jetson_capture_stamp",
                        tracking_mode="map_match" if localized else "unlocalized", match_age_sec=age,
@@ -1033,8 +1267,11 @@ class LooperNode(Node):
         self.camera_inputs.close()
         self.work.put_nowait(None)
         self.prepared.put_nowait(None)
+        self.motion_work.put_nowait(None)
         self.extractor.join(timeout=30)
         self.worker.join(timeout=30)
+        if self.motion_worker is not None:
+            self.motion_worker.join(timeout=5)
         self.backend.close()
         return super().destroy_node()
 

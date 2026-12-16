@@ -31,6 +31,9 @@ class LoopClosure : public vio::VioThread {
     size_t verified_references=0;
     double condition_ratio=0;
     const char* reason="insufficient_retained_landmarks";
+    double translation_sigma_m=0;
+    double rotation_sigma_rad=0;
+    bool mutual_reprojection = false;
   };
   Evidence evidence() const { return evidence_; }
   LoopClosure() {}
@@ -45,17 +48,25 @@ class LoopClosure : public vio::VioThread {
   struct ReferenceSearch {
     size_t offset = 0;
     unsigned budget_ms = 0;
+    unsigned verification_budget_ms = 0;
+    bool verify_reprojection = false;
     size_t attempts = 0;
     size_t best_support = 0;
     size_t next_offset = 0;
+    size_t pnp_inliers = 0;
+    const char* rejection = "pnp_rejected";
   };
   std::optional<dm::math::Rigid3d> Localize(KeyFrame* query, const MatchReference& match,
                                           ReferenceSearch& search);
+  std::unique_ptr<KeyFrame> TrackLandmarks(
+      const FrameMeta::Ptr& frame, KeyFrame* previous,
+      const std::vector<std::pair<size_t, FeatureId>>& observations, double mask_ratio);
 
   std::optional<dm::math::Rigid3d> OptimizeLoopPose(KeyFrame* query_kf,
                                                     KeyFrame* loop_kf,
                                                     const math::Rigid3d& query_Twi,
-                                                    size_t minimum_inliers);
+                                                    size_t minimum_inliers,
+                                                    std::vector<MapPoint*> seeds = {});
   std::optional<dm::math::Rigid3d> RefinePose(KeyFrame* query_kf,
       const std::vector<MapPoint*>& matched, const math::Rigid3d& initial,
       size_t minimum_inliers, double minimum_ratio);

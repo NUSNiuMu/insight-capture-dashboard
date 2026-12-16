@@ -6,8 +6,9 @@ Dashboard 接收头部与腕部的 JSON 状态话题，并调用统一 reset 服
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import json
+from math import isfinite
 import threading
 import time
 from typing import Callable, Dict, Optional
@@ -27,6 +28,50 @@ STATUS_TOPICS = {
 }
 
 
+class TraceAnchors:
+    """Join delayed wrist measurements to displayed samples under the pose lock."""
+
+    def __init__(self):
+        self.recent = OrderedDict()
+        self.marks = OrderedDict()
+
+    @staticmethod
+    def tick(stamp_ns):
+        # The published common trajectory uses a 30 Hz grid. Never snap a
+        # measurement across a gap, or to its (later) processing time.
+        return (stamp_ns * 30 + 500_000_000) // 1_000_000_000
+
+    def pose(self, stamp_ns, sequence):
+        tick = self.tick(stamp_ns)
+        self.recent[tick] = sequence
+        if len(self.recent) > 150:
+            self.recent.popitem(last=False)
+        if tick in self.marks:
+            self.marks[tick] = (sequence, None)
+
+    def observe(self, anchors, sequence, floor):
+        for anchor in anchors:
+            stamp = anchor.get("stamp_ns") if isinstance(anchor, dict) else None
+            if type(stamp) is not int or stamp <= 0 or stamp < floor:
+                continue
+            tick = self.tick(stamp)
+            if tick in self.marks:
+                continue
+            if tick in self.recent:
+                self.marks[tick] = (self.recent[tick], None)
+            else:
+                # The first exposure often predates all published poses. Show
+                # the measurement separately until a matching tick arrives.
+                # Sequence here only bounds retention, never a position lookup.
+                position = anchor.get("position_m")
+                if not (isinstance(position, list) and len(position) == 3
+                        and all(type(x) in (int, float) and isfinite(x) for x in position)):
+                    position = []
+                self.marks[tick] = (sequence + 1, position)
+            if len(self.marks) > 128:
+                self.marks.popitem(last=False)
+
+
 def localization_stage(status, head=None):
     """Describe the current evidence, keeping localization and map freshness separate."""
     if not status.get("online"):
@@ -41,6 +86,10 @@ def localization_stage(status, head=None):
         return state
     if not status.get("clock_ready"):
         return "waiting_clock"
+    # The status publisher may keep running after the device disappeared.
+    # Its last matching failure is no longer a useful diagnosis.
+    if status.get("frame_pose_fresh") is False:
+        return "waiting_pose"
     fusion = status.get("fusion")
     if not isinstance(fusion, dict):
         fusion = {}
@@ -177,6 +226,16 @@ class MappingStream:
             floor = reset_stamp if epoch > 0 or reset_stamp > 0 else stamp
             self.owner.set_common_pose_epoch(names, floor,
                 reset=previous_camera is not None and not world_changed)
+        anchors = status.get("reference_anchors")
+        if name != "insight9" and self._world_epoch == world and isinstance(anchors, list) and anchors:
+            topic = self.status_topics[name].removesuffix("/status") + "/pose"
+            with self.owner.pose_lock:
+                if not self.owner._playback_mode:
+                    for pose in self.owner.poses:
+                        if pose.topic == topic:
+                            self.owner.trace_anchors[pose.name].observe(
+                                anchors, self.owner.trace_sequences[pose.name],
+                                self.owner._common_pose_stamp_floor[pose.name])
         return True
 
     def _status_callback(self, name: str):
@@ -190,6 +249,9 @@ class MappingStream:
             with self._lock:
                 if not self._sync_pose_epoch(name, status):
                     return
+                # Full measurements belong in the recorded ROS status. The
+                # dashboard keeps just the bounded display markers above.
+                status.pop("reference_anchors", None)
                 self._statuses[name] = status
                 if name == "insight9":
                     try:

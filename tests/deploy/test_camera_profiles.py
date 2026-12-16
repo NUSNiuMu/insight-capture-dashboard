@@ -165,6 +165,7 @@ def test_release_enables_insight1_localization_on_the_installed_domain_zero_prof
     wrists = [camera for camera in settings["cameras"] if camera.get("wrist_fisheye_vio")]
     for camera in wrists:
         camera.pop("wrist_fisheye_vio")
+        camera.pop("wrist_motion_right")
         camera.pop("dashboard_cov_stream")
         camera["dashboard_pose_stream"] = ""
         camera["record_topics"].remove(f"/insight_global/{camera['name']}/status")
@@ -177,9 +178,20 @@ def test_release_enables_insight1_localization_on_the_installed_domain_zero_prof
     topics = set(build_default_topics(migrated))
     for camera in migrated["cameras"][:2]:
         assert camera["wrist_fisheye_vio"]
+        assert set(camera["wrist_motion_right"].values()) <= topics
         assert {f"/insight_global/{camera['name']}/{kind}" for kind in ("pose", "status")} <= topics
         assert f"/{camera['name']}/camera/vio_image_cov" not in topics
     assert "config/cameras.json" not in migrate(tmp_path, templates)["changed"]
+
+    # Upgrade an already localized profile without opting a site back in.
+    disabled, upgrade = migrated["cameras"][:2]
+    disabled["wrist_motion_right"] = False
+    expected = upgrade.pop("wrist_motion_right")
+    profiles.write_json(path, migrated)
+    migrate(tmp_path, templates)
+    disabled, upgrade = profiles.read_json(path)["cameras"][:2]
+    assert disabled["wrist_motion_right"] is False
+    assert upgrade["wrist_motion_right"] == expected
 
 
 def test_dual_insight1_domain_zero_uses_template_without_cross_domain_topics(config, monkeypatch):

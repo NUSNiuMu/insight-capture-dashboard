@@ -110,6 +110,21 @@ class PayloadBuilder:
                         "source_stamp_ns": self.owner.last_pose_source_stamp.get(pose.name, 0),
                         "received_ns": int(self.owner.last_pose_received_time[pose.name] * 1e9),
                     }
+                anchors = getattr(self.owner, "trace_anchors", {}).get(pose.name)
+                if anchors and not self.owner._playback_mode:
+                    # A match may finish after its pose delta was sent.
+                    marked, separate = [], []
+                    for seq, point in anchors.marks.values():
+                        if seq < first_trace_sequence:
+                            continue
+                        if point is None:
+                            marked.append(seq)
+                        elif point:
+                            separate.append([seq, [round(x, 4) for x in point]])
+                    if marked:
+                        entry["reference_seqs"] = marked
+                    if separate:
+                        entry["unpaired_references"] = separate
                 poses.append(entry)
             # Raw SDK motion is visualization data in each device's own frame.
             # It never replaces the common-map poses above or any ROS output.

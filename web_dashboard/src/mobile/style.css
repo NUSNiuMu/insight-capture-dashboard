@@ -178,6 +178,10 @@ select, input { width: 100%; min-height: 46px; border: 1px solid #7b8494; border
 .secondary-details summary { padding-bottom: 10px; }
 .secondary-details summary:focus-visible { outline: 3px solid #2563eb; outline-offset: 2px; }
 .secondary-details:not([open]) { margin-bottom: -6px; }
+.match-rates { width: 100%; border-collapse: collapse; font-size: .75rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.match-rates :is(td,th) { padding: 6px 0 6px 6px; text-align: right; border-bottom: 1px solid #edf0f3; }
+.match-rates th:first-child { padding-left: 0; text-align: left; }
+.match-rates tbody th { font-weight: 400; color: #596273; }
 .device-facts { margin: 0 0 4px; }
 .device-facts > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding-block: 6px; overflow-wrap: anywhere; }
 .device-facts dd { margin: 0; color: #596273; text-align: right; }
@@ -247,6 +251,11 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .bottom-nav .route-link, .capture-view-switch button { min-width: 0; overflow-wrap: anywhere; }
 
 .trajectory-3d{touch-action:none;user-select:none;aspect-ratio:1;cursor:grab}
+.trajectory-3d { margin-inline: auto; max-width: min(100%, calc(100dvh - var(--footer-height) - 28px)); scroll-margin-block: 8px calc(var(--footer-height) + 12px); }
+.trajectory-3d ~ .health-summary span { color: #475569; }
+@media (max-height: 480px) {
+  .trajectory-3d { max-width: min(100%, calc(100dvh - 24px)); scroll-margin-block: 10px; }
+}
 .trajectory-3d:active{cursor:grabbing}
 .trajectory-controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 

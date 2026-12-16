@@ -118,6 +118,8 @@ int main(int argc, char **argv) {
                         {"state", "building"}, {"map_point_count", 1}, {"required_landmarks", 10},
                         {"map_update_hz", 0.35}, {"transport_renewals", 2}, {"localization_stage", "building"}};
                     QJsonObject wrist{{"online", true}, {"clock_ready", true}, {"tracking_status", "TRACKING_STATIC"},
+                        {"match_attempt_hz", 2.1}, {"match_hz", .3}, {"reference_match_hz", .1}, {"match_age_sec", 12.34},
+                        {"reference_count", 8}, {"reference_age_sec", 14.66},
                         {"tracking_mode", "map_match"}, {"confirmed", true}, {"localization_stage", wristStage}};
                     if (wristStage == "correcting")
                         wrist["fusion"] = QJsonObject{{"correcting", true}, {"injection_remaining_mm", 120.},
@@ -162,6 +164,11 @@ int main(int argc, char **argv) {
             localization("egohalo")["detail"].toString().contains("Input reconnects 2") &&
             localization("insight1_b")["mode"] == "reacquiring"; })) return 50;
     wristStage = "static_hold";
+    const auto matchStats = localization("insight1_b")["detail"].toString();
+    if (!matchStats.contains("Attempts 2.1 Hz · Confirmed 0.3 Hz") ||
+        !matchStats.contains("Includes 0.1 Hz from cross-camera matches") ||
+        !matchStats.contains("Last match 12.3 s ago") || !matchStats.contains("Map anchors 8") ||
+        !matchStats.contains("Last anchor 14.7 s ago")) return 119;
     if (!waitFor([&] { return localization("insight1_b")["label"] == "Static hold"; })) return 51;
     const auto holdColor = localization("insight1_b")["color"];
     wristStage = "awaiting_relocalization";

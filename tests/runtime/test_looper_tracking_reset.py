@@ -9,14 +9,16 @@ import cv2
 import numpy as np
 import pytest
 pytest.importorskip("rclpy")
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from tf2_ros import Buffer
 from sensor_msgs.msg import CameraInfo, CompressedImage
 
 from insight_capture.runtime.diagnostics import DiagnosticEvents
-from insight_capture.runtime.mapping.looper_node import CameraState, LooperNode
+from insight_capture.runtime.mapping.looper_node import CameraState, LooperNode, wrist_view
 from insight_capture.runtime.mapping.rig import LatestViewQueue
 from insight_capture.runtime.mapping.superglue_backend import InferenceUnavailable
 from insight_capture.runtime.mapping.synchronization import StereoPairSynchronizer
+from insight_capture.runtime.mapping.wrist_motion import Drift, WristMotion
 from insight_capture.runtime.uvc_bridge import mapping_frames
 
 RESET_STATES = ["NOT_INITED", "NO_CALIBRATION", "RESTARTING", "STOPPED"]
@@ -37,12 +39,96 @@ def message(seconds, x=0.):
     return value
 
 
+@pytest.mark.parametrize("optical_axes", [True, False])
+def test_head_uses_published_vio_axes_and_preserves_stereo_baseline(mapper, optical_axes):
+    imu = "head_camera_imu"
+    mapper.inputs = {"head": {"imu_frame": imu, "center_left_frame": "left", "center_right_frame": "right"}}
+    mapper.tf_buffer = Buffer()
+    parent = imu
+    if optical_axes:
+        body = TransformStamped(child_frame_id=imu + "_optical")
+        body.header.frame_id = imu
+        body.transform.rotation.z = 1.
+        mapper.tf_buffer.set_transform_static(body, "test")
+        parent = body.child_frame_id
+    infos = []
+    for i, side in enumerate(("left", "right")):
+        edge = TransformStamped(child_frame_id=side)
+        edge.header.frame_id = parent
+        edge.transform.translation.x = -.05 + i * .07
+        edge.transform.rotation.w = 1.
+        mapper.tf_buffer.set_transform_static(edge, "test")
+        info = CameraInfo(width=640, height=480, r=np.eye(3).ravel().tolist(),
+                          p=[500., 0., 320., -35. * i, 0., 500., 240., 0., 0., 0., 1., 0.])
+        info.header.frame_id = side
+        infos.append(info)
+    assert mapper.configure("head", infos)
+    models = mapper.backend_calls[-1][1]["cameras"]
+    for i, model in enumerate(models):
+        expected = np.eye(4)
+        expected[0, 3] = -.05 + i * .07
+        np.testing.assert_allclose(model["imu_from_camera"], expected, atol=1e-9)
+    assert mapper.cameras["head"].center[0, 3] == pytest.approx(-.015)
+
+
+@pytest.mark.parametrize("right", [True, {"topic": "/right"}, {"topic": "invalid topic", "camera_info_topic": "/info"},
+                                   {"topic": "/left", "camera_info_topic": "/info"}])
+def test_bad_optional_wrist_input_does_not_stop_mapper(mapper, right):
+    mapper.inputs = {"wrist": {"left_image_topic": "/left"}}
+    mapper.subscribe_wrist_motion("wrist", right)
+    assert mapper.cameras["wrist"].motion is None
+
+
+def test_stereo_checks_keep_up_when_map_is_busy_and_ignore_old_work(mapper, tmp_path):
+    state = mapper.cameras["wrist"]
+    state.tracking = "TRACKING_STATIC"
+    state.model, state.info = {}, S()
+    state.motion = WristMotion()
+    state.motion.info = S()
+    mapper.runtime_config = tmp_path / "runtime.json"
+    mapper.runtime_config.write_text('{"localization": {}}')
+    mapper.stats["localization_ready"] = False
+    mapper.motion_work = LatestViewQueue(mapper.names)
+    for i in range(1, 26):
+        msg = message(10, 2. + i * .05)
+        msg.header.stamp.nanosec = round(i * 1e9 / 30)
+        mapper.on_image("wrist", 0, msg)
+        mapper.on_image("wrist", 1, msg)
+        mapper.on_frame_pose("wrist", msg.header, msg.pose)
+    assert len(mapper.work.pending) == len(mapper.motion_work.pending) == 1
+    item = mapper.motion_work.get_nowait()
+    (a, start), (b, end), info = item.window
+    assert end.stamp_ns >= 10_600_000_000
+    assert 200_000_000 <= end.stamp_ns - start.stamp_ns <= 400_000_000
+    assert state.odometry.drift is None
+    drift = Drift(start.stamp_ns, end.stamp_ns, np.array([1.5, 0., 0.]), .01, 36)
+    state.motion.check = lambda *args: drift
+    mapper.check_wrist_motion(item)
+    assert state.odometry.drift is drift
+    mapper.on_input_reconnect()
+    mapper.check_wrist_motion(item)
+    assert state.odometry.drift is None
+    assert state.reference_count == 0
+
+
+def test_wrist_view_rejects_invalid_geometry_without_blocking_capture():
+    warnings = []
+    logger = S(warning=warnings.append)
+    settings = wrist_view(dict(name="a", wrist_focal_scale=True, wrist_view_pitch_deg=np.nan), logger)
+    assert settings == {"focal_scale": .95, "view_pitch_deg": 25.}
+    assert len(warnings) == 2
+    assert wrist_view(dict(name="b", wrist_focal_scale=1, wrist_view_pitch_deg=0), logger) == {
+        "focal_scale": 1, "view_pitch_deg": 0}
+    assert len(warnings) == 2
+
+
 def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_path):
     mapper.names = ("head", "insight1_a", "insight1_b")
     wrists = mapper.names[1:]
     mapper.inputs = {name: {"fisheye_jpeg": True, "imu_frame": name + "_camera_imu",
                             "center_left_frame": name + "_camera_left",
                             "center_right_frame": name + "_camera_right"} for name in wrists}
+    mapper.inputs[wrists[1]].update(focal_scale=1., view_pitch_deg=0.)
     mapper.cameras = {"head": mapper.cameras["head"],
                       **{name: CameraState(tracking="TRACKING") for name in wrists}}
     mapper.status_publishers.update({name: Sink() for name in wrists})
@@ -53,14 +139,26 @@ def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_pat
     mapper.head_image_size = (48, 64)
     mapper.runtime_config = tmp_path / "runtime.json"
     mapper.runtime_config.write_text('{"localization": {}}')
-    mapper.tf_buffer = S(can_transform=lambda *a: True)
+    mapper.tf_buffer = Buffer()
     mapper.right_info = None
     mapper.features = S(extract=lambda gray: S(keypoints=np.empty((0, 2)), descriptors=np.empty((0, 256))))
 
-    def lookup(_imu, frame):
-        result = np.eye(4)
-        result[0, 3] = 0.02 if frame.endswith("left") else 0.06
-        return result
+    for name in wrists:
+        # The IMU origin differs from the optical frame on Insight1. VIO
+        # reports optical axes and the physical IMU position.
+        left = TransformStamped(child_frame_id=name + "_camera_left")
+        left.header.frame_id = name + "_camera_imu"
+        left.transform.rotation.z = left.transform.rotation.w = 2. ** -.5
+        left.transform.translation.y = .02
+        right = TransformStamped(child_frame_id=name + "_camera_right")
+        right.header.frame_id = left.child_frame_id
+        right.transform.rotation.w = 1.
+        right.transform.translation.x = .04
+        optical = TransformStamped(child_frame_id=name + "_camera_imu_optical")
+        optical.header.frame_id = left.child_frame_id
+        optical.transform.rotation.w = 1.
+        for edge in (left, right, optical):
+            mapper.tf_buffer.set_transform_static(edge, "test")
 
     def request(command, **metadata):
         mapper.backend_calls.append((command, metadata))
@@ -68,13 +166,17 @@ def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_pat
             result = np.array(metadata["odom_from_imu"])
             result[1, 3] = 1.
             return {"localized": True, "verified_relocalization": True, "map_revision": 12,
-                    "map_from_imu": result.tolist(), "inliers": 22}
+                    "map_from_imu": result.tolist(), "inliers": 22, "mutual_reprojection": True}
 
-    mapper.lookup = lookup
     mapper.backend.request = request
     jpeg = cv2.imencode(".jpg", np.zeros((48, 64), np.uint8))[1].tobytes()
     for index, name in enumerate(wrists):
         state = mapper.cameras[name]
+        # One wrist has no right image. The other only has a stale one.
+        callbacks = {}
+        mapper.inputs[name]["left_image_topic"] = f"/{name}/left"
+        mapper.camera_inputs = S(create_subscription=lambda typ, topic, cb, qos: callbacks.update({typ: cb}))
+        mapper.subscribe_wrist_motion(name, {"camera_info_topic": f"/{name}/info", "topic": f"/{name}/right"})
         state.clock.offset_ns, state.clock.samples = 0, 100
         info = state.info = CameraInfo(width=64, height=48, distortion_model="equidistant",
                                       k=[22., 0., 32., 0., 22., 24., 0., 0., 1.],
@@ -84,17 +186,34 @@ def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_pat
         mapper.on_frame_pose(name, frame_pose.header, frame_pose.pose)
         image = CompressedImage(header=frame_pose.header, format="jpeg", data=jpeg)
         image.header.frame_id = info.header.frame_id
+        if index:
+            callbacks[CameraInfo](info)
+            callbacks[CompressedImage](CompressedImage(header=message(9).header, format="jpeg", data=jpeg))
+            assert not mapper.work.pending
         mapper.on_image(name, 0, image)
+        assert not state.motion.pairs
         mapper.prepare(mapper.work.get_nowait())
         mapper.process(mapper.prepared.get_nowait())
-        assert state.center[0, 3] == pytest.approx(.04)
+        np.testing.assert_allclose(state.center[:3, 3], [.04, 0., 0.], atol=1e-9)
+        assert state.reference_anchors[-1][1]["mutual_reprojection"]
+        np.testing.assert_allclose(state.center[:3, :3], np.eye(3), atol=1e-9)
 
     assert [command for command, _ in mapper.backend_calls] == ["camera", "localize", "accept"] * 2
     registered = [args for command, args in mapper.backend_calls if command == "camera"]
     assert [args["camera_id"] for args in registered] == [2, 3]
-    assert all(args["camera"]["imu_from_camera"][0][3] == .02 for args in registered)
+    assert registered[0]["camera"]["intrinsics"] == pytest.approx([24 * .95, 24 * .95, 23.5, 31.5])
+    assert registered[1]["camera"]["intrinsics"] == pytest.approx([24., 24., 23.5, 31.5])
+    for args, pitch in zip(registered, [25., 0.]):
+        extrinsic = np.asarray(args["camera"]["imu_from_camera"])
+        np.testing.assert_allclose(extrinsic[:3, 3], [.02, 0., 0.], atol=1e-9)
+        expected = cv2.Rodrigues(np.array([np.deg2rad(pitch), 0., 0.]))[0]
+        np.testing.assert_allclose(extrinsic[:3, :3], expected, atol=1e-9)
+        physical = np.array(args["camera"]["imu_from_left"])
+        np.testing.assert_allclose(physical[:3, :3], np.eye(3), atol=1e-9)
     queries = [args for command, args in mapper.backend_calls if command == "localize"]
     assert all(args["search_budget_ms"] == 250 and args["reference_offset"] == 0 for args in queries)
+    assert all("verification_budget_ms" not in args for args in queries)
+    assert all(args["verify_reprojection"] for args in queries)
     assert [args["odom_from_imu"][0][3] for args in queries] == [1., 2.]
     assert all(args["images"][0].shape == (64, 48) and args["stamp_ns"] == 10**10 for args in queries)
     mapper.now += 40_000_000
@@ -176,6 +295,8 @@ def test_two_uvc_wrists_query_the_live_head_map_at_their_exposure_stamps(mapper,
     assert [command for command, _ in mapper.backend_calls] == ["camera", "localize", "accept"] * 2
     requests = [params for command, params in mapper.backend_calls if command == "localize"]
     assert [params["camera_id"] for params in requests] == [2, 3]
+    assert all(0 < params["verification_budget_ms"] <= 1000 for params in requests)
+    assert all(not params.get("verify_reprojection") for params in requests)
     assert all(params["images"][0].shape == (64, 48) for params in requests)
     for item in (left, right):
         pose, = mapper.pose_publishers[item.view].values
@@ -341,6 +462,19 @@ def test_motion_cannot_refreeze_or_erase_an_accepted_large_correction(mapper):
     assert status["waiting_for_fresh_match"]
 
 
+def test_stale_frame_pose_can_be_distinguished_from_live_matching_failure(mapper):
+    mapper.now += 2_000_000_001
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert status["tracking_status"] == "TRACKING"
+    assert not status["frame_pose_fresh"] and not status["localized"]
+    fresh = message(12, 2.)
+    mapper.on_frame_pose("wrist", fresh.header, fresh.pose)
+    mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert status["frame_pose_fresh"] and status["localized"]
+
+
 def test_wrist_status_reports_prediction_while_common_pose_is_correcting(mapper):
     assert wrist_match(mapper, 10.)
     mapper.publish_status()
@@ -406,6 +540,34 @@ def test_short_wrist_movement_reacquires_before_returning_to_hold(mapper):
     assert 12.025 < mapper.pose_publishers["wrist"].values[-1].pose.position.x < 12.05
     assert wrist.stationary_correction is not None
     assert not mapper.wrist_match_allowed(wrist, mapper.now)
+
+
+def test_stationary_wrist_checks_fresh_frames_without_accumulating_noise(mapper):
+    wrist = mapper.cameras["wrist"]
+    mapper.on_tracking("wrist", "TRACKING_STATIC")
+    publish_frame(mapper)
+    held = wrist.stationary_correction.copy()
+    for _ in range(29):
+        publish_frame(mapper)
+    assert not mapper.wrist_match_allowed(wrist, mapper.now)
+    publish_frame(mapper)
+    assert mapper.wrist_match_allowed(wrist, mapper.now)
+    assert wrist_match(mapper, 10.03)
+    assert wrist.reference_count == 1
+    assert wrist.reference_anchors[-1][1]["position_m"][0] == pytest.approx(12.03)
+    assert not mapper.wrist_match_allowed(wrist, mapper.now)
+    for _ in range(30):
+        publish_frame(mapper)
+    assert not wrist_match(mapper, 10.20, verified=True)
+    assert not mapper.wrist_match_allowed(wrist, mapper.now)
+    assert wrist.diagnostics["reason"] == "stationary_disagreement"
+    assert wrist.reference_count == 1
+    np.testing.assert_allclose(wrist.stationary_correction, held)
+    assert all(value.pose.position.x == pytest.approx(12.) for value in mapper.pose_publishers["wrist"].values)
+    mapper.on_tracking("wrist", "TRACKING")
+    publish_frame(mapper)
+    assert wrist_match(mapper, 10.20, verified=True)
+    assert wrist.stationary_correction is None
 
 
 def test_static_wrist_can_localize_again_after_reset(mapper):
@@ -597,6 +759,136 @@ def test_no_wrist_extraction_or_wait_for_pose_while_map_builds(mapper):
     assert mapper.last_reset_reason == "requested"
 
 
+@pytest.mark.parametrize("needs_features", [False, True])
+def test_track_before_extraction_and_retry_same_exposure_once(mapper, needs_features):
+    state = mapper.cameras["wrist"]
+    state.track_until_ns = mapper.now + 1_000_000_000
+    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, input_generation=0,
+             tracking_epoch=0, mask_ratio=.2, gray=[np.zeros((100, 90), np.uint8)], odom=np.eye(4))
+    calls = []
+
+    def extract(_image):
+        calls.append("extract")
+        return S(keypoints=np.array([[5., 20.], [5., 95.]]), descriptors=np.ones((2, 256)))
+
+    def request(command, **args):
+        assert args["stamp_ns"] == item.stamp_ns
+        if command == "accept":
+            calls.append("accept")
+            return
+        assert args["gripper_mask_height_ratio"] == .2
+        if args.get("track_landmarks"):
+            calls.append("track")
+            assert "arrays" not in args
+            if needs_features:
+                return {"needs_features": True, "localized": False}
+        else:
+            calls.append("search")
+            assert len(args["arrays"][0]) == 1
+        pose = np.eye(4)
+        pose[0, 3] = 10.
+        return {"localized": True, "map_from_imu": pose, "verified_relocalization": False,
+                "match_method": "reference" if needs_features else "landmark_tracking",
+                "map_revision": 2, "track_until_ns": mapper.now + 500_000_000}
+
+    mapper.features = S(extract=extract)
+    mapper.backend.request = request
+    mapper.process(item)
+    assert calls == ["track", *(["extract", "search"] if needs_features else []), "accept"]
+    assert len(state.match_results) == 1
+    assert state.match_rates(state.match_results[0][0])["reference_match_hz"] == (.1 if needs_features else 0.)
+    assert state.reference_count == int(needs_features)
+    assert state.track_until_ns == mapper.now + 500_000_000
+    state.wait_for_new_match()
+    assert state.track_until_ns == 0
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+def test_recently_solved_reference_gets_one_cheap_followup_without_queue_starvation(mapper, tracked):
+    def frame(offset):
+        return S(view="wrist", stamp_ns=mapper.now + offset, input_generation=0, generation=0,
+                 tracking_epoch=0, gray=[np.zeros((42, 42), np.uint8)], mask_ratio=0., odom=np.eye(4))
+
+    reference, pending, latest = frame(0), frame(300_000_000), frame(550_000_000)
+    calls = []
+    mapper.features = S(extract=lambda image: S(keypoints=np.array([[30., 30.]]), descriptors=np.zeros((1, 256))))
+
+    def solve(command, **args):
+        if command == "accept":
+            return
+        fast = args.get("track_landmarks", False)
+        calls.append((args["stamp_ns"], fast))
+        if fast:
+            assert "arrays" not in args
+            if not tracked:
+                return {"localized": False, "needs_features": True}
+            mapper.prepared.put_nowait(latest)
+        return {"localized": True, "verified_relocalization": False, "map_revision": 2,
+                "map_from_imu": mapper.cameras["wrist"].correction,
+                "match_method": "landmark_tracking" if fast else "reference",
+                "track_until_ns": mapper.now + 1_000_000_000}
+
+    mapper.backend.request = solve
+    mapper.prepared.put_nowait(pending)
+    mapper.process(reference)
+    assert calls == [(reference.stamp_ns, False), (pending.stamp_ns, True)]
+    assert mapper.cameras["wrist"].reference_count == 1
+    if tracked:
+        assert mapper.prepared.get_nowait() is latest
+    else:
+        mapper.process(mapper.prepared.get_nowait())
+        assert calls[2:] == [(pending.stamp_ns, False)]
+        assert mapper.cameras["wrist"].reference_count == 2
+
+
+def test_rolled_reference_cancels_virtual_pose_and_retries_uncropped_after_a_miss(mapper):
+    wrist = mapper.cameras["wrist"]
+    mapper.cameras["head"].image_up = np.array([0., -1.])
+    extrinsic = np.array([[0., 0., -1., .03], [0., 1., 0., .01],
+                          [1., 0., 0., 0.], [0., 0., 0., 1.]])
+    wrist.model = dict(imu_from_camera=extrinsic.tolist(), intrinsics=[50., 50., 40., 40.])
+    item = S(view="wrist", stamp_ns=mapper.now, input_generation=0, generation=0, tracking_epoch=0,
+             gray=[np.zeros((80, 80), np.uint8)], mask_ratio=0., odom=np.eye(4))
+    mapper.features = S(extract=lambda image: S(keypoints=np.array([[30., 30.]]),
+                                               descriptors=np.zeros((1, 256))))
+    queries = []
+    physical = wrist.correction.copy()
+
+    def solve(command, **args):
+        if command == "accept":
+            return
+        pose = np.asarray(args["odom_from_imu"])
+        queries.append(pose)
+        if len(queries) == 2:
+            return {"localized": False, "map_revision": 3, "reason": "no_geometric_match"}
+        return {"localized": True, "verified_relocalization": False, "map_revision": 3,
+                "map_from_imu": physical @ pose, "match_method": "reference"}
+
+    mapper.backend.request = solve
+    for expected in (90., 90., 0., 90.):
+        item.stamp_ns += 250_000_000
+        mapper.process(item)
+        assert wrist.diagnostics["query_roll_deg"] == pytest.approx(expected)
+        assert wrist.diagnostics["confirmed"] == (len(queries) != 2)
+        np.testing.assert_allclose(wrist.fusion.raw, physical, atol=1.e-10)
+        np.testing.assert_array_equal(item.odom, np.eye(4))
+    np.testing.assert_allclose(queries[2], np.eye(4))
+    assert not np.allclose(queries[0], queries[2])
+    now = wrist.match_results[-1][0]
+    status = wrist.match_status(now)
+    assert status["reference_count"] == 3
+    assert len(status["reference_anchors"]) == 3
+    anchor = status["reference_anchors"][-1]
+    assert anchor["stamp_ns"] == anchor["source_ns"] == item.stamp_ns
+    np.testing.assert_allclose(anchor["position_m"], physical[:3, 3])
+    np.testing.assert_allclose(anchor["orientation_xyzw"], [0., 0., 0., 1.], atol=1.e-12)
+    assert wrist.match_status(now + 2.)["reference_anchors"] == []
+    assert wrist.reference_count == 3
+    wrist.clear_matches()
+    assert wrist.match_status(now + 3.)["reference_age_sec"] is None
+    assert not wrist.reference_count
+
+
 def test_no_match_resumes_with_next_rank_only_for_this_wrist(mapper):
     item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, input_generation=0, tracking_epoch=0)
     assert not mapper.commit_result(item, {
@@ -613,6 +905,74 @@ def test_no_match_resumes_with_next_rank_only_for_this_wrist(mapper):
     assert mapper.request(item, "localize") is None
     assert len(mapper.backend_calls) == 1
     assert "next_reference" not in mapper.cameras["wrist"].diagnostics
+
+
+def test_stale_wrist_can_verify_another_reference_after_large_correction(mapper, monkeypatch):
+    now = 30.
+    monkeypatch.setattr("insight_capture.runtime.mapping.looper_node.time.monotonic", lambda: now)
+    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, input_generation=0, tracking_epoch=0)
+    assert wrist_match(mapper, 10.)
+    assert not wrist_match(mapper, 10.2)
+    mapper.request(item, "localize")
+    assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
+    now += 2.
+    mapper.request(item, "localize")
+    request = mapper.backend_calls[-1][1]
+    assert request["search_budget_ms"] == 250 and request["verification_budget_ms"] == 1000
+    state = mapper.cameras["wrist"]
+    state.diagnostics = {"reason": "no_geometric_match"}
+    mapper.request(item, "localize")
+    assert mapper.backend_calls[-1][1]["verification_budget_ms"] == 1000
+    state.tracking = "TRACKING_STATIC"
+    state.stationary_correction = state.correction
+    mapper.request(item, "localize")
+    assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
+    state.tracking, state.stationary_correction = "TRACKING", None
+    assert wrist_match(mapper, 10.2, verified=True)
+    mapper.request(item, "localize")
+    assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
+
+
+def test_only_confirmed_image_measurements_count_in_wrist_rate(mapper, monkeypatch):
+    now = 30.
+    monkeypatch.setattr("insight_capture.runtime.mapping.looper_node.time.monotonic", lambda: now)
+    item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, received=now-.25,
+             input_generation=0, tracking_epoch=0)
+    ok = {"map_revision": 2, "localized": True, "verified_relocalization": False,
+          "match_method": "landmark_tracking", "map_from_imu": np.eye(4)}
+    ok["map_from_imu"][0, 3] = 10.
+    assert mapper.commit_result(item, ok, np.eye(4))
+    now += .25
+    item.stamp_ns += 250_000_000
+    assert not mapper.commit_result(item, {"map_revision": 2, "localized": False}, np.eye(4))
+    now += .25
+    item.stamp_ns += 250_000_000
+    # A large unverified correction reaches PnP but is rejected by the filter.
+    assert not mapper.commit_result(item, dict(ok, map_from_imu=np.eye(4)), np.eye(4))
+    # A successful map refit of the first image must not mark this miss as fresh.
+    head = S(view="head", generation=0, input_generation=0, tracking_epoch=0, stamp_ns=mapper.now)
+    assert mapper.commit_result(head, {
+        "mapped": True, "map_from_imu": np.eye(4), "verified_relocalization": True,
+        "map_revision": 3, "landmarks": 20, "raw_landmarks": 20, "keyframes": 4,
+        "localization_ready": True, "wrist_updates": [{
+            "camera_id": 2, "localized": True, "tracking_epoch": 0,
+            "map_from_imu": ok["map_from_imu"], "odom_from_imu": np.eye(4),
+            "source_ns": mapper.now, "map_revision": 3, "alignment": {"retained": 10},
+        }],
+    }, np.eye(4))
+    for _ in range(3):
+        mapper.publish_status()
+    status = json.loads(mapper.status_publishers["wrist"].values[-1].data)
+    assert (status["match_attempt_hz"], status["match_hz"], status["match_age_sec"]) == (.3, .1, .75)
+    assert status["reference_match_hz"] == 0.
+    assert status["map_update_alignment"]["retained"] == 10 and not status["confirmed"]
+    assert status["tracking_mode"] == "vio_only"
+    now += 9.5
+    state = mapper.cameras["wrist"]
+    assert state.match_rates(now) == {"match_attempt_hz": .2, "match_hz": 0., "reference_match_hz": 0.}
+    mapper.on_tracking("wrist", "RESTARTING")
+    assert state.match_rates(now) == {"match_attempt_hz": 0., "match_hz": 0., "reference_match_hz": 0.}
+    assert state.last_match == 0.
 
 
 def test_input_renewal_flushes_pairs_but_preserves_map_until_sdk_reset(mapper):

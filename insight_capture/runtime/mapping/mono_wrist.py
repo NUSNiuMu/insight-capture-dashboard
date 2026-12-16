@@ -27,11 +27,12 @@ def optical_rotation(degrees):
     return np.diag([-1., -1., 1.] if degrees == 180 else [1., 1., 1.])
 
 
-def wrist_rectification(k, d, rotation, size):
-    f = min(size) / 2
+def wrist_rectification(k, d, rotation, size, *, focal_scale=1.):
+    f = min(size) * focal_scale / 2
     new_k = np.array([[f, 0, (size[0] - 1) / 2], [0, f, (size[1] - 1) / 2], [0, 0, 1]])
     optical = np.eye(4)
-    optical[:3, :3] = rotation
+    # OpenCV takes view_from_camera. The pose chain needs camera_from_view.
+    optical[:3, :3] = rotation.T
     maps = cv2.fisheye.initUndistortRectifyMap(np.asarray(k).reshape(3, 3), np.asarray(d),
                                              rotation, new_k, size, cv2.CV_16SC2)
     model = {"width": size[0], "height": size[1], "intrinsics": [f, f, new_k[0, 2], new_k[1, 2]],

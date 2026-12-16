@@ -20,6 +20,10 @@
       "dashboard_pose_stream": "/insight_global/insight1_a/pose",
       "dashboard_cov_stream": "",
       "wrist_fisheye_vio": true,
+      "wrist_motion_right": {
+        "topic": "/insight1_a/camera/infra2/image_raw/compressed",
+        "camera_info_topic": "/insight1_a/camera/infra2/camera_info"
+      },
       "dashboard_streams": [
         {
           "name": "insight1_a",
@@ -53,6 +57,10 @@
       "dashboard_pose_stream": "/insight_global/insight1_b/pose",
       "dashboard_cov_stream": "",
       "wrist_fisheye_vio": true,
+      "wrist_motion_right": {
+        "topic": "/insight1_b/camera/infra2/image_raw/compressed",
+        "camera_info_topic": "/insight1_b/camera/infra2/camera_info"
+      },
       "dashboard_streams": [
         {
           "name": "insight1_b",

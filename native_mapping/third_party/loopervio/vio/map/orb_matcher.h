@@ -35,7 +35,7 @@ class ORBMatcher {
 
   ~ORBMatcher() = default;
 
-  // Computes the Hamming distance between two ORB descriptors
+  // Scaled L2 distance between SuperPoint descriptors
   static int DescriptorDistance(const cv::Mat& a, const cv::Mat& b);
 
   std::vector<cv::DMatch> MatchByVoc(KeyFrame* query_kf, CameraId query_cam, KeyFrame* train_kf,

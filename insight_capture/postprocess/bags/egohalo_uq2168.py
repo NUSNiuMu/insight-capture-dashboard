@@ -24,7 +24,7 @@ from insight_capture.core.paths import PROJECT_ROOT
 from insight_capture.media.h264_decode import H264Decoder
 from insight_capture.runtime.camera_profiles import ROLES, UQ2168_MODE
 from insight_capture.runtime.mapping.fisheye import FisheyeRectification
-from insight_capture.runtime.mapping.geometry import matrix_from_transform
+from insight_capture.runtime.mapping.geometry import matrix_from_transform, vio_from_imu
 from insight_capture.runtime.mapping.looper_backend import LooperBackend
 from insight_capture.runtime.mapping.looper_features import stereo_arrays
 from insight_capture.runtime.mapping.mono_wrist import load_intrinsics, optical_rotation, wrist_rectification
@@ -89,7 +89,7 @@ def head_inputs(take, streams, imu_frame, start, end):
         return matrix(value.translation, value.rotation)
 
     right_from_left = lookup(right.header.frame_id, left.header.frame_id)
-    imu_from_left = lookup(imu_frame, left.header.frame_id)
+    imu_from_left = vio_from_imu(tf, imu_frame, Time()) @ lookup(imu_frame, left.header.frame_id)
     return (left, right), right_from_left, imu_from_left, poses
 
 

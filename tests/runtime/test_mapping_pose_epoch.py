@@ -17,7 +17,7 @@ def display():
              ("local", "/camera/camera/vio_100hz", "right_hand")]
     node = S(pose_lock=threading.Lock(), trace_generation=1, pose_timeout_sec=2.,
              display_fps_limit=30., max_points=100, _playback_mode=False,
-             cameras=(), _native_vio_pose_names=set(), _common_pose_stamp_floor={},
+             cameras=(), _native_vio_pose_names=set(), _common_pose_stamp_floor={}, trace_anchors={},
              get_clock=lambda:S(now=lambda:S(nanoseconds=1_000_000_000_000_000_000)),
              poses=[PoseSpec(n, topic, role, None, 1., (0.,0.,0.), (0.,0.,0.))
                     for n, topic, role in specs], local_vio_samples={})
@@ -36,13 +36,14 @@ def display():
     return node
 
 def status(node, name="insight9", *, session="A", generation=1,
-           reset=10, tracking_epoch=0, tracking_reset=0, revision=1):
+           reset=10, tracking_epoch=0, tracking_reset=0, revision=1, anchors=None):
     node.stream._status_callback(name)(S(data=json.dumps({
         "session_id": session, "generation": generation,
         "last_reset_wall_ns": reset * 1_000_000_000,
         "tracking_epoch": tracking_epoch,
         "last_pose_reset_wall_ns": tracking_reset * 1_000_000_000,
-        "map_revision": revision, "state": "mapping", "localized": True})))
+        "map_revision": revision, "state": "mapping", "localized": True,
+        "reference_anchors": anchors})))
 
 def point(node, name="head", *, stamp=11, x=12., live=True):
     callback = PoseBridgeNode._make_pose_callback(node, name, is_live=live)
@@ -51,6 +52,66 @@ def point(node, name="head", *, stamp=11, x=12., live=True):
 
 def xs(node, name="head"):
     return [p[0] for p in node.raw_traces[name]]
+
+
+def test_exposure_marks_join_live_poses_in_either_order_and_do_not_cross_epochs(display):
+    status(display)
+    status(display, "insight3_a")
+    point(display, "wrist", stamp=11)
+    anchors = [{"stamp_ns": 11_016_000_000}, {"stamp_ns": 12_000_000_000},
+               {"stamp_ns": 13_024_000_000}, {"stamp_ns": "invalid"}]
+
+    def marks():
+        payload = PayloadBuilder(display).build_pose_payload()
+        return next(p for p in payload["poses"] if p["name"] == "wrist").get("reference_seqs", [])
+
+    for _ in range(2):
+        status(display, "insight3_a", anchors=anchors)
+        assert marks() == [1]
+    assert "reference_anchors" not in display.stream.snapshot()["statuses"]["insight3_a"]
+    point(display, "wrist", stamp=12)
+    point(display, "wrist", stamp=13)
+    assert marks() == [1, 2]
+    display._playback_mode = True
+    assert marks() == []
+    display._playback_mode = False
+    status(display, "insight3_a", tracking_epoch=1, tracking_reset=20)
+    point(display, "wrist", stamp=21)
+    status(display, "insight3_a", anchors=[{"stamp_ns": 21_000_000_000}])
+    assert marks() == []
+    status(display, "insight3_a", tracking_epoch=1, tracking_reset=20, anchors=[{"stamp_ns": 21_000_000_000}])
+    assert marks() == [4]
+    status(display, generation=2, reset=22)
+    assert marks() == []
+
+
+def test_first_measurement_is_visible_without_inventing_a_trace_sample(display):
+    status(display)
+    exposure = {"stamp_ns": 11_000_000_000, "position_m": [.123456, .2, -.3]}
+    anchors = [exposure, dict(exposure, stamp_ns=9_000_000_000),
+               dict(exposure, stamp_ns=15_000_000_000, position_m=[0., float('nan'), 0.])]
+    for _ in range(2):
+        status(display, "insight3_a", anchors=anchors)
+
+    def wrist():
+        payload = PayloadBuilder(display).build_pose_payload()
+        return next(p for p in payload["poses"] if p["name"] == "wrist")
+
+    assert wrist()["unpaired_references"] == [[1, [.1235, .2, -.3]]]
+    assert xs(display, "wrist") == []
+    point(display, "wrist", stamp=12, x=.55)
+    assert wrist()["unpaired_references"] == [[1, [.1235, .2, -.3]]]
+    assert "reference_seqs" not in wrist()
+    display._playback_mode = True
+    assert "unpaired_references" not in wrist()
+    display._playback_mode = False
+    point(display, "wrist", stamp=11, x=.25)
+    assert "unpaired_references" not in wrist()
+    assert wrist()["reference_seqs"] == [2]
+    status(display, "insight3_a", anchors=[dict(exposure, stamp_ns=13_000_000_000)])
+    assert wrist()["unpaired_references"]
+    status(display, generation=2, reset=14)
+    assert "unpaired_references" not in wrist()
 
 
 def test_mapping_stream_subscribes_to_both_insight1_statuses(display):

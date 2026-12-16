@@ -33,7 +33,16 @@ export function calibrationStatus(device,mapping,online) {
       tone='ready';
     }else if(s.tracking_mode==='vio_only')text=t('仅本地 VIO');
   }
-  return {name:device.name,label:roleLabel(device.role),tone,text};
+  let rates=null;
+  if(!head&&stage!=='offline'&&[s?.match_hz,s?.match_attempt_hz,s?.reference_match_hz].every(Number.isFinite)){
+    rates={attempts:s.match_attempt_hz,confirmed:s.match_hz,reference:s.reference_match_hz,
+      age:Number.isFinite(s.match_age_sec)?t('{0} 秒前',s.match_age_sec.toFixed(1)):t('尚未匹配')};
+    if(Number.isInteger(s.reference_count)){
+      rates.anchors=s.reference_count;
+      rates.anchorAge=Number.isFinite(s.reference_age_sec)?t('{0} 秒前',s.reference_age_sec.toFixed(1)):'—';
+    }
+  }
+  return {name:device.name,label:roleLabel(device.role),tone,text,rates};
 }
 const vioHints={
  NOT_INITED:'请确认镜头未遮挡、光线充足且画面有纹理；必要时缓慢移动设备，观察定位是否恢复。',

@@ -56,7 +56,7 @@ from insight_capture.media.shared_decode import shared_decode_sources
 from insight_capture.media.shared_preview import PreviewReader, preview_path, shared_preview_topics
 from insight_capture.media.preview_manager import PreviewManager
 from insight_capture.media.worker_supervisor import WorkerSupervisor
-from insight_capture.runtime.mapping.stream import MappingStream
+from insight_capture.runtime.mapping.stream import MappingStream, TraceAnchors
 from insight_capture.runtime.payloads import PayloadBuilder
 from insight_capture.runtime.recording.header_audit import RecordingBridge
 from insight_capture.runtime.watchdog import ParticipantWatchdog
@@ -182,6 +182,7 @@ class PoseBridgeNode(Node):
         self.last_pose_received_time: Dict[str, float] = {pose.name: 0.0 for pose in self.poses}
         self.last_pose_source_stamp = {}
         self._common_pose_stamp_floor: Dict[str, int] = {}
+        self.trace_anchors: Dict[str, TraceAnchors] = {}
         self.local_vio_samples = {
             pose.name: {} for pose in self.poses
             if pose.teleop_role in {"left_hand", "right_hand"}
@@ -671,6 +672,8 @@ class PoseBridgeNode(Node):
             self.trace_sequences[pose_name] += 1
             self.raw_traces[pose_name].append(pose_sample.position)
             self.raw_trace_sequences[pose_name].append(self.trace_sequences[pose_name])
+            if floor is not None and not self._playback_mode:
+                self.trace_anchors[pose_name].pose(source_stamp_ns, self.trace_sequences[pose_name])
 
     def set_common_pose_epoch(self, names, minimum_stamp_ns, *, reset=False) -> None:
         """Advance live common-map display data without changing raw VIO or replay."""
@@ -679,6 +682,8 @@ class PoseBridgeNode(Node):
         with self.pose_lock:
             for name in names:
                 self._common_pose_stamp_floor[name] = minimum_stamp_ns
+                if reset or name not in self.trace_anchors:
+                    self.trace_anchors[name] = TraceAnchors()
             if not reset or self._playback_mode:
                 return
             for name in names:
@@ -691,6 +696,7 @@ class PoseBridgeNode(Node):
 
     def clear_traces(self) -> None:
         with self.pose_lock:
+            self.trace_anchors = {name: TraceAnchors() for name in self.trace_anchors}
             for name in self.raw_traces:
                 self.raw_traces[name].clear()
                 self.raw_trace_sequences[name].clear()

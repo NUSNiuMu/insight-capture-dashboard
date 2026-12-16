@@ -40,6 +40,10 @@ def test_snapshot_never_displays_old_wrist_match_as_current():
         return stream.snapshot()["statuses"]["insight1_a"]["localization_stage"]
 
     assert stage() == "map_matched"
+    assert stage(localized=False, tracking_status="TRACKING", frame_pose_fresh=False,
+                 match_failure="insufficient_correspondences") == "waiting_pose"
+    assert stage(localized=False, frame_pose_fresh=True,
+                 match_failure="insufficient_correspondences") == "insufficient_correspondences"
     assert stage(map_revision=7) == "updating"
     assert stage(map_revision=None) == "updating"
     assert stage(session_id="old") == "waiting_map"

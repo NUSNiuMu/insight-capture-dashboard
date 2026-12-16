@@ -165,6 +165,109 @@ bool LoopClosure::Process(KeyFrame* cur_kf) {
   return true;
 }
 
+namespace {
+std::optional<cv::Point2f> LocatePatch(const cv::Mat& from, const cv::Mat& to,
+                                      cv::Point2f pixel, cv::Point2f seed,
+                                      const cv::Matx22f& inverse, double usable_height) {
+  constexpr int radius = 10;
+  cv::Mat patch, area, scores;
+  cv::Matx23f warp;
+  for (int row = 0; row < 2; ++row) {
+    const float center = row ? pixel.y : pixel.x;
+    const float extent = 7 * (std::abs(inverse(row, 0)) + std::abs(inverse(row, 1)));
+    if (center < extent || center >= (row ? usable_height : from.cols) - extent) return {};
+    warp(row, 0) = inverse(row, 0);
+    warp(row, 1) = inverse(row, 1);
+    warp(row, 2) = center - 7 * (warp(row, 0) + warp(row, 1));
+  }
+  cv::warpAffine(from, patch, warp, {15, 15}, cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+  cv::Scalar mean, sigma;
+  cv::meanStdDev(patch, mean, sigma);
+  if (sigma[0] < 4.) return std::nullopt;
+  cv::getRectSubPix(to, {35, 35}, seed, area);
+  cv::matchTemplate(area, patch, scores, cv::TM_CCOEFF_NORMED);
+  cv::Point peak;
+  double score;
+  cv::minMaxLoc(scores, nullptr, &score, nullptr, &peak);
+  if (score < .8 || peak.x < 1 || peak.y < 1 ||
+      peak.x + 1 >= scores.cols || peak.y + 1 >= scores.rows) return std::nullopt;
+  const auto offset = [&](int dx, int dy) {
+    const double a = scores.at<float>(peak.y - dy, peak.x - dx);
+    const double c = scores.at<float>(peak.y + dy, peak.x + dx);
+    const double curvature = a - 2 * score + c;
+    return curvature < -1.e-5 ? .5 * (a - c) / curvature : 0.;
+  };
+  return seed + cv::Point2f(peak.x - radius + offset(1, 0), peak.y - radius + offset(0, 1));
+}
+}  // namespace
+
+std::unique_ptr<KeyFrame> LoopClosure::TrackLandmarks(
+    const FrameMeta::Ptr& frame, KeyFrame* previous,
+    const std::vector<std::pair<size_t, FeatureId>>& observations, double mask_ratio) {
+  const auto cam = previous->master_cam_id();
+  const auto& from = previous->frame_meta()->images.at(cam);
+  const auto& to = frame->images.at(cam);
+  if (from.size() != to.size() || from.type() != CV_8UC1 || to.type() != CV_8UC1) return {};
+  const auto prediction = previous->pose() * previous->odo_pose().Inverse() * frame->odo_pose;
+  const auto camera_from_map = (prediction * KeyFrame::Extrinsic(cam)).Inverse();
+  const auto last_from_map = previous->camera_pose(cam).Inverse();
+  const auto rotation = (camera_from_map * last_from_map.Inverse()).rotation().toRotationMatrix();
+  const auto intrinsic = KeyFrame::Intrinsic(cam);
+  const Eigen::Vector2d focal(intrinsic.fx(), intrinsic.fy());
+  const double usable_height = to.rows * (1. - mask_ratio);
+  const auto inside = [&](const cv::Point2f& p) {
+    return p.x >= 7 && p.x < to.cols - 7 && p.y >= 7 && p.y < usable_height - 7;
+  };
+  std::set<FeatureId> used;
+  std::set<std::pair<int, int>> occupied;
+  std::vector<cv::Point2f> pixels;
+  std::vector<MapPoint*> matched;
+  for (const auto& [index, id] : observations) {
+    auto* point = map_->ResolveMapPoint(id);
+    if (!point || !point->UsableForLocalization() || !used.insert(point->point_id()).second)
+      continue;
+    const auto xyz = camera_from_map * point->WorldPoint3d();
+    if (xyz.z() <= 0.) continue;
+    const auto uv = intrinsic.ProjectRayToPoint(xyz.head(2) / xyz.z());
+    const cv::Point2f seed(uv.x(), uv.y());
+    const auto pixel = previous->key_points(cam)[index].pt;
+    if (!inside(pixel) || !inside(seed)) continue;
+    // Linearize the projection of a patch at the landmark's previous
+    // depth. This compensates wrist rotation and scale before matching.
+    const auto old = last_from_map * point->WorldPoint3d();
+    if (old.z() <= 0.) continue;
+    cv::Matx22f affine;
+    for (int r = 0; r < 2; ++r)
+      for (int c = 0; c < 2; ++c)
+        affine(r,c) = old.z() / xyz.z() * focal[r] / focal[c] *
+                      (rotation(r,c) - xyz[r] / xyz.z() * rotation(2,c));
+    if (cv::determinant(affine) <= 0.) continue;
+    auto p = LocatePatch(from, to, pixel, seed, affine.inv(), usable_height);
+    if (!p || !inside(*p) || cv::norm(*p - seed) > 10.) continue;
+    auto back = LocatePatch(to, from, *p, pixel, affine, usable_height);
+    if (!back || cv::norm(*back - pixel) > .75 ||
+        !occupied.emplace(cvRound(p->x), cvRound(p->y)).second) continue;
+    pixels.push_back(*p);
+    matched.push_back(point);
+  }
+  if (matched.size() < kLocalizationMinInliers) return {};
+
+  // VIO only guides the patch searches. Solve again from measured pixels
+  // and the current 3D landmarks, without an odometry residual in the fit.
+  frame->feature_pixels[cam] = cv::Mat(pixels, true).reshape(1);
+  frame->feature_descriptors[cam] = cv::Mat();
+  auto query = std::make_unique<KeyFrame>(frame, std::numeric_limits<FrameId>::max(), cv::Mat());
+  auto initial = EstimatePose(query.get(), matched, kLocalizationMinInliers);
+  if (!initial) return {};
+  auto pose = RefinePose(query.get(), matched, *initial, kLocalizationMinInliers, .8);
+  if (!pose || evidence_.inliers < .8 * pixels.size() ||
+      (pose->translation() - prediction.translation()).norm() > .05 ||
+      pose->rotation().angularDistance(prediction.rotation()) > 3. * M_PI / 180.)
+    return {};
+  query->set_pose(*pose);
+  return query;
+}
+
 std::optional<dm::math::Rigid3d> LoopClosure::Localize(
     KeyFrame* query, const MatchReference& match, ReferenceSearch& search) {
   evidence_={};
@@ -185,14 +288,39 @@ std::optional<dm::math::Rigid3d> LoopClosure::Localize(
     if (references.size() == 5) break;
   }
   std::vector<std::pair<dm::math::Rigid3d,Evidence>> hypotheses;
+  // Check a pose on the other reference's actual image observations. The
+  // hypotheses are solved independently, without pooling inliers or poses.
+  const auto supports = [&](const math::Rigid3d& camera_pose, const Evidence& other) {
+    const auto from_map = camera_pose.Inverse();
+    const auto cam = query->master_cam_id();
+    const auto& intrinsic = KeyFrame::Intrinsic(cam);
+    size_t count = 0;
+    for (const auto& [index, id] : other.observations) {
+      auto* point = map_->ResolveMapPoint(id);
+      if (!point || !point->UsableForLocalization()) continue;
+      const auto xyz = from_map * point->WorldPoint3d();
+      if (xyz.z() <= 0.) continue;
+      const auto& ray = query->key_points_undistorted(cam)[index];
+      if ((xyz.head(2) / xyz.z() - ray).norm() * intrinsic.f() <= 3.) ++count;
+    }
+    return count >= .8 * other.inliers;
+  };
+  size_t verify_at = references.size();
   for (size_t i = 0; i < references.size(); ++i) {
     const size_t rank = (search.offset + i) % references.size();
-    // Yield only an unsuccessful live search. Once a pose exists, finish
-    // cross-checking this same exposure. Offline queries have no time budget.
-    if (i && hypotheses.empty() && search.budget_ms &&
-        std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(search.budget_ms)) {
-      search.next_offset = rank;
-      break;
+    // Avoid launching another expensive inference just before the live
+    // slot expires. A first solution still gets a second reference on this
+    // exposure. Offline queries have no budget and retain all five ranks.
+    if (i && search.budget_ms && i != verify_at) {
+      const auto elapsed = std::chrono::steady_clock::now() - started;
+      // A visual-only wrist cannot use a single reference. After the first
+      // solution it can spend the remaining lifetime of this exposure.
+      const auto limit = !hypotheses.empty() && search.verification_budget_ms
+          ? search.verification_budget_ms : search.budget_ms;
+      if (elapsed + elapsed / static_cast<int>(i) >= std::chrono::milliseconds(limit)) {
+        search.next_offset = rank;
+        break;
+      }
     }
     auto* reference = references[rank];
     auto matched = match(reference);
@@ -201,18 +329,41 @@ std::optional<dm::math::Rigid3d> LoopClosure::Localize(
     search.best_support = std::max(search.best_support, support);
     auto initial = EstimatePose(query, matched, kLocalizationMinInliers);
     if (!initial) continue;
-    auto refined = OptimizeLoopPose(query, reference, *initial, kLocalizationMinInliers);
+    const size_t pnp = std::count_if(matched.begin(), matched.end(), [](auto p) { return p; });
+    auto refined = OptimizeLoopPose(query, reference, *initial, kLocalizationMinInliers,
+                                    std::move(matched));
+    if (pnp > search.pnp_inliers) {
+      search.pnp_inliers = pnp;
+      search.rejection = evidence_.reason;
+    }
     if (!refined) continue;
+    if (hypotheses.empty()) verify_at = i + 1;
     evidence_.reference=reference;
     evidence_.verified_references=1;
     const auto camera_pose=*refined*KeyFrame::Extrinsic(query->master_cam_id());
     for(auto& previous:hypotheses) {
       const auto other=previous.first*KeyFrame::Extrinsic(query->master_cam_id());
-      if((camera_pose.translation()-other.translation()).norm()<=.01 &&
-         camera_pose.rotation().angularDistance(other.rotation())<=M_PI/180.) {
-        ++evidence_.verified_references;
-        ++previous.second.verified_references;
+      const double distance = (camera_pose.translation()-other.translation()).norm();
+      const double angle = camera_pose.rotation().angularDistance(other.rotation());
+      if (!(angle <= M_PI / 180.)) continue;
+      auto& prior = previous.second;
+      if (distance > .01) {
+        // Far features can constrain rays well but leave depth noisy. Only
+        // VIO wrists opt in to this bounded, two-way image-space check.
+        const double sigma = std::hypot(evidence_.translation_sigma_m, prior.translation_sigma_m);
+        if (!search.verify_reprojection || distance > .03 || distance > 1.5 * sigma ||
+            std::min(evidence_.inliers, prior.inliers) < 2 * kLocalizationMinInliers ||
+            std::max(evidence_.rms_px, prior.rms_px) > 2. ||
+            !supports(camera_pose, prior) || !supports(other, evidence_)) continue;
+        for (auto* solution : {&evidence_, &prior}) {
+          solution->mutual_reprojection = true;
+          solution->translation_sigma_m = std::max(solution->translation_sigma_m, .5 * distance);
+          solution->rotation_sigma_rad = std::max(solution->rotation_sigma_rad, .5 * angle);
+        }
       }
+      ++evidence_.verified_references;
+      ++prior.verified_references;
+      break;
     }
     hypotheses.emplace_back(*refined,evidence_);
     if(evidence_.verified_references>=2) break;
@@ -315,10 +466,9 @@ std::optional<dm::math::Rigid3d> LoopClosure::SolveLoopPose2(KeyFrame* query_kf,
   return SolveLoopPose(query_kf, loop_kf2);
 }
 
-std::optional<dm::math::Rigid3d> LoopClosure::OptimizeLoopPose(KeyFrame* query_kf,
-                                                               KeyFrame* loop_kf,
-                                                               const math::Rigid3d& query_Twi,
-                                                               size_t minimum_inliers) {
+std::optional<dm::math::Rigid3d> LoopClosure::OptimizeLoopPose(
+    KeyFrame* query_kf, KeyFrame* loop_kf, const math::Rigid3d& query_Twi,
+    size_t minimum_inliers, std::vector<MapPoint*> matched_mpts) {
   MapPointSet local_mpts;
   KeyFrameSet loop_kfs = {loop_kf};
   auto kfs = loop_kf->GetBestCovisibilityKeyFrames(5);
@@ -334,9 +484,39 @@ std::optional<dm::math::Rigid3d> LoopClosure::OptimizeLoopPose(KeyFrame* query_k
   map_->ReleaseMptMutex();
 
   ORBMatcher matcher(100, 150, 0.85);
-  std::vector<MapPoint*> matched_mpts;
-  matcher.SearchByProjectionForLoop(query_kf, query_Twi, local_mpts, &matched_mpts, 20);
-  return RefinePose(query_kf,matched_mpts,query_Twi,minimum_inliers,.5);
+  if (matched_mpts.empty()) {
+    matcher.SearchByProjectionForLoop(query_kf, query_Twi, local_mpts, &matched_mpts, 20.f);
+    return RefinePose(query_kf, matched_mpts, query_Twi, minimum_inliers, .5);
+  }
+
+  // Extend the RANSAC inliers with unused landmarks, then reassociate in
+  // the tighter final reprojection window around that refined camera.
+  auto extended = matched_mpts;
+  auto unused = local_mpts;
+  for (auto* point : matched_mpts) {
+    if (point) unused.erase(point);
+  }
+  matcher.SearchByProjectionForLoop(query_kf, query_Twi, unused, &extended, 5.f);
+  auto first = RefinePose(query_kf, extended, query_Twi, minimum_inliers, .5);
+  auto initial_evidence = std::move(evidence_);
+  const auto& seed = first ? *first : query_Twi;
+  std::vector<MapPoint*> projected;
+  matcher.SearchByProjectionForLoop(query_kf, seed, local_mpts, &projected, 3.f);
+  // Cross-camera appearance changes can defeat descriptor-only matches.
+  // Keep the original verified pairs where neither endpoint was reused.
+  std::set<MapPoint*> used(projected.begin(), projected.end());
+  for (size_t i = 0; i < projected.size(); ++i) {
+    if (!projected[i] && matched_mpts[i] && used.insert(matched_mpts[i]).second)
+      projected[i] = matched_mpts[i];
+  }
+  if (projected == extended) {
+    evidence_ = std::move(initial_evidence);
+    return first;
+  }
+  auto refined = RefinePose(query_kf, projected, seed, minimum_inliers, .5);
+  if (refined && (!first || evidence_.inliers >= .6 * initial_evidence.inliers)) return refined;
+  evidence_ = std::move(initial_evidence);
+  return first;
 }
 
 std::optional<dm::math::Rigid3d> LoopClosure::RefinePose(KeyFrame* query_kf,
@@ -440,6 +620,14 @@ std::optional<dm::math::Rigid3d> LoopClosure::RefinePose(KeyFrame* query_kf,
   if(spectrum.info()!=Eigen::Success) return std::nullopt;
   evidence_.condition_ratio=spectrum.eigenvalues()[0]/spectrum.eigenvalues()[5];
   if(!std::isfinite(evidence_.condition_ratio) || evidence_.condition_ratio<1e-6) return std::nullopt;
+  // First-order uncertainty of a camera-centred pose with fixed map points.
+  // Undo the depth scaling of the translation columns. A pixel of noise
+  // per axis is a lower bound even on an exceptionally clean observation.
+  const double sigma = std::max(1., evidence_.rms_px / std::sqrt(2.)) / focus_len;
+  const Eigen::Matrix6d covariance = spectrum.eigenvectors() *
+      spectrum.eigenvalues().cwiseInverse().asDiagonal() * spectrum.eigenvectors().transpose();
+  evidence_.translation_sigma_m = sigma * depth * std::sqrt(covariance.topLeftCorner<3,3>().trace() / 3.);
+  evidence_.rotation_sigma_rad = sigma * std::sqrt(covariance.bottomRightCorner<3,3>().trace() / 3.);
   evidence_.reason="accepted";
   return RigidFromVector(opt_pose);
 }

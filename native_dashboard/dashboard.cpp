@@ -435,6 +435,20 @@ void Dashboard::updateLocalization() {
             details << QString("Map updates %1 Hz · Input reconnects %2\nLast reset: %3")
                 .arg(status["map_update_hz"].toDouble()).arg(status["transport_renewals"].toInt())
                 .arg(status["last_reset_reason"].toString());
+        if (status.value("online").toBool() && !head && status.contains("match_attempt_hz")
+            && status.contains("match_hz")) {
+            details << QString("Last 10 s · Attempts %1 Hz · Confirmed %2 Hz")
+                .arg(status["match_attempt_hz"].toDouble()).arg(status["match_hz"].toDouble());
+            if (status.contains("reference_match_hz"))
+                details << QString("Includes %1 Hz from cross-camera matches").arg(status["reference_match_hz"].toDouble());
+            details << (status.value("match_age_sec").isNull() ? QString("No match yet") :
+                QString("Last match %1 s ago").arg(status["match_age_sec"].toDouble(), 0, 'f', 1));
+            if (status.contains("reference_count")) {
+                details << QString("Map anchors %1").arg(status["reference_count"].toInt());
+                if (!status.value("reference_age_sec").isNull())
+                    details << QString("Last anchor %1 s ago").arg(status["reference_age_sec"].toDouble(), 0, 'f', 1);
+            }
+        }
         if (status.value("online").toBool() && status.value("reference_attempts").toInt() > 0)
             details << QString("Last search: %1 references · Best support: %2")
                 .arg(status["reference_attempts"].toInt()).arg(status["best_support"].toInt());

@@ -780,8 +780,9 @@ void LocalMapping::MapPointFiltering(const std::unordered_set<MapPoint*>& map_po
       map_point->ComputeDescriptorsAndNormal();
     }
 
-    if (obs_num > 0) map_point->state().refined = obs_proj_error / obs_num < 1.0f;
-    if (obs_proj_error / obs_num < 1.0f) {
+    if (obs_num == 0) continue;
+    map_point->state().refined = obs_proj_error / obs_num < 1.0f;
+    if (map_point->state().refined) {
       map_point->state().optimize_num++;
     } else {
       map_point->state().optimize_num = 0;
@@ -1231,8 +1232,12 @@ void LocalMapping::Runt(const FrameMeta::Ptr& candidate_frame) {
   // Find more matches in neighbor keyframes and fuse point duplications
   TIMER_DECORATOR(FuseWithNeighbors(), FuseWithNeighbors, 2);
 
-  if (map_->KeyFramesSize() > 5) {
+  // Three observing keyframes can already produce a validated landmark.
+  // Keep the longer history requirement for destructive keyframe culling.
+  if (map_->KeyFramesSize() >= 3) {
     TIMER_DECORATOR(LocalBA(), LocalBA, 2);
+  }
+  if (map_->KeyFramesSize() > 5) {
     TIMER_DECORATOR(KeyFrameCulling(), KeyFrameCulling, 2);
     VLOG(2) << "after culling map kfs: " << map_->KeyFramesSize();
   }

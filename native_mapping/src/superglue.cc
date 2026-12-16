@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <nlohmann/json.hpp>
 
@@ -80,11 +81,13 @@ std::vector<dm::vio::lm::MapPoint*> MatchReference(
   for (size_t i=0; i<reference->FeatureSize(rcam); ++i)
     reference_ids.emplace(Identity(reference->key_points(rcam)[i].pt), i);
   std::vector<dm::vio::lm::MapPoint*> matched(query->FeatureSize(qcam), nullptr);
+  std::set<dm::vio::FeatureId> used;
   for (size_t i=0; i<count; ++i) {
     auto q=query_ids.find(Identity(qp[i])), r=reference_ids.find(Identity(rp[i]));
     if (q==query_ids.end() || r==reference_ids.end()) continue;
     auto point=reference->GetMapPoint(rcam, r->second);
-    if (point && point->UsableForLocalization())
+    if (!matched[q->second] && point && point->UsableForLocalization() &&
+        used.insert(point->point_id()).second)
       matched[q->second]=point;
   }
   return matched;

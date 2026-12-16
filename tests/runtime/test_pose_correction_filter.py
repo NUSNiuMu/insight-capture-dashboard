@@ -7,6 +7,32 @@ from scipy.spatial.transform import Rotation
 from insight_capture.runtime.mapping.pose_correction_filter import PoseCorrectionFilter
 
 
+def test_noisy_depth_is_downweighted_without_weakening_relocalization():
+    fusion = PoseCorrectionFilter()
+    native, shifted = np.eye(4), np.eye(4)
+    assert fusion.observe(native, native, 0, 0)
+    shifted[0, 3] = .08
+    uncertain = dict(translation_sigma_m=.04, rotation_sigma_rad=.01)
+    assert not fusion.observe(shifted, native, 250_000_000, 1, **uncertain)
+    assert fusion.source_ns == 0
+    assert fusion.observe(shifted, native, 250_000_000, 2, verified=True, **uncertain)
+    assert fusion.diagnostics["mode"] == "ekf"
+    assert 0 < fusion.posterior[0, 3] < .003
+    assert fusion.observe(shifted, native, 500_000_000, 3, verified=True, translation_sigma_m=.01)
+    assert fusion.diagnostics["mode"] == "relocalizing"
+    np.testing.assert_allclose(fusion.posterior, shifted)
+    np.testing.assert_allclose(fusion.covariance[:3, :3], .01**2 * np.eye(3))
+
+
+def test_a_sharper_measurement_can_correct_an_uncertain_first_observation():
+    fusion = PoseCorrectionFilter()
+    native, shifted = np.eye(4), np.eye(4)
+    shifted[0, 3] = .04
+    assert fusion.observe(shifted, native, 0, 0, translation_sigma_m=.04)
+    assert fusion.observe(native, native, 250_000_000, 1)
+    assert 0 < fusion.posterior[0, 3] < .001
+
+
 @pytest.mark.parametrize("degrees, correcting", [(.5, False), (10., True)])
 def test_rotation_is_measured_at_the_camera_center(degrees, correcting):
     fusion = PoseCorrectionFilter()

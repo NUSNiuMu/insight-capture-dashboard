@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 
+import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -23,13 +24,30 @@ class Correspondences:
         self.references = {}
         self.calls = []
         self.delay = 0.
+        self.repeat = False
+        self.miss_on = 0
+        self.split = False
 
     def match(self, left, right):
+        if self.miss_on:
+            self.miss_on -= 1
+            if not self.miss_on:
+                return (self.query[:0], self.query[:0], np.empty((0, 256), np.float32),
+                        np.empty(0, np.float32), 0, 0)
         time.sleep(self.delay)
         tag = int(right[0, 0])
         self.calls.append(tag)
         n = len(self.query)
-        return (self.query, self.references[tag][:n], np.zeros((n, 256), np.float32),
+        refs = self.references[tag][:n]
+        query = self.query
+        if self.split:
+            # Use disjoint groups of query pixels for the two references.
+            side = (len(self.calls) - 1) % 2
+            query, refs = query[side::2], refs[side::2]
+            n = len(query)
+        if self.repeat:
+            refs = refs[np.arange(n) % 8]
+        return (query, refs, np.zeros((n, 256), np.float32),
                 np.ones(n, np.float32), n, n)
 
 
@@ -94,7 +112,7 @@ def main():
                                             arrays=[pixels(pose, 0), pixels(pose, 1), features])
                     assert result["landmarks"] <= result["multiview_landmarks"] <= result["raw_landmarks"]
                     np.testing.assert_allclose(result["map_from_imu"], pose, atol=1e-4)
-                    assert result["localization_ready"] == (scenario == "isolated_first" and i >= 5), result
+                    assert result["localization_ready"] == (scenario == "isolated_first" and i >= 3), result
                     assert result["required_landmarks"] == 10
                     if scenario == "no_overlap":
                         assert result["landmarks"] == 0
@@ -107,6 +125,7 @@ def main():
                 result = client.request("map", stamp_ns=1_000_000_000 + i * 500_000_000,
                                         odom_from_imu=pose.tolist(), images=[image, image],
                                         arrays=[pixels(pose, 0), pixels(pose, 1), descriptors])
+                assert result["localization_ready"] == (i >= 2), result
             assert result["landmarks"] >= 40, result
             geometry = client.request("geometry")["arrays"]
             assert geometry[0].shape[1] == 259 and len(geometry[0]) >= 40
@@ -124,7 +143,62 @@ def main():
                 assert miss["next_reference"] == offset + 1, miss
                 assert miss["match_failure"] == "insufficient_correspondences"
             assert len(set(matcher.calls)) == 2
+            # Learned correspondences survive a change of camera appearance
+            # even if a fresh L2 search cannot associate the wrist descriptors.
+            matcher.query = pixels(pose, 2)
+            cross = client.request("localize", stamp_ns=7_100_000_000, tracking_epoch=0,
+                                   camera_id=2, odom_from_imu=pose.tolist(), images=[image],
+                                   arrays=[matcher.query, -descriptors])
+            assert cross["localized"] and cross["inliers"] >= 40, cross
+            np.testing.assert_allclose(cross["map_from_imu"], pose, atol=1e-4)
+            # A quick empty result followed by a slow solution also needs
+            # a chance to verify. A visual-only wrist cannot use a single pose.
+            matcher.miss_on, matcher.delay = 1, .21
+            late = client.request("localize", stamp_ns=7_150_000_000, tracking_epoch=0,
+                                  camera_id=2, odom_from_imu=pose.tolist(), images=[image],
+                                  arrays=[matcher.query, descriptors], search_budget_ms=200)
+            assert late["verified_relocalization"] and late["reference_attempts"] == 3, late
+            matcher.delay = .005
+            # If the second reference misses, only a visual-only request can
+            # spend its remaining validity window looking for a third one.
+            for extra, attempts in ((0, 2), (900, 3)):
+                matcher.miss_on = 2
+                pair = client.request("localize", stamp_ns=7_160_000_000+extra, tracking_epoch=0,
+                                      camera_id=2, odom_from_imu=pose.tolist(), images=[image],
+                                      arrays=[matcher.query, descriptors], search_budget_ms=1,
+                                      verification_budget_ms=extra)
+                assert pair["reference_attempts"] == attempts and pair["localized"], pair
+                assert pair["verified_relocalization"] == bool(extra), pair
+            matcher.split = True
+            for enabled, count, axis, delta, expected in (
+                    (False, 48, 2, .011, False), (True, 48, 2, .011, True),
+                    (True, 32, 2, .011, False), (True, 48, 0, .011, False),
+                    (True, 48, 2, .035, False)):
+                # Depth uncertainty can leave two disjoint sets consistent
+                # in pixel space. A sideways error fails the reciprocal check.
+                shifted = pose.copy()
+                shifted[axis, 3] += delta
+                if axis == 0:
+                    shifted[:3, :3] = Rotation.from_euler("y", .45, degrees=True).as_matrix()
+                matcher.calls.clear()
+                matcher.query = pixels(pose, 2)[:count]
+                matcher.query[1::2] = pixels(shifted, 2)[1:count:2]
+                pair = client.request("localize", stamp_ns=7_170_000_000, tracking_epoch=0,
+                                      camera_id=2, odom_from_imu=pose.tolist(), images=[image],
+                                      arrays=[matcher.query, -descriptors[:count]], search_budget_ms=1,
+                                      verify_reprojection=enabled)
+                assert pair["localized"] and pair["reference_attempts"] == 2, pair
+                assert pair["mutual_reprojection"] == pair["verified_relocalization"] == expected, pair
+            matcher.split = False
+            matcher.query = pixels(pose, 2)
+            matcher.repeat = True
+            repeated = client.request("localize", stamp_ns=7_200_000_000, tracking_epoch=0,
+                                      camera_id=2, odom_from_imu=pose.tolist(), images=[image],
+                                      arrays=[matcher.query, descriptors])
+            assert not repeated["localized"] and repeated["best_support"] <= 8, repeated
+            matcher.repeat = False
             errors = {}
+            texture = cv2.GaussianBlur(rng.integers(0, 256, image.shape, dtype=np.uint8), (3, 3), 0)
             for camera in (2, 3):
                 truth = np.eye(4)
                 truth[:3, :3] = Rotation.from_euler("xyz", [3, -5, 7], degrees=True).as_matrix()
@@ -133,10 +207,12 @@ def main():
                 odom[:3, 3] = [15, -8, 3]
                 matcher.query = pixels(truth, camera)
                 result = client.request("localize", stamp_ns=8_000_000_000, tracking_epoch=0,
-                                        camera_id=camera, odom_from_imu=odom.tolist(), images=[image],
+                                        camera_id=camera, odom_from_imu=odom.tolist(), images=[texture],
                                         search_budget_ms=1,
                                         arrays=[pixels(truth, camera), descriptors])
                 assert result["localized"] and result["verified_relocalization"], result
+                assert 0 < result["translation_sigma_m"] < .02, result
+                assert 0 < result["rotation_sigma_rad"] < .02, result
                 assert result["reference_attempts"] >= 2
                 actual = np.asarray(result["map_from_imu"])
                 position = np.linalg.norm(actual[:3, 3] - truth[:3, 3])
@@ -146,6 +222,43 @@ def main():
                 accepted = client.request("accept", camera_id=camera,
                                           stamp_ns=8_000_000_000, tracking_epoch=0)
                 assert accepted["accepted"]
+            # A fresh wrist image can reobserve accepted 3D landmarks even
+            # if no cross-camera reference is available. Deliberately bias
+            # the VIO prediction to check that pixels determine the result.
+            matcher.query = np.empty((0, 2), np.float32)
+            matcher.calls.clear()
+            target = truth.copy()
+            target[:3, :3] = truth[:3, :3] @ Rotation.from_euler("z", .6, degrees=True).as_matrix()
+            moved = cv2.warpAffine(texture, cv2.getRotationMatrix2D((272, 320), .6, 1.), (544, 640))
+            predicted = odom.copy()
+            predicted[0, 3] += .012
+            tracker = dict(camera_id=3, odom_from_imu=predicted.tolist(), images=[moved],
+                           arrays=[pixels(target, 3), descriptors], track_landmarks=True)
+            probe = {k: v for k, v in tracker.items() if k != "arrays"}
+            live = client.request("localize", stamp_ns=8_250_000_000, tracking_epoch=0, **probe)
+            assert live["localized"] and not live["verified_relocalization"], live
+            assert live["match_method"] == "landmark_tracking" and not matcher.calls, live
+            np.testing.assert_allclose(live["map_from_imu"], target, atol=.001)
+            rotated = truth.copy()
+            turn = Rotation.from_euler("z", 18., degrees=True).as_matrix()
+            rotated[:3, :3] = truth[:3, :3] @ turn
+            predicted = odom.copy()
+            predicted[:3, :3] = odom[:3, :3] @ turn
+            spin = cv2.warpAffine(texture, cv2.getRotationMatrix2D((272, 320), 18., 1.), (544, 640))
+            spinning = dict(tracker, images=[spin], odom_from_imu=predicted.tolist())
+            fast = client.request("localize", stamp_ns=8_750_000_000, tracking_epoch=0, **spinning)
+            assert fast["match_method"] == "landmark_tracking" and not matcher.calls, fast
+            np.testing.assert_allclose(fast["map_from_imu"], rotated, atol=.001)
+            for stamp, epoch in ((8_000_000_000, 0), (8_250_000_000, 1), (9_500_000_000, 0)):
+                miss = client.request("localize", stamp_ns=stamp, tracking_epoch=epoch, **tracker)
+                assert not miss["localized"] and miss["reference_attempts"] == 5, miss
+            # Same timestamp and VIO, but no matching current pixels.
+            unrelated = dict(tracker, images=[image])
+            miss = client.request("localize", stamp_ns=8_300_000_000, tracking_epoch=0, **unrelated)
+            assert not miss["localized"] and miss["reference_attempts"] == 5, miss
+            masked = client.request("localize", stamp_ns=8_350_000_000, tracking_epoch=0,
+                                    gripper_mask_height_ratio=.9, **tracker)
+            assert not masked["localized"] and masked["reference_attempts"] == 5, masked
             matcher.query = pixels(truth, 2)
             pending = client.request("localize", stamp_ns=8_500_000_000, tracking_epoch=0,
                                      camera_id=2, odom_from_imu=odom.tolist(), images=[image],
@@ -163,6 +276,17 @@ def main():
             assert all(r["localized"] and r["map_revision"] == 13
                        for r in updated["wrist_updates"]), updated
             assert all(r["source_ns"] == 8_000_000_000 for r in updated["wrist_updates"])
+            # Even a chain of successful and accepted patch measurements
+            # needs a fresh independent reference after two seconds.
+            before = len(matcher.calls)
+            for stamp in (8_750_000_000, 9_500_000_000):
+                tracked = client.request("localize", stamp_ns=stamp, tracking_epoch=0, **probe)
+                assert tracked["localized"] and tracked["track_until_ns"] == min(
+                    10_000_000_000, stamp + 1_000_000_000), tracked
+                client.request("accept", camera_id=3, stamp_ns=stamp, tracking_epoch=0)
+            expired = client.request("localize", stamp_ns=10_000_000_001, tracking_epoch=0, **probe)
+            assert expired["needs_features"] and not expired["localized"]
+            assert len(matcher.calls) == before
             bad_pixels = rng.uniform([0, 0], [544, 512], (len(points), 2)).astype(np.float32)
             matcher.query = bad_pixels
             rejected = client.request("localize", stamp_ns=8_500_000_000, camera_id=2,
@@ -205,8 +329,31 @@ def main():
                                       arrays=[pixels(pose, 0), pixels(pose, 1), descriptors])
             assert rebuilt["keyframes"] == 1 and rebuilt["raw_landmarks"] > 0, rebuilt
             assert rebuilt["map_revision"] == 1 and not rebuilt["wrist_updates"]
+            # Change descriptor appearance while keeping the same stereo
+            # geometry. Then break only the right-eye depth constraint.
+            sequence = []
+            for _ in range(7):
+                f = descriptors + rng.normal(0, .52 / 16, descriptors.shape).astype(np.float32)
+                sequence.append(f / np.linalg.norm(f, axis=1, keepdims=True))
+            support = []
+            for disparity_step in (0, 4):
+                client.request("reset")
+                for i, features in enumerate(sequence):
+                    pose[0, 3] = i * .005
+                    right = pixels(pose, 1)
+                    right[:, 0] -= disparity_step * i
+                    result = client.request("map", stamp_ns=(i+1)*500_000_000,
+                                            odom_from_imu=pose.tolist(), images=[image, image],
+                                            arrays=[pixels(pose, 0), right, features])
+                support.append(result["landmarks"])
+                if not disparity_step:
+                    landmarks = client.request("geometry")["arrays"][0][:, :3]
+                    errors_3d = np.linalg.norm(landmarks[:, None, :] - points, axis=2)
+                    assert len(set(errors_3d.argmin(axis=1))) >= 240
+                    assert np.max(errors_3d.min(axis=1)) < .001
+            assert support[0] >= 240 and support[1] == 0, support
             client.close()
-            print(json.dumps({"geometry": errors, "reset": "passed"}))
+            print(json.dumps({"geometry": errors, "stereo_support": support, "reset": "passed"}))
         finally:
             server.shutdown()
             server.server_close()

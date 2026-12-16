@@ -134,3 +134,18 @@ def matrix_from_transform(
         orientation_xyzw=np.asarray(orientation_xyzw, dtype=np.float64),
     )
     return matrix_from_pose(pose)
+
+
+def vio_from_imu(buffer, imu_frame: str, at) -> np.ndarray:
+    """Return the change of axes from the physical IMU to the published VIO body.
+
+    The SDK publishes the IMU position with optical orientation. Some TF trees
+    attach imu_optical to the *left camera* instead of the IMU. Use only its
+    rotation so the calibrated lever arm is applied exactly once. Older devices
+    without this frame keep their original body axes.
+    """
+    optical = imu_frame + "_optical"
+    if not imu_frame.endswith("_camera_imu") or not buffer.can_transform(optical, imu_frame, at):
+        return np.eye(4)
+    q = buffer.lookup_transform(optical, imu_frame, at).transform.rotation
+    return matrix_from_transform((0., 0., 0.), (q.x, q.y, q.z, q.w))

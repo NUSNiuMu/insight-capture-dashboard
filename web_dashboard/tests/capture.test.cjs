@@ -66,11 +66,21 @@ test('head progress and wrist evidence stay distinct from a current map match',(
   assert.equal(show('awaiting_relocalization').text,'等待交叉验证');
   assert.equal(show('static_hold').text,'静止保持');
   assert.equal(show().text,'已定位');
+  assert.equal(show('vio_only').rates,null);
+  Object.assign(s,{match_hz:0,match_attempt_hz:1.2,reference_match_hz:0,match_age_sec:null});
+  assert.deepEqual(show('searching').rates,{attempts:1.2,confirmed:0,reference:0,age:'尚未匹配'});
+  s.match_age_sec=38.24;
+  assert.equal(show('vio_only').rates.age,'38.2 秒前');
+  Object.assign(s,{reference_count:7,reference_age_sec:38.61});
+  assert.equal(show('vio_only').rates.anchors,7);
+  assert.equal(show('vio_only').rates.anchorAge,'38.6 秒前');
+  assert.equal(show('map_matched',false).rates,null);
   assert.equal(calibrationStatus(head,null,true).text,'离线');
   try {
     setLanguage('en');
     assert.equal(show('static_hold').text,'Static hold');
     assert.equal(show('correcting').text,'Correcting pose');
+    assert.equal(show('vio_only').rates.age,'38.2 s ago');
     assert.equal(show('awaiting_relocalization').text,'Awaiting verification');
     assert.equal(calibrationStatus(head,mapping,true).text,'Mapped · 433 points');
   } finally { setLanguage('zh'); }

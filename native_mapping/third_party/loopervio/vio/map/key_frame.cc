@@ -1,6 +1,7 @@
 // Copyright 2020 DeepMirror Inc. All rights reserved.
 #include "vio/map/key_frame.h"
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -17,6 +18,8 @@
 namespace dm::vio::lm {
 
 cv::Mat KeyFrame::MatchingImage() const {
+  // Wrist queries retain their frame in memory for short-term tracking.
+  if (matching_image_.empty()) return frame_meta_->images.at(master_cam_id());
   cv::Mat image(matching_size_, CV_8U);
   uLongf size = image.total();
   if (uncompress(image.data, &size, matching_image_.data(), matching_image_.size()) != Z_OK ||
@@ -52,14 +55,16 @@ KeyFrame::KeyFrame(const FrameMeta::Ptr& frame_meta, FrameId frame_id, const cv:
   owner_cam_id_ = frame_meta->owner_cam_id;
   frame_meta_ = frame_meta;
   CameraId master_cam_id = this->master_cam_id();
-  const auto image = frame_meta->images.at(master_cam_id).clone();
-  matching_size_ = image.size();
-  uLongf compressed_size = compressBound(image.total());
-  matching_image_.resize(compressed_size);
-  if (compress2(matching_image_.data(), &compressed_size, image.data,
-                image.total(), Z_BEST_SPEED) != Z_OK)
-    throw std::runtime_error("Cannot retain localization reference image");
-  matching_image_.resize(compressed_size);
+  if (frame_id != std::numeric_limits<FrameId>::max()) {
+    const auto image = frame_meta->images.at(master_cam_id).clone();
+    matching_size_ = image.size();
+    uLongf compressed_size = compressBound(image.total());
+    matching_image_.resize(compressed_size);
+    if (compress2(matching_image_.data(), &compressed_size, image.data,
+                  image.total(), Z_BEST_SPEED) != Z_OK)
+      throw std::runtime_error("Cannot retain localization reference image");
+    matching_image_.resize(compressed_size);
+  }
   VLOG(1) << "Keyframe construct, master id is " << master_cam_id << " kf_id: " << frame_id_;
 
   // extract orb features

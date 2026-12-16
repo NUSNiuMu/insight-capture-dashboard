@@ -96,6 +96,7 @@ const dockLabel=computed(()=>!online.value?t('连接中，录制状态待确认'
 const head=computed(()=>devices.value.find(d=>d.role==='head'));
 const title=computed(()=>t(page.value==='capture'?'采集':page.value==='history'?'记录':route.value==='settings/language'?'语言':route.value==='settings/diagnostics'?'诊断':'设备'));
 const calibration=computed(()=>devices.value.map(d=>calibrationStatus(d,mapping.value,online.value)));
+const wristRates=computed(()=>calibration.value.filter(d=>d.rates));
 const headMap=computed(()=>mapping.value?.statuses?.insight9);
 const viewPositions=new Map();
 let pendingView,viewGeneration=0,previousScrollRestoration;
@@ -132,6 +133,9 @@ async function restoreView(recordsReady=false){
  const saved=plan.saved,origin=saved?.focus&&historyLink(saved.focus),link=historyLink(saved?.anchor||saved?.focus);
  window.scrollTo(saved?.x||0,saved?.y||0);
  (origin||shell.value?.querySelector('h1'))?.focus({preventScroll:true});
+ if(!saved&&route.value==='capture/trajectory'){
+  shell.value?.querySelector('.trajectory-3d')?.scrollIntoView({block:'nearest'});
+ }
  // Offscreen rows can have estimated heights. Restore the actual Take's
  // viewport position as well as the scroll offset once its layout is known.
  if(link&&Number.isFinite(saved.top)){
@@ -266,6 +270,18 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <div v-for="item in calibration" :key="item.name" class="calibration-row"><span>{{item.label}}</span><strong :class="item.tone">{{item.text}}</strong></div>
 <p class="section-description">{{t('重新校准会重建公共地图。')}}</p><details class="secondary-details"><summary>{{t('校准说明')}}</summary>
 <p v-if="online&&headMap?.online&&headMap.map_update_hz!=null" class="section-description">{{t('建图更新 {0} Hz · 输入重连 {1} 次',headMap.map_update_hz,headMap.transport_renewals)}}</p>
+<table v-if="wristRates.length" class="match-rates">
+<thead><tr><th scope="col">{{t('近 10 秒')}}</th><th v-for="w in wristRates" :key="w.name" scope="col">{{w.label}}</th></tr></thead>
+<tbody>
+<tr><th scope="row">{{t('尝试频率')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.attempts}} Hz</td></tr>
+<tr><th scope="row">{{t('确认频率')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.confirmed}} Hz</td></tr>
+<tr><th scope="row">{{t('其中跨相机')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.reference}} Hz</td></tr>
+<tr><th scope="row">{{t('上次匹配')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.age}}</td></tr>
+<template v-if="wristRates.some(w=>w.rates.anchors!=null)">
+<tr><th scope="row">{{t('上次锚定')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.anchorAge??'—'}}</td></tr>
+<tr><th scope="row">{{t('累计锚点')}}</th><td v-for="w in wristRates" :key="w.name">{{w.rates.anchors??'—'}}</td></tr>
+</template>
+</tbody></table>
 <p class="section-description">{{t('先开始录制再校准，可将校准过程一同保存。原始采集不要求已定位。')}}</p></details></section>
 </div>
 <RecordsPage v-if="page==='history'" :route="route" :tasks="tasks" :tasks-error="tasksError" :status="status" :busy="busy" :online="online" :action="action" :delete-task="deleteTask" :delete-take="deleteTake" :action-error="error" @create-task="openTasks(true)" @navigate="navigate" @ready="restoreView(true)" @refresh-tasks="loadTasks().catch(()=>{})"/>

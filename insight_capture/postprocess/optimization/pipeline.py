@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 from insight_capture.core.bag import iter_messages, topic_types
 from insight_capture.media.h264_decode import H264Decoder
 from insight_capture.media.ros_image import decode_color_image, header_stamp_ns
+from insight_capture.runtime.mapping.geometry import vio_from_imu
 
 
 def camera_reference(bag, vio_topic, info_topic, image_topic, output):
@@ -43,8 +44,9 @@ def camera_reference(bag, vio_topic, info_topic, image_topic, output):
         raise ValueError(f'Recording is missing TF: {imu} <- {info.header.frame_id}.')
     transform = transforms.lookup_transform(imu, info.header.frame_id, Time()).transform
     q, t = transform.rotation, transform.translation
-    camera_rotation = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
-    camera_translation = np.array([t.x, t.y, t.z])
+    axes = vio_from_imu(transforms, imu, Time())[:3, :3]
+    camera_rotation = axes @ Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
+    camera_translation = axes @ np.array([t.x, t.y, t.z])
     if 'image_rect' in image_topic:
         P = np.asarray(info.p).reshape(3, 4)
         model, params = 'PINHOLE', [P[0, 0], P[1, 1], P[0, 2], P[1, 2]]

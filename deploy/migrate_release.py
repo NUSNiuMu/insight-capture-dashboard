@@ -135,16 +135,21 @@ def migrate(root: Path, templates: Path, *, check=False) -> dict:
             wrist = wrists.get(camera.get("name"))
             streams = camera.get("dashboard_streams", [])
             if (wrist is None or camera.get("namespace") != wrist["namespace"]
-                    or camera.get("dashboard_pose_stream") or "wrist_fisheye_vio" in camera
                     or not streams or streams[0].get("type") != "compressed"
                     or not streams[0].get("camera_info_topic")):
                 continue
-            for key in ("wrist_fisheye_vio", "dashboard_pose_stream", "dashboard_cov_stream"):
-                camera[key] = wrist[key]
-            status = wrist["dashboard_pose_stream"].removesuffix("/pose") + "/status"
-            topics = camera.setdefault("record_topics", [])
-            if status not in topics:
-                topics.append(status)
+            if not camera.get("dashboard_pose_stream") and "wrist_fisheye_vio" not in camera:
+                for key in ("wrist_fisheye_vio", "dashboard_pose_stream", "dashboard_cov_stream"):
+                    camera[key] = wrist[key]
+                status = wrist["dashboard_pose_stream"].removesuffix("/pose") + "/status"
+                topics = camera.setdefault("record_topics", [])
+                if status not in topics:
+                    topics.append(status)
+            right = wrist.get("wrist_motion_right")
+            if (camera.get("wrist_fisheye_vio") and right
+                    and streams[0].get("topic") == wrist["dashboard_streams"][0]["topic"]
+                    and all(topic in camera.get("record_topics", []) for topic in right.values())):
+                camera.setdefault("wrist_motion_right", right)
         write(config / "cameras.json", cameras)
     if profile == 'jetson-nx' and cameras.get('clock_sync', {}).get('enabled'):
         cameras['ros_transport'] = {'camera_usb_only': True}
