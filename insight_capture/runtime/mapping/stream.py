@@ -110,7 +110,8 @@ def localization_stage(status, head=None):
         if fusion.get("correcting") or head_stage == "correcting":
             return "correcting"
         if (status.get("geometric_match") and not status.get("confirmed")
-                and fusion.get("mode") == "awaiting_relocalization"):
+                and (fusion.get("mode") in ("awaiting_relocalization", "awaiting_confirmation")
+                     or status.get("reason") == "awaiting_confirmation")):
             return "awaiting_relocalization"
         if status.get("waiting_for_fresh_match"):
             return "reacquiring"

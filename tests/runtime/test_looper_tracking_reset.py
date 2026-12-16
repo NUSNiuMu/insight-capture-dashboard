@@ -105,9 +105,11 @@ def test_stereo_checks_keep_up_when_map_is_busy_and_ignore_old_work(mapper, tmp_
     state.motion.check = lambda *args: drift
     mapper.check_wrist_motion(item)
     assert state.odometry.drift is drift
+    assert len(state.motion.excess) == 1
     mapper.on_input_reconnect()
     mapper.check_wrist_motion(item)
     assert state.odometry.drift is None
+    assert not state.motion.excess
     assert state.reference_count == 0
 
 
@@ -213,7 +215,7 @@ def test_insight1_jpeg_and_same_exposure_vio_localize_each_wrist(mapper, tmp_pat
     queries = [args for command, args in mapper.backend_calls if command == "localize"]
     assert all(args["search_budget_ms"] == 250 and args["reference_offset"] == 0 for args in queries)
     assert all("verification_budget_ms" not in args for args in queries)
-    assert all(args["verify_reprojection"] for args in queries)
+    assert all(args["verify_reprojection"] and args["descriptor_precheck"] for args in queries)
     assert [args["odom_from_imu"][0][3] for args in queries] == [1., 2.]
     assert all(args["images"][0].shape == (64, 48) and args["stamp_ns"] == 10**10 for args in queries)
     mapper.now += 40_000_000
@@ -297,6 +299,7 @@ def test_two_uvc_wrists_query_the_live_head_map_at_their_exposure_stamps(mapper,
     assert [params["camera_id"] for params in requests] == [2, 3]
     assert all(0 < params["verification_budget_ms"] <= 1000 for params in requests)
     assert all(not params.get("verify_reprojection") for params in requests)
+    assert all(not params.get("descriptor_precheck") for params in requests)
     assert all(params["images"][0].shape == (64, 48) for params in requests)
     for item in (left, right):
         pose, = mapper.pose_publishers[item.view].values
@@ -394,7 +397,7 @@ def publish_frame(node, wrist_x=2.):
 def wrist_match(node, correction, *, stamp=None, verified=False):
     state = node.cameras["wrist"]
     odom = np.eye(4)
-    odom[0, 3] = state.buffer.lookup(state.latest_source_ns).translation[0]
+    odom[0, 3] = state.buffer.lookup(state.latest_source_ns if stamp is None else stamp).translation[0]
     matched_pose = odom.copy()
     matched_pose[0, 3] += correction
     item = S(view="wrist", generation=node.generation, input_generation=node.input_generation,
@@ -405,6 +408,104 @@ def wrist_match(node, correction, *, stamp=None, verified=False):
         "map_revision": 2, "matches": 22, "inliers": 16, "grid_cells": 5,
         "reprojection_rms_px": .8, "gripper_mask_height_ratio": 0.,
     }, odom)
+
+
+def test_tracking_without_static_flag_rejects_an_isolated_dual_reference_jump(mapper):
+    wrist = mapper.cameras["wrist"]
+    for _ in range(12):
+        publish_frame(mapper)
+    assert wrist.tracking == "TRACKING" and wrist.stationary_correction is None
+    wrist.track_until_ns = mapper.now + 1_000_000_000
+    assert not wrist_match(mapper, 10.065, verified=True)
+    first = mapper.now
+    assert wrist.diagnostics["reason"] == "awaiting_confirmation"
+    assert wrist.track_until_ns == 0
+    assert not wrist.diagnostics["confirmed"] and wrist.reference_count == 0
+    # Reusing an exposure or refitting the previous observation is not
+    # independent temporal evidence.
+    assert not wrist_match(mapper, 10.066, stamp=first, verified=True)
+    for _ in range(5):
+        publish_frame(mapper)
+    assert wrist_match(mapper, 10.001, verified=True)
+    assert wrist.reference_count == 1 and wrist.fusion.pending is None
+    for _ in range(5):
+        publish_frame(mapper)
+    assert max(abs(p.pose.position.x - 12.) for p in mapper.pose_publishers["wrist"].values) < .0001
+    assert not wrist_match(mapper, 10.065, verified=True)
+    publish_frame(mapper)
+    assert wrist_match(mapper, 10.062, verified=True)
+    assert wrist.reference_count == 2
+    assert wrist.fusion.diagnostics["mode"] == "relocalizing"
+    assert wrist.fusion.posterior[0, 3] == pytest.approx(10.062)
+
+
+def test_quiet_tracking_still_passes_through_native_motion_and_updates_alignment(mapper):
+    wrist = mapper.cameras["wrist"]
+    for i in range(80):
+        publish_frame(mapper, wrist_x=2. + (i % 2) * .0001)
+        if i % 10 == 0:
+            assert wrist_match(mapper, 10. + (.008 if i % 20 == 0 else -.008), verified=True)
+    assert wrist.reference_count == 8
+    poses = [p.pose.position.x for p in mapper.pose_publishers["wrist"].values]
+    assert .0001 < np.ptp(poses) < .0005
+    assert wrist.stationary_correction is None and wrist.tracking == "TRACKING"
+    # No dwell or speed limit on the native pose when the user moves.
+    publish_frame(mapper, wrist_x=2.0301)
+    assert mapper.pose_publishers["wrist"].values[-1].pose.position.x - poses[-1] == pytest.approx(.03, abs=.0001)
+    assert wrist_match(mapper, 10.065, verified=True)
+    assert wrist.fusion.diagnostics["mode"] == "relocalizing"
+
+
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("window,lag,cut,recovery", [(7, 5, .28, .28), (6, 7, 0., .48)])
+def test_only_the_remaining_stereo_supported_rollback_is_applied(mapper, tmp_path, held, window, lag, cut, recovery):
+    wrist = mapper.cameras["wrist"]
+    wrist.motion = WristMotion()
+    mapper.runtime_config = tmp_path / "runtime.json"
+    mapper.runtime_config.write_text('{"localization": {}}')
+    if held:
+        mapper.on_tracking("wrist", "TRACKING_STATIC")
+    publish_frame(mapper)
+    start = mapper.now
+    item = S(view="wrist", generation=0, input_generation=0, tracking_epoch=0,
+             window=None, left=None, model=None)
+
+    def step(i, x):
+        mapper.now = start + round(i * 1e9 / 30)
+        for name in mapper.names:
+            value = message(0, x if name == "wrist" else 0.)
+            value.header.stamp.sec, value.header.stamp.nanosec = divmod(mapper.now, 1_000_000_000)
+            mapper.on_frame_pose(name, value.header, value.pose)
+        mapper.publish_poses()
+
+    # 76 cm of SDK travel. A late pair of results still describes the
+    # past, but must never change the current velocity.
+    for i in range(1, 20):
+        step(i, 2. + .04 * i)
+        if i - lag in (window, 2 * window):
+            first, last = i - lag - window, i - lag
+            check = Drift(start + round(first * 1e9 / 30), start + round(last * 1e9 / 30),
+                          np.array([1.2, 0., 0.]), 0., 55)
+            wrist.motion.check = lambda *args: check
+            mapper.check_wrist_motion(item)
+    assert wrist.odometry.suppressed_m == pytest.approx(cut)
+    assert (wrist.stationary_correction is not None) == held
+    # End the gesture before the rollback, so a one-frame velocity
+    # extrapolation cannot be confused with a stereo adjustment.
+    step(20, 2.76)
+    # The SDK now takes back 56 cm. Only recover supported remaining travel.
+    step(21, 2.20)
+    assert wrist.resume_after_ns == mapper.now and wrist.stationary_correction is None
+    assert wrist.fusion.diagnostics["recovery_mm"] == pytest.approx(1000 * recovery)
+    assert not wrist.diagnostics["confirmed"] and wrist.reference_count == 0
+    assert wrist.fusion.source_ns == 10_000_000_000
+    for i in range(22, 165):
+        step(i, 2.20)
+    poses = [m.pose.position.x for m in mapper.pose_publishers["wrist"].values]
+    assert max(poses) == pytest.approx(12.76 - cut)
+    assert np.min(np.diff(poses)) >= -.005001
+    assert poses[-1] == pytest.approx(12.76 - cut - recovery, abs=1e-5)
+    assert not wrist.motion.excess
 
 
 def test_sdk_translation_revision_reopens_static_wrist_for_a_fresh_exposure(mapper):
@@ -515,6 +616,48 @@ def test_stationary_wrist_holds_its_map_transform_and_uses_its_vio(mapper):
     assert mapper.pose_publishers["head"].values[-1].pose.position.x > .001
     assert mapper.pose_publishers["wrist"].values[-1].pose.position.x == pytest.approx(12.002)
     assert wrist.fusion.raw[0, 3] == pytest.approx(10.)
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_first_match_survives_motion_but_not_an_odometry_revision(mapper, revision):
+    mapper.invalidate_camera("wrist")
+    mapper.on_tracking("wrist", "TRACKING_STATIC")
+    advance(mapper, wrist_x=2.)
+    publish_frame(mapper)
+    wrist = mapper.cameras["wrist"]
+    exposure = mapper.now
+    publish_frame(mapper, wrist_x=5. if revision else 2.)
+    mapper.on_tracking("wrist", "TRACKING")
+    publish_frame(mapper, wrist_x=5.02 if revision else 2.02)
+    assert wrist_match(mapper, 10., stamp=exposure) is not revision
+    if revision:
+        assert wrist.correction is None and wrist.resume_after_ns > exposure
+    else:
+        assert wrist.reference_anchors[-1][1]["source_ns"] == exposure
+        assert wrist.reference_anchors[-1][1]["position_m"][0] == pytest.approx(12.)
+        publish_frame(mapper, wrist_x=2.03)
+        assert mapper.pose_publishers["wrist"].values[-1].pose.position.x == pytest.approx(12.03)
+
+
+def test_delayed_anchor_only_retires_stereo_windows_before_its_exposure(mapper):
+    mapper.invalidate_camera("wrist")
+    mapper.on_tracking("wrist", "TRACKING")
+    advance(mapper, wrist_x=2.)
+    wrist = mapper.cameras["wrist"]
+    wrist.motion = WristMotion()
+    exposure = mapper.now
+    for _ in range(6):
+        publish_frame(mapper)
+    velocity = np.array([1., 0., 0.])
+    old = Drift(exposure - 200_000_000, exposure + 50_000_000, velocity, .01, 42)
+    fresh = Drift(exposure + 50_000_000, exposure + 300_000_000, velocity, .01, 42)
+    wrist.motion.record_excess(old)
+    wrist.motion.record_excess(fresh)
+    assert wrist_match(mapper, 10., stamp=exposure)
+    assert list(wrist.motion.excess) == [fresh]
+    wrist.motion.excess.clear()
+    wrist.motion.record_excess(old)
+    assert not wrist.motion.excess
 
 
 def test_short_wrist_movement_reacquires_before_returning_to_hold(mapper):

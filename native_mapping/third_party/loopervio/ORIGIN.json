@@ -30,7 +30,9 @@
     "Keep verified query seeds, extend at five pixels, reassociate at three pixels and preserve the initial fit if the second pass loses more than forty percent of its inliers. Estimate pose uncertainty from the projection Jacobian.",
     "Predict candidate costs and give the first successful candidate a second reference. Allow a separate verification budget after a solution exists.",
     "Track accepted 3D landmarks in a new exposure with motion-compensated image patches and bidirectional checks before a fresh geometric pose fit.",
-    "Verify two VIO wrist solutions with reciprocal projection on the other inlier set when position differences are within bounded depth uncertainty."
+    "Verify two VIO wrist solutions with reciprocal projection on the other inlier set when position differences are within bounded depth uncertainty.",
+    "Isolate PnP sampling per wrist solve and require a minimum sampling budget before adaptive stopping. Preserve the head loop estimator.",
+    "Permit one more live reference on a VIO wrist's first unanchored search when the first reference has twice the required support."
   ],
   "pruned_uncompiled_sources": [
     "config/vio_config.cc",
@@ -152,8 +154,8 @@
     "vio/map/key_frame.h": "6b284dae3583ae75b0de5c4c34b6049c91407058238e3502099ab6556b0c2268",
     "vio/map/local_mapping.cc": "18ac3793446651f68e22bd7d1604479bb5cb49ad110ca843b1edae64b95e26a0",
     "vio/map/local_mapping.h": "22b1168ff7d1c995494a3d805041ca83d71bf6b838d2d6833654fb2129610e98",
-    "vio/map/loop_closure.cc": "0beb2b28820524e4bfcffe0f544e831e7e972795f10dbd71409f86656f06fdb5",
-    "vio/map/loop_closure.h": "0b521df07eb5e21f398a27440e90f634e793659f32df0271e31a8e920b18d549",
+    "vio/map/loop_closure.cc": "c36cdca030083d6276497f17bf2d626a56ff5f177ea500433535f80b26de7d8b",
+    "vio/map/loop_closure.h": "1bbe6900c54eaba7a6b0ed836a025667d6503ee33bdc5c5987fbe346e39e7533",
     "vio/map/map.cc": "0530a4fd96b62ba23606bfd2d99b95b57a8ffb43de83086114c0d8056e38667d",
     "vio/map/map.h": "4e9f33543e0a24ec66a677b77e41840f2aeb1226ca15a3863faffb87368ca350",
     "vio/map/map_point.cc": "de8c87c667ce384226cee419c293459b8b74e79c21b4b5aa0950df7cbd3be52b",

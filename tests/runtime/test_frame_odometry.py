@@ -84,6 +84,20 @@ def test_stereo_check_cannot_cross_a_revision_or_input_reset():
     assert stream.drift is None
 
 
+def test_historical_check_cannot_change_the_current_gesture():
+    _, stream = trace(np.arange(20) / 30.)
+    velocity = np.array([1., 0., 0.])
+    past = Drift(0, pose(10, 0.).stamp_ns, velocity, .01, 55)
+    assert stream.check_drift(past)
+    assert stream.drift is None
+    assert stream.update(pose(20, 20. / 30)).translation[0] == pytest.approx(20. / 30)
+    stream.update(pose(21, 5.))
+    crossing = Drift(past.end_ns, stream.last.stamp_ns, velocity, .01, 55)
+    assert not stream.check_drift(crossing)
+    assert stream.check_drift(past) and stream.drift is None
+    assert not stream.check_drift(Drift(0, stream.last.stamp_ns - 800_000_001, velocity, .01, 55))
+
+
 def test_adjacent_outliers_never_reuse_a_synthetic_step():
     output, stream = trace([0., .02, .04, 4., -3., 2., .08, .09, .10])
     assert output[3] == pytest.approx(.06)

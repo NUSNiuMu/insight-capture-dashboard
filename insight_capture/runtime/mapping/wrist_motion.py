@@ -81,14 +81,83 @@ class WristMotion:
         self.info = None
         self.sync = StereoPairSynchronizer(tolerance_ns=2_000_000, queue_size=3)
         self.pairs = deque(maxlen=4)
-        self.raw = PoseBuffer(max_samples=32)
+        self.raw = PoseBuffer(max_samples=180)
+        self.excess = deque(maxlen=16)
         self.previous = self.calibration = None
+        self.cutoff_ns = self.last_images = None
 
     def clear(self):
         self.sync.clear()
         self.pairs.clear()
         self.raw.clear()
+        self.excess.clear()
+        self.cutoff_ns = self.last_images = None
         self.previous = None
+
+    def discard_before(self, stamp_ns):
+        # A slow map query can finish after several newer stereo checks.
+        # Only its exposure separates accounted and unaccounted motion.
+        if self.cutoff_ns is not None and stamp_ns <= self.cutoff_ns:
+            return
+        self.cutoff_ns = stamp_ns
+        while self.excess and self.excess[0].start_ns < stamp_ns:
+            self.excess.popleft()
+
+    def record_excess(self, drift):
+        # Ignore work that finished after its anchor or rollback.
+        if self.cutoff_ns is not None and drift.start_ns < self.cutoff_ns:
+            return
+        if self.excess:
+            last = self.excess[-1]
+            if drift.start_ns < last.end_ns:
+                return
+            if drift.start_ns - last.end_ns > 350_000_000:
+                self.excess.clear()
+        self.excess.append(drift)
+
+    def recovery(self, previous, raw, current, buffer, anchor_ns):
+        """Recover only the part of a corroborated SDK rollback still in odometry."""
+        if previous is None or anchor_ns is None:
+            return None
+        before = self.raw.lookup(previous.stamp_ns)
+        if before is None:
+            return None
+        # Subtract the step already emitted by the continuity filter. Its
+        # remainder must point back along the visually disputed motion.
+        rollback = (raw.translation - before.translation) - (current.translation - previous.translation)
+        distance = np.linalg.norm(rollback)
+        if distance < .25:
+            return None
+        checks = tuple(self.excess)
+        self.discard_before(raw.stamp_ns)
+        if len(checks) < 2:
+            return None
+        start = checks[0].start_ns
+        if (anchor_ns > start or raw.stamp_ns - checks[-1].end_ns > 800_000_000
+                or raw.stamp_ns - previous.stamp_ns > 60_000_000):
+            return None
+        origin = self.raw.lookup(start)
+        aligned = buffer.lookup(start)
+        if origin is None or aligned is None:
+            return None
+        axis = -rollback / distance
+        travel = before.translation - origin.translation
+        forward = travel @ axis
+        if forward < distance or forward < .9 * np.linalg.norm(travel):
+            return None
+        supported = 0.
+        for check in checks:
+            projected = check.velocity @ axis
+            if projected < .9 * np.linalg.norm(check.velocity):
+                return None
+            supported += projected * (1. - check.ratio) * (check.end_ns - check.start_ns) / 1e9
+        if supported < .5 * forward:
+            return None
+        # Prior attenuation and earlier rejected steps are already reflected
+        # in the difference between raw and continuous travel. Never pay twice.
+        retained = (previous.translation - aligned.translation) @ axis
+        remaining = min(supported, distance - max(0., forward - retained))
+        return -axis * remaining if remaining > .05 else None
 
     def push(self, eye, stamp, image):
         pair = (self.sync.push_left if eye == 0 else self.sync.push_right)(stamp, image)
@@ -143,14 +212,22 @@ class WristMotion:
                 maps.append(cv2.fisheye.initUndistortRectifyMap(
                     k, np.asarray(info.d), rotation, self.k, size, cv2.CV_16SC2))
             self.maps, self.calibration = maps, key
+            self.last_images = None
         images = []
+        cached = self.last_images
         for pair in (a, b):
+            # Adjacent windows share one exposure. Reuse only that exact
+            # pair with this calibration, before applying the current mask.
+            if cached is not None and pair is cached[0]:
+                images.extend(cached[1])
+                continue
             for m, info, maps in zip((pair.left, pair.right), infos, self.maps):
                 im = cv2.imdecode(np.frombuffer(m.data, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_2)
                 if im is None or im.shape != (info.height // 2, info.width // 2):
                     return None
-                view = cv2.remap(im, *maps, cv2.INTER_LINEAR)
-                images.append(view[:int(view.shape[0] * (1. - mask))])
+                images.append(cv2.remap(im, *maps, cv2.INTER_LINEAR))
+        self.last_images = b, images[-2:]
+        images = [v[:int(v.shape[0] * (1. - mask))] for v in images]
         # Compare the same physical IMU origin at both exposures.
         # This pair was rectified to the physical left eye, independently of
         # the pitched virtual image used for matching against the head.

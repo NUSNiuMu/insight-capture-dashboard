@@ -50,6 +50,7 @@ class LoopClosure : public vio::VioThread {
     unsigned budget_ms = 0;
     unsigned verification_budget_ms = 0;
     bool verify_reprojection = false;
+    bool initial_wrist = false;
     size_t attempts = 0;
     size_t best_support = 0;
     size_t next_offset = 0;

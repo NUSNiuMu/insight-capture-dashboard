@@ -20,6 +20,21 @@ Json Matrix(const dm::math::Rigid3d& pose) {
   for(int r=0;r<4;r++) { Json row=Json::array(); for(int c=0;c<4;c++) row.push_back(value(r,c)); result.push_back(row); }
   return result;
 }
+
+std::vector<MapPoint*> MatchDescriptors(KeyFrame* query, KeyFrame* reference) {
+  // Both keyframes already carry float SuperPoint descriptors. Use the
+  // existing L2 matcher, then keep one usable landmark per image feature.
+  ORBMatcher matcher(110, 180, .92);
+  std::vector<MapPoint*> points;
+  matcher.SearchByBfForLoop(query, reference, &points);
+  std::set<FeatureId> used;
+  for (auto& point : points) {
+    if (point && (!point->UsableForLocalization() || !used.insert(point->point_id()).second))
+      point = nullptr;
+  }
+  if (used.size() < 14) std::fill(points.begin(), points.end(), nullptr);
+  return points;
+}
 }
 Json Engine::Initialize(const Json& config) {
   queries_.clear();
@@ -143,6 +158,7 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
   search.verify_reprojection=request.value("verify_reprojection",false);
   const auto stamp = frame->timestamp;
   auto previous = queries_.find(camera_id);
+  search.initial_wrist = search.verify_reprojection && previous == queries_.end();
   std::optional<dm::math::Rigid3d> pose;
   // Only an accepted observation can seed another query. Limit both the
   // single-frame gap and the age of the independent head reference.
@@ -155,6 +171,7 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
                                     request.value("gripper_mask_height_ratio", 0.));
   }
   const bool tracked = bool(query);
+  LoopClosure::ReferenceSearch descriptors;
   if (tracked) {
     pose = query->pose();
   } else {
@@ -163,13 +180,34 @@ Json Engine::Localize(const Json& request, const std::vector<cv::Mat>& arrays) {
     frame->feature_pixels={{camera_id,arrays[1]}};
     frame->feature_descriptors={{camera_id,arrays[2]}};
     query=std::make_unique<KeyFrame>(frame, std::numeric_limits<FrameId>::max(), cv::Mat());
-    pose = loops_->Localize(query.get(), [&](KeyFrame* reference) {
-      return MatchReference(query.get(), reference);
-    }, search);
+    if (request.value("descriptor_precheck", false) && search.verify_reprojection &&
+        query->FeatureSize(camera_id) >= 20) {
+      // Target a quarter of the search interval for inexpensive
+      // candidates. A failed precheck must not advance SuperGlue's cursor.
+      descriptors.verify_reprojection = true;
+      descriptors.budget_ms = search.budget_ms ? std::max(1u, search.budget_ms / 4) : 0;
+      pose = loops_->Localize(query.get(), [&](KeyFrame* reference) {
+        return MatchDescriptors(query.get(), reference);
+      }, descriptors);
+      if (pose) {
+        const auto evidence = loops_->evidence();
+        if (evidence.verified_references < 2 || evidence.inliers < 20 ||
+            !(evidence.rms_px <= 2. && evidence.translation_sigma_m <= .01))
+          pose.reset();
+      }
+    }
+    if (!pose) {
+      pose = loops_->Localize(query.get(), [&](KeyFrame* reference) {
+        return MatchReference(query.get(), reference);
+      }, search);
+    }
   }
+  const bool direct_descriptors = pose && descriptors.attempts && !search.attempts;
   Json result={{"localized",pose.has_value()},{"map_revision",map_revision_},
                {"match_method",tracked ? "landmark_tracking" : "reference"},
-               {"reference_attempts",search.attempts},{"best_support",search.best_support},
+               {"direct_descriptors",direct_descriptors},{"descriptor_attempts",descriptors.attempts},
+               {"reference_attempts",search.attempts + descriptors.attempts},
+               {"best_support",direct_descriptors ? descriptors.best_support : search.best_support},
                {"next_reference",search.next_offset}};
   if(!pose) {
     result["reason"]="no_geometric_match";

@@ -27,6 +27,7 @@ class Correspondences:
         self.repeat = False
         self.miss_on = 0
         self.split = False
+        self.scramble = 0
 
     def match(self, left, right):
         if self.miss_on:
@@ -47,6 +48,9 @@ class Correspondences:
             n = len(query)
         if self.repeat:
             refs = refs[np.arange(n) % 8]
+        if self.scramble:
+            self.scramble -= 1
+            refs = np.roll(refs, 13, axis=0)
         return (query, refs, np.zeros((n, 256), np.float32),
                 np.ones(n, np.float32), n, n)
 
@@ -143,6 +147,63 @@ def main():
                 assert miss["next_reference"] == offset + 1, miss
                 assert miss["match_failure"] == "insufficient_correspondences"
             assert len(set(matcher.calls)) == 2
+            probe = dict(camera_id=2, tracking_epoch=0, odom_from_imu=pose.tolist(), images=[image],
+                         descriptor_precheck=True, verify_reprojection=True)
+            calls = len(matcher.calls)
+            clear = client.request("localize", stamp_ns=7_010_000_000, **probe,
+                                   arrays=[pixels(pose, 2), descriptors])
+            assert clear["localized"] and clear["verified_relocalization"] and clear["direct_descriptors"], clear
+            assert clear["descriptor_attempts"] == clear["reference_attempts"] >= 2
+            assert len(matcher.calls) == calls
+            np.testing.assert_allclose(clear["map_from_imu"], pose, atol=1e-4)
+            # Ambiguous descriptors cannot produce distinct landmarks. The
+            # expensive fallback still advances from its own starting rank.
+            flat = np.broadcast_to(descriptors[0], descriptors.shape).copy()
+            weak = client.request("localize", stamp_ns=7_020_000_000, **probe,
+                                  arrays=[pixels(pose, 2), flat], search_budget_ms=1, reference_offset=1)
+            assert not weak["localized"] and not weak["direct_descriptors"], weak
+            assert weak["descriptor_attempts"] > 0 and weak["next_reference"] == 2
+            assert len(matcher.calls) == calls + 1
+            # A visual-only request must use the learned matcher even when
+            # the descriptors would give a good pose.
+            mono = client.request("localize", stamp_ns=7_030_000_000,
+                                  **dict(probe, verify_reprojection=False),
+                                  arrays=[pixels(pose, 2), descriptors], search_budget_ms=1)
+            assert not mono["localized"] and not mono["descriptor_attempts"], mono
+            # A promising first view can disappear before the next exposure.
+            # A VIO wrist without an anchor gets one more rank. A successful
+            # rank still has its normal independent verification opportunity.
+            matcher.query = pixels(pose, 2)
+            for i, (vio, bad, attempts, found) in enumerate((
+                    (True, 1, 3, True), (True, 2, 2, False), (False, 1, 1, False))):
+                matcher.scramble = bad
+                initial = client.request("localize", stamp_ns=7_040_000_000+i,
+                                         **dict(probe, verify_reprojection=vio, descriptor_precheck=False),
+                                         arrays=[matcher.query, descriptors], search_budget_ms=1)
+                assert initial["reference_attempts"] == attempts and initial["best_support"] >= 20, initial
+                assert initial["localized"] == found, initial
+                if found:
+                    assert initial["verified_relocalization"], initial
+                    np.testing.assert_allclose(initial["map_from_imu"], pose, atol=1e-4)
+                else:
+                    assert initial["next_reference"] == attempts, initial
+            # Identical noisy inputs must be invariant to PnP draws made by
+            # the other wrist. Retain outliers to exercise robust sampling.
+            noisy = pixels(pose, 2)[:52].copy()
+            noisy += np.random.default_rng(34).normal(0., 1.1, noisy.shape).astype(np.float32)
+            noisy[::5, 0] += 17.
+            solutions = []
+            for camera_id in (2, 3, 2, 2):
+                matcher.query = noisy
+                sample = client.request("localize", stamp_ns=7_040_000_000,
+                                        **dict(probe, camera_id=camera_id),
+                                        arrays=[noisy, -descriptors[:len(noisy)]])
+                assert sample["localized"] and not sample["direct_descriptors"], sample
+                assert sample["descriptor_attempts"] and sample["inliers"] >= 20
+                if camera_id == 2:
+                    solutions.append(sample["map_from_imu"])
+            for solution in solutions[1:]:
+                np.testing.assert_allclose(solution, solutions[0], rtol=0., atol=1e-8)
             # Learned correspondences survive a change of camera appearance
             # even if a fresh L2 search cannot associate the wrist descriptors.
             matcher.query = pixels(pose, 2)
@@ -222,6 +283,15 @@ def main():
                 accepted = client.request("accept", camera_id=camera,
                                           stamp_ns=8_000_000_000, tracking_epoch=0)
                 assert accepted["accepted"]
+            # An already anchored wrist still yields after a failed first
+            # reference, even when many image features correspond.
+            matcher.scramble = 1
+            anchored = client.request("localize", stamp_ns=8_010_000_000, tracking_epoch=0,
+                                      camera_id=3, odom_from_imu=odom.tolist(), images=[texture],
+                                      verify_reprojection=True, search_budget_ms=1,
+                                      arrays=[matcher.query, descriptors])
+            assert not anchored["localized"] and anchored["reference_attempts"] == 1, anchored
+            assert anchored["best_support"] >= 20 and anchored["next_reference"] == 1, anchored
             # A fresh wrist image can reobserve accepted 3D landmarks even
             # if no cross-camera reference is available. Deliberately bias
             # the VIO prediction to check that pixels determine the result.

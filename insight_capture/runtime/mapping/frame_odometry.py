@@ -32,11 +32,18 @@ class FrameOdometry:
         self.imu.clear()
 
     def check_drift(self, drift):
-        # A delayed check cannot span an SDK revision or affect a new timeline.
-        if (drift is not None and self.last is not None
-                and (self.last_revision_ns is None or drift.start_ns >= self.last_revision_ns)
-                and 0 <= self.last.stamp_ns - drift.end_ns <= 200_000_000):
+        """Keep recent historical evidence. Only a fresh check can affect velocity."""
+        if drift is None or self.last is None:
+            return False
+        age = self.last.stamp_ns - drift.end_ns
+        if not 0 <= age <= 800_000_000:
+            return False
+        revision = self.last_revision_ns
+        if revision is not None and drift.start_ns < revision <= drift.end_ns:
+            return False
+        if age <= 200_000_000 and (revision is None or drift.start_ns >= revision):
             self.drift = drift
+        return True
 
     def _limit_drift(self, stamp, measured, dt):
         # Only attenuate continuation of the *observed* excess velocity.

@@ -68,3 +68,80 @@ def test_clock_rebase_neither_discards_nor_teleports_pending_correction():
     after = fusion.output(native, 33_333_333)
     assert after[0, 3] - before[0, 3] == pytest.approx(.005)
     assert fusion.diagnostics["injection_remaining_mm"] == pytest.approx(290.)
+
+
+def test_quiet_vio_noise_cannot_accumulate_into_a_new_viewpoint():
+    f = PoseCorrectionFilter()
+    origin, native, outlier = np.eye(4), np.eye(4), np.eye(4)
+    assert f.observe(origin, native, 0, 0, wrist=True)
+    for i in range(1, 301):
+        native[0, 3] = .0001 if i % 2 else -.0001
+        stamp = i * 1_000_000_000 // 30
+        f.output(native, stamp)
+    # 60 mm integrated noise, but the camera never left its original view.
+    outlier[1, 3] = .064
+    assert not f.observe(outlier, native, stamp, stamp, wrist=True, verified=True)
+    assert f.diagnostics["innovation_chi2"] > 16
+    np.testing.assert_allclose(f.posterior, origin)
+    assert f.source_ns == 0
+
+
+def test_slow_native_motion_passes_through_without_unlocking_an_isolated_jump():
+    f = PoseCorrectionFilter()
+    origin, native, outlier = np.eye(4), np.eye(4), np.eye(4)
+    assert f.observe(origin, native, 0, 0, wrist=True)
+    for step in range(1, 91):
+        native[0, 3] = .015 * step / 90
+        emitted = f.output(native, step * 10**9 // 30)
+        np.testing.assert_allclose(emitted @ native, native, atol=1e-12)
+    outlier[0, 3] = .065
+    assert not f.observe(outlier, native, 3_000_000_000, 3_000_000_000, wrist=True, verified=True)
+    assert f.diagnostics["mode"] == "awaiting_confirmation"
+    np.testing.assert_allclose(f.posterior, origin)
+
+
+@pytest.mark.parametrize("movement", ["translation", "rotation"])
+def test_real_excursion_then_return_restores_full_correction(movement):
+    f = PoseCorrectionFilter()
+    origin, native, trusted = np.eye(4), np.eye(4), np.eye(4)
+    assert f.observe(origin, origin, 0, 0, wrist=True)
+    if movement == "translation":
+        native[1, 3] = .02
+    else:
+        native[:3, :3] = Rotation.from_euler("x", 2., degrees=True).as_matrix()
+    np.testing.assert_allclose(f.output(native, 33_333_333) @ native, native, atol=1e-12)
+    trusted[2, 3] = .08
+    assert f.observe(trusted, origin, 66_666_667, 66_666_667, wrist=True, verified=True)
+    np.testing.assert_allclose(f.posterior, trusted)
+
+
+def test_refit_of_first_frame_cannot_displace_a_quiet_wrist():
+    f = PoseCorrectionFilter()
+    origin, refit = np.eye(4), np.eye(4)
+    assert f.observe(origin, origin, 0, 0, wrist=True)
+    refit[0, 3] = .02
+    assert f.revise(refit, origin, 33_333_333, 0)
+    assert 0. < f.posterior[0, 3] < .0003
+    once = f.posterior.copy()
+    assert f.revise(refit, origin, 66_666_667, 0)
+    np.testing.assert_allclose(f.posterior, once)
+
+
+@pytest.mark.parametrize("change", ["expired", "orientation", "position"])
+def test_jump_requires_a_consistent_fresh_exposure(change):
+    f = PoseCorrectionFilter()
+    origin, target = np.eye(4), np.eye(4)
+    assert f.observe(origin, origin, 0, 0, wrist=True)
+    target[0, 3] = .071
+    assert not f.observe(target, origin, 100_000_000, 100_000_000, wrist=True, verified=True)
+    if change == "orientation":
+        target[:3, :3] = Rotation.from_euler("y", 2., degrees=True).as_matrix()
+    if change == "position":
+        target[0, 3] -= .015
+    stamp = 4_300_000_000 if change == "expired" else 400_000_000
+    for t in range(200_000_000, stamp, 100_000_000):
+        f.output(origin, t)
+    assert not f.observe(target, origin, stamp, stamp, wrist=True, verified=True)
+    np.testing.assert_allclose(f.posterior, origin)
+    assert f.observe(target, origin, stamp + 1, stamp + 1, wrist=True, verified=True)
+    np.testing.assert_allclose(f.posterior, target)

@@ -51,6 +51,10 @@ def test_snapshot_never_displays_old_wrist_match_as_current():
     assert stage(tracking_mode="vio_only", confirmed=True) == "vio_only"
     assert stage(tracking_status="TRACKING_STATIC", holding_map_correction=True) == "static_hold"
     assert stage(holding_map_correction=True, waiting_for_fresh_match=True) == "reacquiring"
+    assert stage(fusion={"mode": "awaiting_confirmation"}, geometric_match=True,
+                 confirmed=False) == "awaiting_relocalization"
+    assert stage(fusion={"mode": "map_revision"}, reason="awaiting_confirmation",
+                 geometric_match=True, confirmed=False) == "awaiting_relocalization"
     assert stage(fusion={"correcting": True}) == "correcting"
     assert stage(fusion={"mode": "awaiting_relocalization"}, geometric_match=True,
                  confirmed=False, waiting_for_fresh_match=True) == "awaiting_relocalization"

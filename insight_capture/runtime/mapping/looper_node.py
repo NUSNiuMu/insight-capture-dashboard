@@ -56,6 +56,7 @@ FISHEYE_VIEW_PITCH_DEG = 25.
 STATIC_RECHECK_NS = 3_000_000_000
 MONO_MAX_AGE_SEC = 1.
 MATCH_DETAILS = ("matches", "inliers", "grid_cells", "reprojection_rms_px",
+                 "direct_descriptors", "descriptor_attempts",
                  "gripper_mask_height_ratio", "reference_attempts", "best_support",
                  "next_reference", "match_failure", "match_method", "geometry_failure", "pnp_inliers",
                  "translation_sigma_m", "rotation_sigma_rad", "query_roll_deg", "mutual_reprojection")
@@ -146,6 +147,7 @@ class CameraState:
         self.last_reference = 0.
 
     def clear_motion_check(self):
+        self.fusion.break_continuity()
         if self.motion is not None:
             self.motion.clear()
             self.odometry.drift = None
@@ -186,6 +188,7 @@ class CameraState:
                 and self.resume_after_ns is None)
 
     def wait_for_new_match(self):
+        self.fusion.break_continuity()
         self.resume_after_ns = self.latest_source_ns
         self.track_until_ns = 0
         self.next_image = 0
@@ -583,14 +586,18 @@ class LooperNode(Node):
                      and tracking != state.tracking
                      and (state.last_raw_received_ns or state.latest_source_ns
                           or state.correction is not None))
+            # Only an existing alignment needs a fresh exposure on resume.
+            # A first match can use its own exposure's continuous VIO even
+            # if the hand moved while the solver was running. A revision's
+            # separate resume_after_ns barrier must still be respected.
             if (name != self.head and tracking == "TRACKING" and state.tracking != tracking
+                    and state.correction is not None
                     and (state.tracking == "TRACKING_STATIC" or state.stationary_correction is not None)):
                 state.wait_for_new_match()
                 head_correction = self.cameras[self.head].correction
                 # A brief static SDK report must not freeze a partially
                 # injected relocalization or replace its target on resume.
-                if (state.stationary_correction is None and state.correction is not None
-                        and head_correction is not None and state.fusion.settled):
+                if state.stationary_correction is None and head_correction is not None and state.fusion.settled:
                     state.stationary_correction = head_correction @ state.correction
             state.tracking = tracking
         if reset:
@@ -675,6 +682,7 @@ class LooperNode(Node):
         with self.lock:
             state = self.cameras[name]
             raw = sample
+            previous = state.odometry.last
             sample = state.odometry.update(raw)
             if sample is None:
                 return
@@ -696,6 +704,11 @@ class LooperNode(Node):
                 # The SDK can revise its origin even while reporting STATIC.
                 # Keep VIO output, but require a post-revision image to re-anchor.
                 state.wait_for_new_match()
+                if state.motion is not None and state.fusion.valid:
+                    delta = state.motion.recovery(previous, raw, sample, state.buffer, state.fusion.source_ns)
+                    if delta is not None and self.resume_correction(state):
+                        state.stationary_correction = None
+                        state.fusion.recover_translation(delta)
                 state.diagnostics = {"state": "predicting" if state.correction is not None else "searching",
                                      "reason": "odometry_revision", "geometric_match": False, "confirmed": False}
 
@@ -843,6 +856,16 @@ class LooperNode(Node):
                               encoding="mono8", step=data.shape[1], data=data.tobytes())
             self.reference_image.publish(reference)
 
+    def resume_correction(self, state):
+        if state.stationary_correction is not None:
+            # Start smoothing from the transform actually being published.
+            head_correction = self.cameras[self.head].correction
+            if head_correction is None:
+                return False
+            seed = np.linalg.solve(head_correction, state.stationary_correction)
+            state.fusion.emitted = state.fusion.posterior = seed
+        return True
+
     def update_correction(self, state, correction, source_ns, method):
         pose = state.buffer.lookup(state.latest_source_ns)
         if pose is None:
@@ -852,13 +875,8 @@ class LooperNode(Node):
         native = matrix_from_pose(pose) @ state.center
         if state is not self.cameras[self.head]:
             correction = np.linalg.solve(self.head_raw_correction, correction)
-            if state.stationary_correction is not None:
-                # Start smoothing from the map transform that is actually being published.
-                head_correction = self.cameras[self.head].correction
-                if head_correction is None:
-                    return False
-                seed = np.linalg.solve(head_correction, state.stationary_correction)
-                state.fusion.emitted = state.fusion.posterior = seed
+            if not self.resume_correction(state):
+                return False
         accepted = method(correction, native, state.latest_source_ns + state.clock.offset_ns, source_ns)
         state.correction = state.fusion.emitted if state.fusion.valid else None
         return accepted
@@ -928,13 +946,15 @@ class LooperNode(Node):
                 confirmed = (result["localized"] and self.update_correction(
                     state, correction, item.stamp_ns,
                     partial(state.fusion.observe, verified=result["verified_relocalization"],
-                            holding=holding,
+                            holding=holding, wrist=True,
                             translation_sigma_m=result.get("translation_sigma_m", 0.),
                             rotation_sigma_rad=result.get("rotation_sigma_rad", 0.))))
                 now = time.monotonic()
                 method = result.get("match_method", "reference") if confirmed else None
                 state.match_results.append((now, method))
                 if confirmed:
+                    if state.motion is not None:
+                        state.motion.discard_before(item.stamp_ns)
                     if not holding:
                         state.stationary_correction = None
                     state.resume_after_ns = None
@@ -947,6 +967,10 @@ class LooperNode(Node):
                 reason = result.get("reason")
                 if result["localized"] and not confirmed:
                     reason = state.fusion.diagnostics["mode"]
+                    if reason == "awaiting_confirmation":
+                        # Resolve a disputed jump with a fresh reference,
+                        # not another track of the same landmarks.
+                        state.track_until_ns = 0
                 state.diagnostics = {"state": "tracking" if state.correction is not None else "searching",
                                      "geometric_match": result["localized"], "confirmed": bool(confirmed),
                                      "reason": reason,
@@ -1029,8 +1053,8 @@ class LooperNode(Node):
             self.events.changed("wrist_stereo", item.view, "unavailable", str(exc), level="warning")
             return
         with self.lock:
-            if self.current_input(item):
-                state.odometry.check_drift(drift)
+            if self.current_input(item) and state.odometry.check_drift(drift):
+                state.motion.record_excess(drift)
 
     def prepare_mono(self, item, state):
         with self.lock:
@@ -1136,7 +1160,7 @@ class LooperNode(Node):
                 arrays = query_arrays(features.keypoints, features.descriptors, image.shape[0],
                                       item.mask_ratio, source_from_query=inverse, width=image.shape[1])
                 metadata.update(images=[image], odom_from_imu=query_odom.tolist())
-                result = self.request(item, "localize", arrays=arrays, **metadata)
+                result = self.request(item, "localize", arrays=arrays, descriptor_precheck=True, **metadata)
                 if result is not None:
                     result["query_roll_deg"] = roll
                 self.events.changed("inference", item.view, "available")

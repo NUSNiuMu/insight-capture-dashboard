@@ -2,6 +2,8 @@
 #include "vio/map/loop_closure.h"
 #include <chrono>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <vector>
 #include <Eigen/Eigenvalues>
 #include "math/pnp.h"
@@ -311,7 +313,11 @@ std::optional<dm::math::Rigid3d> LoopClosure::Localize(
     // Avoid launching another expensive inference just before the live
     // slot expires. A first solution still gets a second reference on this
     // exposure. Offline queries have no budget and retain all five ranks.
-    if (i && search.budget_ms && i != verify_at) {
+    // Before the first anchor, changing exposures can lose a brief overlap.
+    // Reserve just one more rank if the first reference had ample matches
+    // but none survived pose verification. All geometry checks remain in force.
+    const bool retry = i == 1 && search.initial_wrist && search.best_support >= 2 * kLocalizationMinInliers;
+    if (i && search.budget_ms && i != verify_at && !retry) {
       const auto elapsed = std::chrono::steady_clock::now() - started;
       // A visual-only wrist cannot use a single reference. After the first
       // solution it can spend the remaining lifetime of this exposure.
@@ -397,12 +403,36 @@ std::optional<dm::math::Rigid3d> LoopClosure::SolveLoopPose(KeyFrame* query_kf,
   return EstimatePose(query_kf, matched_mpts, min_inlier);
 }
 
+namespace {
+// Each PnP problem owns its sequence. Searches on another wrist or a
+// failed prior query must not change which triples this image tests.
+class PoseSampler final : public Sampler {
+ public:
+  explicit PoseSampler(size_t count) : count_(count) {}
+  void Initialize(size_t total) override {
+    indices_.resize(total);
+    std::iota(indices_.begin(), indices_.end(), 0);
+  }
+  size_t MaxNumSamples() override { return std::numeric_limits<size_t>::max(); }
+  std::vector<size_t> Sample() override {
+    for (size_t i = 0; i < count_; ++i) {
+      const size_t j = std::uniform_int_distribution<size_t>(i, indices_.size() - 1)(rng_);
+      std::swap(indices_[i], indices_[j]);
+    }
+    return {indices_.begin(), indices_.begin() + count_};
+  }
+ private:
+  const size_t count_;
+  std::vector<size_t> indices_;
+  std::mt19937 rng_;
+};
+}  // namespace
+
 std::optional<dm::math::Rigid3d> LoopClosure::EstimatePose(KeyFrame* query_kf,
     std::vector<MapPoint*>& matched_mpts, size_t min_inlier) {
   // Solve against the same correspondences that will be geometrically refined.
   std::vector<Eigen::Vector3d> pt3ds;
   std::vector<Eigen::Vector2d> pt2ds;
-  std::vector<cv::Point2f> kpt2ds;
   std::vector<size_t> mpt_indices;
   auto query_master_cam = query_kf->master_cam_id();
   for (size_t i = 0; i < matched_mpts.size(); i++) {
@@ -410,26 +440,31 @@ std::optional<dm::math::Rigid3d> LoopClosure::EstimatePose(KeyFrame* query_kf,
     pt3ds.push_back(matched_mpts[i]->WorldPoint3d());
     pt2ds.push_back(query_kf->key_points_undistorted(query_master_cam)[i]);
     mpt_indices.push_back(i);
-    kpt2ds.push_back(query_kf->key_points(query_master_cam)[i].pt);
   }
 
   if (pt3ds.size() < min_inlier) return std::nullopt;
   RANSACOptions options;
   options.max_error = 3.0 / KeyFrame::Intrinsic(query_kf->master_cam_id()).f();
-  LORANSAC<P3PEstimator, EPNPEstimator> ransac_pnp(options);  // EPNPEstimator is too slow
-  auto report = ransac_pnp.Estimate(pt2ds, pt3ds);
-  auto inlier_mask = report.inlier_mask;
-  auto inlier_num = std::accumulate(inlier_mask.begin(), inlier_mask.end(), 0);
-  VLOG(2) << "pnp report: " << report.success << " | " << inlier_mask.size() << " " << inlier_num;
-
-  // todo: check inliers
-  if (!report.success || inlier_num < min_inlier) return std::nullopt;
-
   Eigen::Matrix4d Tcw_mat = Eigen::Matrix4d::Identity();
-  Tcw_mat.block<3, 4>(0, 0) = report.model;
+  std::vector<char> inlier_mask;
+  auto estimate = [&](auto solver) {
+    auto report = solver.Estimate(pt2ds, pt3ds);
+    if (!report.success || report.support.num_inliers < min_inlier) return false;
+    inlier_mask = std::move(report.inlier_mask);
+    Tcw_mat.block<3, 4>(0, 0) = report.model;
+    return true;
+  };
+  if (query_master_cam >= 2) {
+    // Even an all-inlier first triple can give a weak depth estimate.
+    // Keep the existing adaptive stop after a small independent sample.
+    options.min_num_trials = 32;
+    using PoseRansac = LORANSAC<P3PEstimator, EPNPEstimator, InlierSupportMeasurer, PoseSampler>;
+    if (!estimate(PoseRansac(options))) return std::nullopt;
+  } else if (!estimate(LORANSAC<P3PEstimator, EPNPEstimator>(options))) {
+    return std::nullopt;
+  }
   dm::math::Rigid3d Tcw = dm::math::Rigid3d::FromMatrix(Tcw_mat);
-  // try to refine pose
-  for (int j = 0; j < pt3ds.size(); j++) {
+  for (size_t j = 0; j < pt3ds.size(); ++j) {
     if (!inlier_mask[j]) matched_mpts[mpt_indices[j]] = nullptr;
   }
   dm::math::Rigid3d Twi = Tcw.Inverse() * KeyFrame::Extrinsic(query_kf->master_cam_id()).Inverse();
