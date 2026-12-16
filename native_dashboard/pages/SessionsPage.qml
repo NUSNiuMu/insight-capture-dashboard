@@ -11,7 +11,7 @@ PageFrame {
     property var taskData: workspace.data.tasks || {}
     property var sessionData: workspace.data.sessions || {}
     property var selected: taskSelect.currentIndex >= 0 ? (taskData.tasks || [])[taskSelect.currentIndex] : null
-    property bool locked: !!dashboard.state.recording || !!workspace.busy.action
+    property bool locked: dashboard.captureLocked || !!workspace.busy.action
     property string editing: ""
     function edit(task) {
         editing = task ? task.task_id : "";
@@ -32,7 +32,6 @@ PageFrame {
                 Layout.fillWidth: true
                 model: page.taskData.tasks || []
                 activeTaskId: page.taskData.active_task_id || ""
-                enabled: !page.locked
             }
             Ui.Button {
                 objectName: "session-enter"
@@ -139,7 +138,7 @@ PageFrame {
                     }
                     Ui.Button {
                         text: "Play"
-                        enabled: !!modelData.bag_id && !dashboard.state.recording
+                        enabled: !!modelData.bag_id && !!shell && shell.liveIdle
                         onClicked: shell.openSpatial(modelData.bag_id)
                     }
                 }
@@ -162,7 +161,7 @@ PageFrame {
         anchors.centerIn: Overlay.overlay
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAboutToShow: expectedTaskId = page.taskData.active_task_id || ""
-        onAccepted: shell.mutate("/api/tasks/current/end", {task_id: expectedTaskId})
+        onAccepted: if (!page.locked) shell.mutate("/api/tasks/current/end", {task_id: expectedTaskId})
         Label {
             text: "Recorded data will be retained."
         }
@@ -223,7 +222,7 @@ PageFrame {
                     objectName: "task-save"
                     highlighted: true
                     text: "Save"
-                    enabled: taskId.text.trim().length > 0 && taskName.text.trim().length > 0 && instruction.text.trim().length > 0 && !workspace.busy.action
+                    enabled: taskId.text.trim().length > 0 && taskName.text.trim().length > 0 && instruction.text.trim().length > 0 && !page.locked
                     onClicked: shell.mutate(page.editing ? "/api/tasks/" + encodeURIComponent(page.editing) : "/api/tasks", {
                             "id": taskId.text.trim(),
                             "name": taskName.text.trim(),

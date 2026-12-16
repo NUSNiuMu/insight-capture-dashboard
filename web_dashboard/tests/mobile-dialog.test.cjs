@@ -49,6 +49,18 @@ async function scenario(){
 }
 function deferred(){let release;const promise=new Promise(resolve=>release=resolve);return{promise,release};}
 
+test('new task and cached choices open without waiting for the task list',async()=>{
+ for(const create of [true,false]){
+  const {v,shown}=await scenario(),read=deferred();global.fetch=()=>read.promise;
+  if(!create)v.tasks.value=[{task_id:'fixture_a',name:'Task A'}];
+  const opening=v.openTasks(create);
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(shown(),1);assert.equal(v.creating.value,create);assert.equal(v.loadingTasks.value,true);
+  }finally{read.release(response());await opening;}
+ }
+});
+
 test('a task read returning after navigation cannot open the old modal',async()=>{
  const {v,shown}=await scenario(),read=deferred();
  global.fetch=()=>read.promise;

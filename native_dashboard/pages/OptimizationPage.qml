@@ -9,7 +9,7 @@ PageFrame {
     property var inputs: workspace.data.optimizationInputs || {}
     property var status: workspace.data.optimization || {}
     property var trajectory: ({})
-    property bool running: ["running", "stopping"].indexOf(status.state) >= 0 || !!workspace.busy.action
+    property bool running: ["running", "stopping"].indexOf(status.state) >= 0 || !!workspace.busy.optimizationAction
     property string loadedRun: ""
     property string requestedRun: ""
     property string lastCompletedRun: ""
@@ -76,8 +76,8 @@ PageFrame {
                 objectName: "optimization-start"
                 text: "Run"
                 highlighted: true
-                enabled: !!bag.selector && stream.count > 0 && !workspace.busy.optimizationInputs && !page.running && !dashboard.state.recording
-                onClicked: shell.mutate("/api/optimization/start", {
+                enabled: !!bag.selector && page.inputs.bag_name === bag.selector && !!camera.currentValue && !!stream.currentValue && !workspace.busy.optimizationInputs && !page.running
+                onClicked: workspace.request("optimizationAction", "/api/optimization/start", "POST", {
                         "bag_name": bag.selector,
                         "camera_name": camera.currentValue,
                         "image_topic": stream.currentValue,
@@ -88,8 +88,8 @@ PageFrame {
                 objectName: "optimization-stop"
                 tone: "danger"
                 text: "Stop"
-                enabled: page.status.state === "running" && !workspace.busy.action
-                onClicked: shell.mutate("/api/optimization/stop")
+                enabled: page.status.state === "running" && !workspace.busy.optimizationAction
+                onClicked: workspace.request("optimizationAction", "/api/optimization/stop", "POST")
             }
             Ui.Button {
                 text: "View log"
@@ -193,6 +193,8 @@ PageFrame {
     Connections {
         target: workspace
         function onCompleted(key, success) {
+            if (key === "optimizationAction")
+                workspace.request("optimization", "/api/optimization/status");
             if (key === "trajectories") {
                 if (success && workspace.data.trajectories.run_name === page.requestedRun) {
                     page.trajectory = workspace.data.trajectories;

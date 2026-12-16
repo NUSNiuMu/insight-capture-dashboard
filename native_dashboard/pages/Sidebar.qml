@@ -214,7 +214,7 @@ Rectangle {
                 visible: !sidebar.compact
                 spacing: 4
                 Label {
-                    text: dashboard.connected ? "Connected" : "Connecting…"
+                    text: dashboard.connected ? "Pose live" : "Pose offline"
                     font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: Ui.Theme.secondary

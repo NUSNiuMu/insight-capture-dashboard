@@ -11,7 +11,10 @@ Item {
     property bool lastRecording: false
     property string lastTaskState: ""
     property string lastMergeState: ""
+    readonly property bool liveIdle: !dashboard.captureLocked && !dashboard.playback && !dashboard.playbackBusy
+    property bool recorderStopVisible: false
     signal openSpatial(string bag)
+    signal openTasks()
     property var definitions: [{
             "key": "sessions",
             "file": "SessionsPage.qml"
@@ -67,7 +70,7 @@ Item {
             get("runs", "/api/optimization/runs", force);
         }
         if (page === "recording") {
-            get("recording", "/api/recording/status", force);
+            if (force) dashboard.refreshRecording();
             get("topics", "/api/recording/topics", force);
             get("directories", "/api/recording/storage/directories", force);
         }
@@ -78,14 +81,12 @@ Item {
         var key = {
             "bags": "savedRecordings",
             "scoring": "scoring",
-            "optimization": "optimization",
-            "recording": "recording"
+            "optimization": "optimization"
         }[page];
         var path = {
             "bags": "/api/postprocessing/recordings",
             "scoring": "/api/scoring/status",
-            "optimization": "/api/optimization/status",
-            "recording": "/api/recording/status"
+            "optimization": "/api/optimization/status"
         }[page];
         if (key)
             workspace.request(key, path);
@@ -159,16 +160,15 @@ Item {
             var recording = !!dashboard.state.recording;
             var task = JSON.stringify(dashboard.state.task || {});
             var merge = dashboard.state.mergeState || "";
-            var published = merge === "done" && pages.lastMergeState !== merge;
-            if (recording !== pages.lastRecording || task !== pages.lastTaskState || published) {
-                if (recording !== pages.lastRecording)
-                    workspace.invalidate();
-                else {
-                    workspace.invalidate("tasks");
-                    workspace.invalidate("sessions");
-                    if (published) workspace.invalidate("bags");
-                }
-                if (pages.page === "sessions" || (published && pages.page === "bags"))
+            var saved = (merge === "done" || merge === "saved") && pages.lastMergeState !== merge;
+            var changedTask = task !== pages.lastTaskState;
+            if (recording !== pages.lastRecording || changedTask || saved) {
+                workspace.invalidate("tasks");
+                workspace.invalidate("sessions");
+                if (saved) workspace.invalidate("savedRecordings");
+                if ((saved && merge === "done") || (changedTask && pages.scope === "current"))
+                    workspace.invalidate("bags");
+                if (pages.page === "sessions" || ((saved || changedTask) && ["bags", "scoring", "optimization"].indexOf(pages.page) >= 0))
                     pages.refresh(false);
             }
             pages.lastRecording = recording;

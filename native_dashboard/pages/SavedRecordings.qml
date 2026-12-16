@@ -47,7 +47,7 @@ ColumnLayout {
                     objectName: "merge-" + modelData.session_id
                     text: "Retrieve and merge"
                     visible: modelData.phase === "saved" || modelData.phase === "error"
-                    enabled: !dashboard.state.recording && !panel.status.busy && !workspace.busy.action
+                    enabled: !dashboard.captureLocked && !panel.status.busy && !workspace.busy.action
                     onClicked: panel.shell.mutate("/api/postprocessing/merge", {session_id: modelData.session_id})
                 }
             }

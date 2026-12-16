@@ -15,11 +15,11 @@ ApplicationWindow {
     title: "Insight Capture"
     color: Ui.Theme.paper
     property string currentPage: "spatial"
+    readonly property bool narrow: width < 1000
     property real pageSwitchStartedAt: 0
     property real pageFirstFrameAt: 0
-    property bool taskActive: !!(dashboard.state.task || {}).active
+    property bool taskActive: !!(dashboard.state.task || {}).active && !!((dashboard.state.task || {}).task || {}).task_id
     property string captureAction: dashboard.state.captureAction || ""
-    property bool captureLocked: !!dashboard.state.recording || !!dashboard.state.recordingBusy || captureAction.length > 0
     onCurrentPageChanged: {
         pageSwitchStartedAt=Date.now();pageFirstFrameAt=0
         dashboard.setSpatialActive(currentPage==="spatial")
@@ -160,7 +160,7 @@ ApplicationWindow {
         return groups
     }
     function cameraGroupWidth(group, height) {
-        var rows=cameraGroups().reduce(function(count, item) { return Math.max(count, item.row+item.rowSpan) }, 1)
+        var rows=cameraLayout.reduce(function(count, item) { return Math.max(count, item.row+item.rowSpan) }, 1)
         var groupHeight=(height-(rows-1)*cameraDock.rowSpacing)/rows*group.rowSpan+(group.rowSpan-1)*cameraDock.rowSpacing
         var streamRows=Math.ceil(group.streams.length/group.columns)
         var imageHeight=Math.max(1, (groupHeight-(streamRows-1)*cameraDock.rowSpacing)/streamRows-cameraChromeHeight)
@@ -169,19 +169,20 @@ ApplicationWindow {
         for (var j=0; j<group.streams.length; ++j) {
             var stream=group.streams[j]
             var size=root.frameSizes[stream.name] || stream
-            widths[j%group.columns]=Math.max(widths[j%group.columns], imageHeight*(size.width || 1)/(size.height || 1))
+            widths[j%group.columns]=Math.max(140, widths[j%group.columns], imageHeight*(size.width || 1)/(size.height || 1))
         }
         return widths.reduce(function(sum, width) { return sum+width }, 0)+(group.columns-1)*cameraDock.columnSpacing
     }
     function cameraDockWidth(height) {
-        var groups=cameraGroups(), widths=[]
+        var groups=cameraLayout, widths=[]
+        if (!groups.length) return Math.min(210, spatialWorkspace.width / 3)
         for (var i=0; i<groups.length; ++i) {
             var group=groups[i]
             var width=(cameraGroupWidth(group, height)-(group.columns-1)*cameraDock.columnSpacing)/group.columns
             for (var j=0; j<group.columns; ++j) widths[group.column+j]=Math.max(widths[group.column+j] || 0, width)
         }
         var natural=widths.reduce(function(sum, width) { return sum+width }, 0)+Math.max(0,widths.length-1)*cameraDock.columnSpacing
-        return Math.min(natural, (spatialWorkspace.width-spatialWorkspace.columnSpacing)*2/3)
+        return Math.max(0, Math.min(natural, (spatialWorkspace.width-spatialWorkspace.gap)*2/3))
     }
     Shortcut { sequence: "Escape"; onActivated: root.visibility = Window.Windowed }
     Shortcut { sequence: "F11"; onActivated: root.visibility = root.visibility === Window.FullScreen ? Window.Windowed : Window.FullScreen }
@@ -201,12 +202,20 @@ ApplicationWindow {
         Rectangle {
             Layout.fillWidth: true; Layout.preferredHeight: 56; color: "transparent"
             RowLayout {
-                anchors.fill: parent; anchors.margins: 15; spacing: 18
-                Label { text: "WORKSPACE /"; font.family: Ui.Theme.monoFont; font.pixelSize: 11; font.letterSpacing: 1; color: Ui.Theme.faint }
+                anchors.fill: parent; anchors.margins: 15; spacing: root.narrow ? 9 : 18
+                Label { visible: !root.narrow; text: "WORKSPACE /"; font.family: Ui.Theme.monoFont; font.pixelSize: 11; font.letterSpacing: 1; color: Ui.Theme.faint }
                 Label { text: root.spatialActive ? "Capture" : (pageLoader.titles[root.currentPage] || ""); font.pixelSize: 14; font.weight: Font.DemiBold; color: Ui.Theme.ink }
                 Rectangle { width: 9; height: 9; radius: 5; color: dashboard.connected ? "#70ac82" : "#c27a6a" }
-                Label { text: dashboard.connected ? "Connected" : "Disconnected"; font.pixelSize: 12; color: Ui.Theme.muted }
+                Label { text: dashboard.connected ? "Pose live" : "Pose offline"; font.pixelSize: 12; color: Ui.Theme.muted }
                 Item { Layout.fillWidth: true }
+                Ui.Button {
+                    objectName: "workspace-stop"
+                    visible: !root.spatialActive && !pageLoader.recorderStopVisible && dashboard.captureLocked
+                    tone: "danger"
+                    text: root.captureAction === "starting" ? "Starting…" : root.captureAction === "stopping" ? "Stopping…" : dashboard.state.recordingBusy ? "Saving…" : "Stop recording"
+                    enabled: dashboard.canStop
+                    onClicked: dashboard.command("stop")
+                }
                 Ui.Badge { text: dashboard.playback ? "Playback" : "Live"; tone: "accent"; visible: root.spatialActive }
                 Ui.Button { objectName: "copy-diagnostics"; text: "Copy diagnostics"; onClicked: dashboard.copyDiagnostics(root.videoDiagnostics()) }
                 Ui.ComboBox { visible: root.spatialActive; model: [25,30]; currentIndex: dashboard.targetFps===30?1:0; onActivated: root.previewFps=Number(currentText); implicitWidth: 85 }
@@ -218,7 +227,14 @@ ApplicationWindow {
             Layout.fillWidth: true
             Layout.preferredHeight: 18; Layout.minimumHeight: 18; Layout.maximumHeight: 18
             BusyIndicator { running: Object.keys(workspace.busy).some(function(k){return workspace.busy[k]}); visible: running; implicitWidth: 18; implicitHeight: 18 }
-            Label { text: Object.keys(workspace.errors).map(function(k){return Ui.Texts.value(workspace.errors[k])}).join(" · ") || Ui.Texts.value(dashboard.state.captureError) || (!root.taskActive && dashboard.connected && !dashboard.playback ? "Select a task to record." : ""); textFormat: Text.PlainText; color: "#c2453d"; elide: Text.ElideRight; Layout.fillWidth: true; ToolTip.visible: errorMouse.containsMouse; ToolTip.text: text; MouseArea { id: errorMouse; anchors.fill: parent; hoverEnabled: true } }
+            Label {
+                text: Ui.Texts.value(dashboard.state.captureError)
+                    || (dashboard.state.executorFailed ? (dashboard.canStop ? "ROS interrupted. Stop and save this recording." : "ROS interrupted. Waiting for recovery.") : "")
+                    || Object.keys(workspace.errors).map(function(k){return Ui.Texts.value(workspace.errors[k])}).join(" · ")
+                textFormat: Text.PlainText; color: "#c2453d"; elide: Text.ElideRight; Layout.fillWidth: true
+                ToolTip.visible: errorMouse.containsMouse && !!text; ToolTip.text: text
+                MouseArea { id: errorMouse; anchors.fill: parent; hoverEnabled: true }
+            }
         }
         RowLayout {
             id: wristPreviewControls
@@ -226,7 +242,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             Ui.Button {
                 objectName: "preview-head"
-                text: "四路总览"
+                    text: "Overview"
                 highlighted: root.selectedWristPreview === ""
                 onClicked: root.selectedWristPreview = ""
             }
@@ -245,22 +261,20 @@ ApplicationWindow {
         WorkspacePages {
             id: pageLoader; Layout.fillWidth: true; Layout.fillHeight: true
             visible: !root.spatialActive; page: root.spatialActive ? "" : root.currentPage
+            onOpenTasks: root.currentPage = "sessions"
             onOpenSpatial: function(bag){root.currentPage="spatial";root.playPaused=false;dashboard.command("playback",bag)}
         }
-        GridLayout {
+        // Video width depends on the available height. Keep it out of the
+        // parent layout's size hints so resizing doesn't feed back into itself.
+        Item {
             visible: root.spatialActive
             id: spatialWorkspace
             Layout.fillWidth: true; Layout.fillHeight: true
-            columns: 2
-            rowSpacing: 12; columnSpacing: 12
+            readonly property real gap: 12
             GridLayout {
                 id: cameraDock
-                Layout.row: 0; Layout.column: 0
-                Layout.preferredWidth: root.wristPreviewCameras.length ? Math.min(680, spatialWorkspace.width * 0.58) : root.cameraDockWidth(spatialWorkspace.height)
-                Layout.minimumWidth: 0
-                Layout.preferredHeight: root.wristPreviewCameras.length ? 600 : -1
-                Layout.maximumHeight: root.wristPreviewCameras.length ? Number.POSITIVE_INFINITY : -1
-                Layout.fillWidth: false; Layout.fillHeight: true
+                anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                width: root.wristPreviewCameras.length ? Math.min(680, parent.width * 0.58) : root.cameraDockWidth(parent.height)
                 columns: root.cameraLayout.reduce(function(columns, group) { return Math.max(columns, group.column + group.columns) }, 1)
                 rowSpacing: 10; columnSpacing: 12
                 Repeater {
@@ -283,19 +297,28 @@ ApplicationWindow {
                                 id: cameraCard; required property var modelData
                                 property alias player: video
                                 Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; Layout.preferredHeight: 1; color: Ui.Theme.surface; radius: 12; border.color: Ui.Theme.line
-                                Label { id: cameraTitle; anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 10; text: Ui.Texts.value(cameraCard.modelData.label); width: parent.width-92; elide: Text.ElideRight; font.bold: true; color: "#514b3e" }
+                                Label {
+                                    id: cameraTitle
+                                    anchors.top: parent.top; anchors.left: parent.left; anchors.margins: 10
+                                    text: Ui.Texts.value(cameraCard.modelData.label || cameraCard.modelData.name)
+                                    width: Math.max(0, parent.width - (frameRate.visible ? frameRate.width + 26 : 20))
+                                    elide: Text.ElideRight; font.bold: true; color: "#514b3e"
+                                    ToolTip.visible: titleHover.hovered
+                                    ToolTip.text: text + " · " + frameRate.text
+                                    HoverHandler { id: titleHover }
+                                }
                                 Label {
                                     id: cameraStatus
                                     property var localization: dashboard.localization[cameraCard.modelData.device || cameraCard.modelData.name] || {}
                                     anchors.top: cameraTitle.bottom; anchors.left: parent.left; anchors.margins: 10
-                                    text: dashboard.playback ? "Playback" : "Image: " + (dashboard.cameraAvailability[cameraCard.modelData.name] === true ? "Receiving" : "No input") + (cameraCard.modelData.uq2168 ? "" : " · " + (localization.label || "Waiting for pose"))
+                                    text: dashboard.playback ? "Playback" : (parent.width < 200 ? "" : "Image: ") + (dashboard.cameraAvailability[cameraCard.modelData.name] === true ? "Receiving" : "No input") + (cameraCard.modelData.uq2168 ? "" : " · " + (localization.label || "Waiting for pose"))
                                     elide: Text.ElideRight; width: parent.width-20; font.pixelSize: 11
                                     color: dashboard.playback ? "#51778e" : (localization.color || "#84775f")
                                     ToolTip.visible: statusHover.hovered
-                                    ToolTip.text: localization.detail || text
+                                    ToolTip.text: text + (localization.detail ? "\n" + localization.detail : "")
                                     HoverHandler { id: statusHover }
                                 }
-                                Label { anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; text: video.renderedFps.toFixed(1) + " FPS"; color: "#a27723"; font.bold: true }
+                                Label { id: frameRate; visible: parent.width >= 180; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10; text: video.renderedFps.toFixed(1) + " FPS"; color: "#a27723"; font.bold: true }
                                 Rectangle {
                                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: cameraStatus.bottom; anchors.bottom: parent.bottom
                                     anchors.topMargin: 6; anchors.bottomMargin: 6; color: "#17130c"; radius: 8
@@ -328,10 +351,9 @@ ApplicationWindow {
             }
             Rectangle {
                 id: scenePanel
-                Layout.preferredWidth: 1
-                Layout.row: 0; Layout.column: 1
-                Layout.preferredHeight: -1
-                Layout.minimumWidth: 0; Layout.fillHeight: true; Layout.fillWidth: true; color: Ui.Theme.surface; radius: 12; border.color: Ui.Theme.line
+                anchors.left: cameraDock.right; anchors.leftMargin: spatialWorkspace.gap
+                anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+                color: Ui.Theme.surface; radius: 12; border.color: Ui.Theme.line
                 ColumnLayout {
                     anchors.fill: parent; spacing: 0
                     Flow {
@@ -407,7 +429,7 @@ ApplicationWindow {
                             onPositionChanged: function(mouse) { if(!pressed)return;var dx=mouse.x-lastX,dy=mouse.y-lastY;if(pressedButtons&Qt.RightButton)orbit.position=Qt.vector3d(orbit.x-dx*.5,orbit.y+dy*.5,orbit.z);else {root.yaw-=dx*.3;root.pitch=Math.max(-89,Math.min(89,root.pitch-dy*.3))}lastX=mouse.x;lastY=mouse.y }
                             onWheel: function(wheel) { root.distance=Math.max(120,Math.min(2400,root.distance*Math.pow(.9,wheel.angleDelta.y/120))) }
                         }
-                        Label { anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 12; text: "Drag to orbit · Right-drag to pan · Scroll to zoom"; font.pixelSize: 11; color: "#9c8f75" }
+                        Label { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 12; wrapMode: Text.Wrap; text: "Drag to orbit · Right-drag to pan · Scroll to zoom"; font.pixelSize: 11; color: "#9c8f75" }
                     }
                     RowLayout {
                         Layout.fillWidth: true; Layout.margins: 10
@@ -432,26 +454,48 @@ ApplicationWindow {
             ColumnLayout {
                 id: controls; anchors.fill: parent; anchors.margins: 11; spacing: 8
                 RowLayout {
-                    Label { text: "Task"; color: "#776d5a" }
-                    Ui.TaskPicker { id: task; Layout.preferredWidth: 190; model: dashboard.tasks; activeTaskId: ((dashboard.state.task || {}).task || {}).task_id || ""; enabled: !root.captureLocked }
-                    Ui.Button { id: activateButton; text: "Use task"; highlighted: !root.taskActive; enabled: task.count>0&&!dashboard.state.recording&&!dashboard.playback&&!dashboard.state.recordingBusy&&!root.captureAction; onClicked: dashboard.command("task",task.currentValue) }
-                    Ui.Button { text: "End task"; enabled: !root.captureLocked && root.taskActive; onClicked: dashboard.command("endTask") }
+                    Layout.fillWidth: true
+                    Label { visible: !root.narrow; text: "Task"; color: "#776d5a" }
+                    Ui.TaskPicker { id: task; Layout.fillWidth: true; Layout.minimumWidth: 86; Layout.maximumWidth: 190; model: dashboard.tasks; activeTaskId: ((dashboard.state.task || {}).task || {}).task_id || ""; enabled: !dashboard.captureLocked }
+                    Ui.Button { compact: root.narrow; id: activateButton; text: "Use task"; highlighted: !root.taskActive; enabled: !!task.currentValue && pageLoader.liveIdle; onClicked: dashboard.command("task",task.currentValue) }
+                    Ui.Button { compact: root.narrow; text: "End task"; enabled: !dashboard.captureLocked && root.taskActive; onClicked: dashboard.command("endTask") }
                     Rectangle { width: 1; height: 25; color: "#ddd1b9" }
-                    Ui.Button { id: recordButton; tone: dashboard.state.recording ? "danger" : "primary"; text: root.captureAction === "starting" ? "Starting…" : root.captureAction === "stopping" ? "Stopping…" : dashboard.state.recordingBusy ? "Saving…" : dashboard.state.recording ? "Stop" : !root.taskActive ? "Select a task" : "Record"; highlighted: true; enabled: (dashboard.state.recording||dashboard.connected&&root.taskActive)&&!dashboard.playback&&!dashboard.state.recordingBusy&&!root.captureAction; onClicked: dashboard.command(dashboard.state.recording?"stop":"record") }
-                    Ui.Button { text: "Reject last take"; tone: "danger"; enabled: !dashboard.state.recording && !!((dashboard.state.take || {}).take_id); onClicked: root.confirm("reject","operator_rejected","Reject the last take?") }
-                    Item { Layout.fillWidth: true }
-                    Ui.Button { id: checkButton; text: "Check"; onClicked: dashboard.command("check") }
-                    Ui.Button { text: "New map"; enabled: dashboard.canResetMapping; onClicked: root.confirm("reset","","Reset the current map?") }
+                    Ui.Button {
+                        id: recordButton
+                        compact: root.narrow
+                        tone: dashboard.state.recording ? "danger" : "primary"
+                        text: root.captureAction === "starting" ? "Starting…" : root.captureAction === "stopping" ? "Stopping…" : dashboard.state.recordingBusy ? "Saving…" : dashboard.state.recording ? "Stop" : !root.taskActive ? "Select a task" : "Record"
+                        highlighted: true
+                        enabled: dashboard.canStop || pageLoader.liveIdle
+                        onClicked: {
+                            if (dashboard.state.recording) dashboard.command("stop")
+                            else if (root.taskActive) dashboard.command("record")
+                            else root.currentPage = "sessions"
+                        }
+                    }
+                    Ui.Button { compact: root.narrow; text: "Reject last take"; tone: "danger"; enabled: !dashboard.captureLocked && !!((dashboard.state.take || {}).take_id); onClicked: root.confirm("reject","operator_rejected","Reject the last take?") }
+                    Item { visible: !root.narrow; Layout.fillWidth: true }
+                    Ui.Button { compact: root.narrow; id: checkButton; text: dashboard.state.checking ? "Checking…" : "Check"; enabled: !dashboard.state.checking; onClicked: dashboard.command("check") }
+                    Ui.Button { compact: root.narrow; text: "New map"; enabled: dashboard.canResetMapping; onClicked: root.confirm("reset","","Reset the current map?") }
                 }
                 RowLayout {
+                    Layout.fillWidth: true
                     Label { text: "Playback"; color: "#776d5a" }
-                    Ui.ComboBox { id: bag; Layout.fillWidth: true; model: dashboard.bags; textRole: "name"; valueRole: "selector"; enabled: !dashboard.state.recording }
-                    Ui.Button { text: "Refresh"; onClicked: dashboard.command("refreshBags") }
-                    Ui.Button { id: loadButton; text: "Load"; enabled: bag.count>0&&!dashboard.state.recording&&!dashboard.playback&&!dashboard.playbackBusy; onClicked: dashboard.command("playback",bag.currentValue) }
-                    Ui.Button { id: pauseButton; text: root.playPaused ? "Resume" : "Pause"; enabled: dashboard.playback; onClicked: { root.playPaused=!root.playPaused } }
-                    Ui.Slider { id: timeline; Layout.preferredWidth: 190; from: 0; to: Math.max(1,dashboard.duration); value: root.playTime; enabled: dashboard.playback; onMoved: root.seekPlayback(timeline.value) }
+                    Ui.ComboBox { id: bag; Layout.fillWidth: true; model: dashboard.bags; textRole: "name"; valueRole: "selector" }
+                    Ui.Button { compact: root.narrow; text: "Refresh"; onClicked: dashboard.command("refreshBags") }
+                    Ui.Button { compact: root.narrow; id: loadButton; text: "Load"; enabled: bag.count > 0 && pageLoader.liveIdle; onClicked: dashboard.command("playback",bag.currentValue) }
+                    Ui.Button { compact: root.narrow; id: pauseButton; text: root.playPaused ? "Resume" : "Pause"; enabled: dashboard.playback; onClicked: { root.playPaused=!root.playPaused } }
+                    Ui.Slider { id: timeline; Layout.preferredWidth: root.narrow ? 115 : 190; from: 0; to: Math.max(1,dashboard.duration); value: root.playTime; enabled: dashboard.playback; onMoved: root.seekPlayback(timeline.value) }
                     Label { text: dashboard.playback ? root.playTime.toFixed(1)+" / "+dashboard.duration.toFixed(1)+" s" : Ui.Texts.value(dashboard.state.playbackState || "idle"); color: "#84775f" }
-                    Ui.Button { id: liveButton; text: "Live"; enabled: dashboard.playback || dashboard.playbackBusy || ["preparing", "playing"].indexOf(dashboard.state.playbackState) >= 0; onClicked: { root.playPaused=false;dashboard.command("live") } }
+                    Ui.Button { compact: root.narrow; id: liveButton; text: "Live"; enabled: dashboard.playback || dashboard.playbackBusy || ["preparing", "playing"].indexOf(dashboard.state.playbackState) >= 0; onClicked: { root.playPaused=false;dashboard.command("live") } }
+                }
+                Label {
+                    Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                    text: dashboard.state.checkMessage || ""
+                    color: dashboard.state.checkOk ? Ui.Theme.ink : Ui.Theme.red
+                    visible: !!text && checkTimeout.running
+                    onTextChanged: if (text) checkTimeout.restart()
+                    Timer { id: checkTimeout; interval: 12000 }
                 }
                 Label { text: root.captureAction === "starting" ? "Checking devices and clocks…" : root.captureAction === "stopping" ? "Stopping recording…" : dashboard.state.recordingBusy ? "Saving…" : dashboard.state.recording ? "● Recording  " + ((dashboard.state.distributed || {}).enabled ? "Ego SD + Jetson · " : "") + (dashboard.state.output || "") : Ui.Texts.value(dashboard.message); Layout.fillWidth: true; elide: Text.ElideRight; color: dashboard.state.recording ? "#bf604d" : "#84775f" }
             }

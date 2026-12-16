@@ -5,7 +5,8 @@ import { t, language } from './i18n.js';
 import { guardModalScroll } from '../modal-scroll.js';
 const props=defineProps({route:String,tasks:Array,tasksError:String,status:Object,busy:Boolean,online:Boolean,action:Function,deleteTask:Function,deleteTake:Function,actionError:String});
 const emit=defineEmits(['navigate','refresh-tasks','ready','create-task']);
-const recordSet=ref(null),error=ref(''),loading=ref(false),transfers=ref(null);
+const recordSet=ref(null),error=ref(''),loading=ref(false),transfers=ref(null),transferError=ref(false);
+const transferLabels={saved:'待回传',copying:'正在回传',merging:'正在合包',done:'已合包',error:'合包失败，原始数据已保留'};
 const deleteDialog=ref(null),deleteTarget=ref(null),deleting=ref(false),deleteError=ref(''),notice=ref(''),createButton=ref(null),recordsHeading=ref(null);
 let releaseDeleteScroll;
 async function confirmDelete(task,take=null){
@@ -14,7 +15,7 @@ async function confirmDelete(task,take=null){
  deleteTarget.value={task:{...task,stats:{...task.stats}},take:take?{take_id:take.take_id,bag_name:take.bag_name}:null,origin};
  deleteError.value='';notice.value='';
  await nextTick();
- if(!alive||props.route!==origin)return;
+ if(!alive||props.route!==origin||props.busy||!props.online)return;
  deleteDialog.value.showModal();
  releaseDeleteScroll=guardModalScroll(deleteDialog.value,{fitViewport:true});
 }
@@ -56,7 +57,9 @@ async function removeSelected(){
   }
  }finally{if(alive)deleting.value=false;}
 }
-watch(()=>props.route,()=>{if(deleteDialog.value?.open)deleteDialog.value.close();});
+watch([()=>props.route,()=>props.status?.state],([route,state],[previous])=>{
+ if(deleteDialog.value?.open&&(route!==previous||['starting','recording','saving'].includes(state)))deleteDialog.value.close();
+});
 const takesPerFrame=64,renderLimit=ref(0);
 let generation=0,transfersGeneration=0,renderGeneration=0,renderFrame,timer,alive=true;
 const selectedTakes=computed(()=>{
@@ -96,33 +99,42 @@ async function refreshRecords(clear=false){
 }
 watch(()=>props.route,(route,previous)=>{
  const changed=route.split('/')[1]!==previous?.split('/')[1];
- refreshRecords(changed);
+ if(changed)refreshRecords(true);
  if(previous&&!route.includes('/'))emit('refresh-tasks');
  if(!route.includes('/')||(!changed&&recordSet.value))recordsReady();
 },{immediate:true});
 watch(()=>props.tasks,()=>{if(!props.route.includes('/'))emit('ready');});
-watch([()=>props.status?.state,()=>props.status?.output_path,()=>props.online],()=>{
- if(props.online)refreshRecords();
+watch([()=>props.status?.state,()=>props.status?.output_path,()=>props.online],([state,,online],[,,wasOnline])=>{
+ if(!online||document.hidden)return;
+ refreshRecords();
+ if(!wasOnline||state==='saved'||state==='error')refreshTransfers();
 });
 async function refreshTransfers(){
  const gen=++transfersGeneration;
  try{
   const value=await api('/api/postprocessing/recordings');
-  if(alive&&gen===transfersGeneration)transfers.value=value;
- }catch{ /* Keep the last list while polling retries a transient read. */ }
+  if(alive&&gen===transfersGeneration){transfers.value=value;transferError.value=false;}
+ }catch{if(alive&&gen===transfersGeneration)transferError.value=true;}
 }
-async function refresh(){
+async function refresh(initial=false){
+ clearTimeout(timer);
  if(props.online&&!document.hidden){
-  if(props.route.includes('/'))await refreshRecords();
-  else emit('refresh-tasks');
-  await refreshTransfers();
+  const transfer=refreshTransfers();
+  // The immediate route watcher already requested the initial Take list.
+  if(!props.route.includes('/'))emit('refresh-tasks');
+  else if(!initial)await refreshRecords();
+  await transfer;
  }
- if(alive)timer=setTimeout(refresh,5000);
+ if(alive){clearTimeout(timer);timer=setTimeout(refresh,5000);}
 }
-function visibility(){if(!document.hidden&&props.online)refreshRecords();}
-onMounted(()=>{refresh();document.addEventListener('visibilitychange',visibility);});
+function visibility(){if(!document.hidden&&props.online)refresh();}
+onMounted(()=>{refresh(true);document.addEventListener('visibilitychange',visibility);});
 onBeforeUnmount(()=>{alive=false;releaseDeleteScroll?.();generation++;renderGeneration++;if(renderFrame!==undefined)cancelAnimationFrame(renderFrame);clearTimeout(timer);document.removeEventListener('visibilitychange',visibility);});
-async function merge(session_id){if(await props.action('/api/postprocessing/merge',{session_id})){await refreshTransfers();refreshRecords();}}
+async function merge(session_id){
+ if(await props.action('/api/postprocessing/merge',{session_id})){
+  await Promise.all([refreshTransfers(),refreshRecords()]);
+ }
+}
 const date=value=>value?new Date(value*1000).toLocaleString(): '—';
 const takeState=s=>t({complete:'已保存',saved:'等待传输',finalization_failed:'保存异常',recording:'正在录制',finalizing:'正在保存',reserved:'正在准备',starting:'正在准备',start_failed:'录制失败',failed:'录制失败'}[s]||s);
 const quality=take=>t(take.operator_valid===false?'已作废':{pass:'快速检查通过',suspect:'需要复检',fail:'检查未通过',pending:'待检查'}[take.quick_qc?.state]||'未检查');
@@ -164,7 +176,8 @@ function qualityReasons(take){
 <section v-if="take.recovery" class="recovery-details" :aria-label="t('恢复数据')"><strong>{{t('已恢复可读取数据')}}</strong><p>{{t('恢复数据时长')}}：{{duration(take.recovery.recording_timing.duration_s)}} · {{t('{0} 条消息',take.recovery.message_count.toLocaleString())}}</p><p>{{t('仅包含中断前已写入且可读取的数据，原始文件仍保留。本条仍需复检。')}}</p><details><summary>{{t('数据位置')}}</summary><p>{{t('恢复位置')}}：{{take.recovery.bag_path}}</p><p>{{t('原始文件位置')}}：{{take.recovery.original_path}}</p></details><div class="recovery-downloads"><a :href="online?recoveryUrl(take,{kind:'bundle'}):undefined" :download="take.recovery.bag_name+'.zip'" :aria-disabled="!online" @click="!online&&$event.preventDefault()">{{t('下载恢复数据包（ZIP）')}}</a></div><p class="settings-note">{{t('数据包按 Take 命名，包含录制数据、回放元数据和恢复说明。解压后即可使用 ROS 工具读取。')}}</p><details><summary>{{t('单独下载文件')}}</summary><div class="recovery-downloads"><a v-for="file in take.recovery.files" :key="file.kind" :href="online?recoveryUrl(take,file):undefined" :download="file.name" :aria-disabled="!online" @click="!online&&$event.preventDefault()">{{t('下载')}} {{fileLabel(file.kind)}} · {{fileSize(file.size_bytes)}}</a></div><p class="settings-note">{{t('使用 ROS 工具回放时，请将录制数据和回放元数据保存到同一文件夹。')}}</p></details></section>
 <p>{{t('任务说明')}}：{{recordSet.task.instruction}}</p><p v-if="!take.recovery">{{t(take.state==='finalization_failed'?'预期保存位置':'数据位置')}}：{{take.bag_path||'—'}}</p><p v-for="reason in qualityReasons(take)" :key="reason" class="issue warning">{{reason}}</p></template>
 </article></li></ul><p v-if="renderLimit<selectedTakes.length" class="empty" role="status">{{t('正在读取记录')}}</p></section>
-<section v-if="transfers?.enabled" class="card"><h2>{{t('回传与合包')}}</h2><ul class="record-list" role="list"><li v-for="item in transfers.recordings" :key="item.session_id"><article class="recording-row"><strong>{{item.task_name}} · Take {{item.take_id}}</strong><span>{{item.phase}}</span><p v-if="item.error" class="issue error">{{item.error}}</p><button v-if="['saved','error'].includes(item.phase)" class="secondary" :disabled="busy||!online||transfers.busy" :aria-label="`${t('回传并合包')} · ${item.task_name} · Take ${item.take_id}`" @click="merge(item.session_id)">{{t('回传并合包')}}</button></article></li></ul><p v-if="!transfers.recordings.length" class="empty">{{t('暂无待回传记录')}}</p></section>
+<p v-if="online&&transferError" class="issue warning" role="status">{{t('回传状态暂时无法更新，将自动重试。')}}</p>
+<section v-if="transfers?.enabled" class="card"><h2>{{t('回传与合包')}}</h2><ul class="record-list" role="list"><li v-for="item in transfers.recordings" :key="item.session_id"><article class="recording-row"><strong>{{item.task_name}} · Take {{item.take_id}}</strong><span>{{t(transferLabels[item.phase]||item.phase)}}</span><p v-if="item.error" class="issue error">{{item.error}}</p><button v-if="['saved','error'].includes(item.phase)" class="secondary" :disabled="busy||!online||transfers.busy" :aria-label="`${t('回传并合包')} · ${item.task_name} · Take ${item.take_id}`" @click="merge(item.session_id)">{{t('回传并合包')}}</button></article></li></ul><p v-if="!transfers.recordings.length" class="empty">{{t('暂无待回传记录')}}</p></section>
 <dialog ref="deleteDialog" id="delete-task-dialog" aria-labelledby="delete-task-title" aria-describedby="delete-task-description" @close="closeDelete">
 <h2 id="delete-task-title">{{t(deleteTarget?.take?'删除录制':'删除任务')}}</h2>
 <p id="delete-task-description">{{deleteTarget?.take?t('将删除任务“{0}”中的 Take {1} 及其录制数据，删除后无法恢复。',deleteTarget.task.name,deleteTarget.take.take_id):t('将删除任务“{0}”及其 {1} 条录制数据，删除后无法恢复。',deleteTarget?.task.name,deleteTarget?.task.stats?.recorded_takes||0)}}</p>

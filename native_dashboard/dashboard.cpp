@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 
+static const QString captureCheckPath = QStringLiteral("/api/preflight?require_global_pose=false");
+
 static QVector3D vector(const QJsonArray &a) {
     return {float(a[0].toDouble()), float(a[1].toDouble()), float(a[2].toDouble())};
 }
@@ -63,6 +65,16 @@ Dashboard::Dashboard(QUrl server, int fps, QObject *parent) : QObject(parent), m
         if (!m_stopping)
             m_reconnect.start(1500);
     });
+}
+bool Dashboard::captureLocked() const {
+    return m_state.value("recording").toBool() || m_state.value("recordingBusy").toBool()
+        || !m_state.value("captureAction").toString().isEmpty();
+}
+bool Dashboard::canStop() const {
+    return m_state.value("recording").toBool() && !m_state.value("recordingBusy").toBool()
+        && m_state.value("captureAction").toString().isEmpty()
+        && !m_state.value("output").toString().isEmpty()
+        && !m_state.value("recordingMode").toString().isEmpty();
 }
 bool Dashboard::canResetMapping() const {
     return !playback() && !m_state.value("recordingBusy").toBool()
@@ -135,12 +147,22 @@ void Dashboard::request(const QString &path, const QJsonObject *body, std::funct
         const bool captureCommand = path == "/api/recording/start" || path == "/api/recording/stop";
         if (captureCommand)
             m_state["captureAction"] = "";
+        if (path == captureCheckPath)
+            m_state["checking"] = false;
         auto value = reply->isOpen() ? QJsonDocument::fromJson(reply->readAll()).object() : QJsonObject();
         if (reply->error() != QNetworkReply::NoError) {
-            m_message = value.value("message").toString(value.value("error").toString(reply->errorString()));
+            const auto message = value.value("message").toString(value.value("error").toString(reply->errorString()));
+            if (path == captureCheckPath) {
+                m_state["checkOk"] = false;
+                m_state["checkMessage"] = "Check failed · " + message;
+                reply->deleteLater();
+                emit stateChanged();
+                return;
+            }
+            m_message = message;
             m_transportError = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isNull()
                 ? m_message : QString();
-            if (captureCommand)
+            if (captureCommand || path.startsWith("/api/tasks/"))
                 m_state["captureError"] = m_message;
             if (path.contains("playback")) {
                 m_playbackStarting = false;
@@ -168,6 +190,8 @@ void Dashboard::updateRecording(const QJsonObject &status) {
     const bool changed = merge != previous || m_state.value("output").toString() != status["output_path"].toString();
     const bool saving = merge == "merging" || merge == "finalizing";
     m_state["recording"] = status["recording"].toBool();
+    if (status.contains("executor_failed"))
+        m_state["executorFailed"] = status["executor_failed"].toBool();
     m_state["output"] = status["output_path"].toString();
     m_state["recordingMode"] = status["recording_mode"].toString();
     m_state["distributed"] = status["distributed"].toObject().toVariantMap();
@@ -198,6 +222,26 @@ void Dashboard::updateRecording(const QJsonObject &status) {
             refreshBags();
         }
     }
+}
+void Dashboard::refreshRecording() {
+    fetch("/api/recording/status", [this, generation = m_captureGeneration](QJsonObject d) {
+        if (generation != m_captureGeneration) {
+            refreshRecording();
+            return;
+        }
+        const auto previous = m_state;
+        updateRecording(d);
+        if (m_message == "Connecting…") m_message = "Capture service online";
+        m_state["task"] = d["task_status"].toObject().toVariantMap();
+        m_state["take"] = d["current_take"].toObject().toVariantMap();
+        const auto snapshot = d.toVariantMap();
+        if (m_recordingStatus != snapshot) {
+            m_recordingStatus = snapshot;
+            emit recordingStatusChanged();
+        }
+        if (m_state != previous)
+            emit stateChanged();
+    });
 }
 void Dashboard::poll() {
     updateLocalization();
@@ -248,15 +292,7 @@ void Dashboard::poll() {
         m_nativeVioFresh = vioFresh;
         updateLocalization();
     });
-    fetch("/api/recording/status", [this, generation = m_captureGeneration](QJsonObject d) {
-        if (generation != m_captureGeneration) return;
-        const auto previous = m_state;
-        updateRecording(d);
-        m_state["task"] = d["task_status"].toObject().toVariantMap();
-        m_state["take"] = d["current_take"].toObject().toVariantMap();
-        if (m_state != previous)
-            emit stateChanged();
-    });
+    refreshRecording();
     fetch("/api/mapping", [this](QJsonObject d) {
         const auto previousPoints = m_state.value("mapPoints");
         m_state["mapPoints"] = d["map_point_count"].toInt();
@@ -683,21 +719,44 @@ void Dashboard::command(const QString &action, const QString &value, const QVari
         emit stateChanged();
         return;
     }
-    if (recording && (action == "task" || action == "endTask" || action == "playback")) {
-        m_message = "Stop recording first.";
+    if (captureLocked() && (action == "task" || action == "endTask" || action == "playback" || action == "record")) {
+        m_message = recording ? "Stop recording first." : "Wait for the capture operation to finish.";
         emit stateChanged();
+        return;
+    }
+    if (action == "stop" && !canStop()) {
+        refreshRecording();
         return;
     }
     if (action == "refreshBags") {
         refreshBags();
         return;
     }
-    if (playback() && action == "record") {
+    if (action == "check") {
+        if (m_pending.contains(captureCheckPath)) return;
+        m_state["checking"] = true;
+        m_state["checkMessage"] = "";
+        emit stateChanged();
+        fetch(captureCheckPath, [this](QJsonObject report) {
+            QStringList warnings;
+            for (const auto &entry : report["warnings"].toArray())
+                warnings.append(entry.toObject()["message"].toString());
+            m_state["checkOk"] = report["ok"].toBool();
+            m_state["checkMessage"] = !report["ok"].toBool() ? report["message"].toString("Check failed")
+                : warnings.isEmpty() ? QStringLiteral("Capture inputs ready")
+                : QStringLiteral("Capture inputs ready · Review: ") + warnings.join(" · ");
+            emit stateChanged();
+        });
+        return;
+    }
+    if ((playback() || playbackBusy()) && action == "record") {
         m_message = "Return to Live first.";
         emit stateChanged();
         return;
     }
-    if (action == "record" && !m_state["task"].toMap().value("active").toBool()) {
+    const auto task = m_state.value("task").toMap();
+    const auto taskId = task.value("task").toMap().value("task_id").toString();
+    if (action == "record" && (!task.value("active").toBool() || taskId.isEmpty())) {
         m_message = "Select a task first.";
         m_state["captureError"] = m_message;
         emit stateChanged();
@@ -728,15 +787,16 @@ void Dashboard::command(const QString &action, const QString &value, const QVari
     QJsonObject body;
     if (action == "record") {
         path = "/api/recording/start";
-        body = {{"native_relaxed_preflight", true},
-                {"task_id", m_state["task"].toMap().value("task").toMap().value("task_id").toString()}};
+        body = {{"native_relaxed_preflight", true}, {"task_id", taskId}};
+        if (identity.contains("topics"))
+            body["topics"] = QJsonArray::fromVariantList(identity.value("topics").toList());
+        if (!value.trimmed().isEmpty())
+            body["bag_name"] = value.trimmed();
     } else if (action == "stop") {
         path = "/api/recording/stop";
         body = {{"output_path", m_state["output"].toString()},
                 {"recording_mode", m_state["recordingMode"].toString()}};
-    } else if (action == "check")
-        path = "/api/capture-check/run";
-    else if (action == "reset")
+    } else if (action == "reset")
         path = "/api/mapping/reset";
     else if (action == "clear")
         path = "/api/trajectory/clear";
@@ -763,6 +823,7 @@ void Dashboard::command(const QString &action, const QString &value, const QVari
     post(path, body, [this, action](QJsonObject d) {
         m_message = d["error"].toString(action == "record" ? "Recording started" : "Done");
         if (action == "task" || action == "endTask") {
+            ++m_captureGeneration;
             m_state["task"] = d.toVariantMap();
             m_state["captureError"] = "";
         }

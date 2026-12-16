@@ -100,58 +100,73 @@ function taskDraftFromSession() {
 }
 function sameTask(task,draft) { return task?.task_id===draft.id&&task.name===draft.name&&task.instruction===draft.instruction&&task.capture_profile===draft.capture_profile; }
 function confirmedRecord(command,current) { return [current?.operation,current?.requested_operation].find(operation=>operation?.command_id===command.command_id&&operation.action===command.action); }
-export function useCapture() {
+export function useCapture(wantsMap=()=>true) {
   const status=ref(null), mapping=ref(null), tasks=ref([]), tasksError=ref(''), online=ref(false), connectionFailed=ref(false), pending=ref(false), recordPending=ref(null), error=ref('');
+  const calibrating=ref(false), calibrationError=ref(''), loadingTasks=ref(false);
   const taskDraft=ref(taskDraftFromSession()),unconfirmedRecord=ref(readSession('record-command')),checkingCameraClock=ref(false);
   if(unconfirmedRecord.value)error.value=t('连接中断，操作结果待确认；重连后会核对设备状态。');
-  const busy=computed(()=>pending.value || status.value?.time_sync?.state==='syncing' || status.value?.camera_time_sync?.state==='syncing' || ['starting','recording','saving'].includes(status.value?.state));
-  let alive=true, timer, mapTimer, statusGeneration=0, tasksGeneration=0;
+  const busy=computed(()=>pending.value || !!recordPending.value || status.value?.time_sync?.state==='syncing' || status.value?.camera_time_sync?.state==='syncing' || ['starting','recording','saving'].includes(status.value?.state));
+  let alive=true, timer, mapTimer, pollCycle=0, statusGeneration=0, tasksGeneration=0;
   const syncPhoneTime=phoneTimeSync(api,{visible:()=>alive&&!document.hidden});
-  async function refresh(lookupReceipt=true) {
+  let receiptLookup;
+  function lookupReceipt(command) {
+    if(receiptLookup?.command===command)return receiptLookup.promise;
+    // Only the matching receipt can resolve an interrupted write. Never copy
+    // an older status snapshot back over a newer Take when the read finishes.
+    const promise=api(`/api/mobile/commands/${encodeURIComponent(command.command_id)}`).then(receipt=>{
+      const operation=confirmedRecord(command,receipt);
+      if(alive&&operation&&unconfirmedRecord.value===command&&!confirmedRecord(command,status.value))
+        status.value={...status.value,requested_operation:operation};
+      return operation;
+    }).catch(()=>null).finally(()=>{if(receiptLookup?.command===command)receiptLookup=null;});
+    receiptLookup={command,promise};
+    return promise;
+  }
+  async function refresh(waitForReceipt=false) {
     const generation=++statusGeneration;
     try {
-      let value=await api('/api/mobile/status');
-      // Show authoritative live state immediately, even if an old receipt
-      // lookup is slow. A history lookup is not the device connection itself.
+      const value=await api('/api/mobile/status');
       if(alive&&generation===statusGeneration){status.value=value;online.value=true;connectionFailed.value=false;syncPhoneTime(value);}
       const command=unconfirmedRecord.value;
-      if(lookupReceipt&&command&&!confirmedRecord(command,value)){
-        // Another client may have replaced the latest operation. Read this
-        // exact receipt; never repeat a write merely to discover its result.
-        const receipt=await api(`/api/mobile/commands/${encodeURIComponent(command.command_id)}`).catch(()=>null);
-        if(receipt)value={...value,requested_operation:receipt.operation};
+      if(command&&!confirmedRecord(command,value)&&(waitForReceipt||!recordPending.value)){
+        const lookup=lookupReceipt(command);
+        if(waitForReceipt)return {...value,requested_operation:await lookup};
       }
-      if(alive&&generation===statusGeneration){status.value=value;online.value=true;}
       return value;
     }
     catch { if(alive&&generation===statusGeneration){online.value=false;connectionFailed.value=true;}return null; }
   }
   async function loadTasks() {
     const generation=++tasksGeneration;
+    loadingTasks.value=true;
     try {
       const value=await api('/api/tasks');
       if(alive&&generation===tasksGeneration){tasks.value=value.tasks;tasksError.value='';}
     } catch(e) {
       if(alive&&generation===tasksGeneration)tasksError.value=t('任务列表暂时无法读取，连接恢复后自动重试。');
       throw e;
-    }
+    } finally { if(alive&&generation===tasksGeneration)loadingTasks.value=false; }
   }
-  async function action(path,body={},reconcile,acknowledged) {
-    if(pending.value || !online.value) return false;
-    pending.value=true; error.value='';
+  async function submit(path,body,reconcile,acknowledged) {
+    error.value='';
     try {
-      try { const result=await api(path,body);acknowledged?.(result); }
-      catch(e) {
-        const current=await refresh();
-        if(!await reconcile?.(e,current)){error.value=e.message;return false;}
-      }
-      // The command acknowledgement remains successful if a later read fails.
-      await refresh(!recordPending.value);
-      // A slow task list must never block Stop after Start has succeeded.
-      const tasksRefresh=loadTasks().catch(()=>{});
-      if(!recordPending.value)await tasksRefresh;
-      return true;
+      const result=await api(path,body);
+      acknowledged?.(result);
+    } catch(e) {
+      const current=await refresh(!!acknowledged&&!e.status);
+      if(!await reconcile?.(e,current)){error.value=e.message;return false;}
     }
+    // The command acknowledgement remains successful if a later read fails.
+    await refresh();
+    // Deletion moves focus to the adjacent row after the list changes.
+    const tasksRefresh=loadTasks().catch(()=>{});
+    if(path.endsWith('/delete'))await tasksRefresh;
+    return true;
+  }
+  async function action(path,body={},reconcile) {
+    if(pending.value || recordPending.value || !online.value) return false;
+    pending.value=true;
+    try {return await submit(path,body,reconcile);}
     finally { pending.value=false; }
   }
   async function deleteTask(task) {
@@ -173,7 +188,8 @@ export function useCapture() {
     });
   }
   async function record(actionName) {
-    if(pending.value || !online.value) return;
+    // A different client may start capture while a task request is pending.
+    if(recordPending.value || !online.value || (actionName==='start'&&pending.value)) return;
     const taskId=status.value?.task_status?.task?.task_id,outputPath=status.value?.output_path;
     const previous=unconfirmedRecord.value;
     const command=previous?.action===actionName&&previous.task_id===taskId&&previous.output_path===outputPath?previous:{command_id:id(),action:actionName,task_id:taskId,output_path:outputPath};
@@ -181,7 +197,7 @@ export function useCapture() {
     let rejected=false,acknowledgedError='';
     recordPending.value=actionName;
     try {
-      const ok=await action(`/api/mobile/${actionName}`, {command_id:command.command_id,task_id:command.task_id,output_path:command.output_path}, (e,current)=>{
+      const ok=await submit(`/api/mobile/${actionName}`, {command_id:command.command_id,task_id:command.task_id,output_path:command.output_path}, (e,current)=>{
         rejected=Boolean(e.status);
         if(!e.status){
           const receipt=confirmedRecord(command,current);
@@ -229,7 +245,7 @@ export function useCapture() {
         }
       }
       taskDraft.value=null;writeSession('task-draft',null);
-      await refresh();await loadTasks().catch(()=>{});
+      await refresh();loadTasks().catch(()=>{});
       return true;
     } catch(e){error.value=e.message;return false;}
     finally {pending.value=false;}
@@ -268,11 +284,20 @@ export function useCapture() {
     catch(e){error.value=t(e.message);}
     finally {checkingCameraClock.value=false;pending.value=false;await refresh();}
   }
-  async function calibrate() { await action('/api/mapping/reset'); }
+  // Reset can outlive dispatch. Keep Stop available while waiting for the mapper.
+  async function calibrate() {
+    if(calibrating.value||pending.value||recordPending.value||!online.value)return;
+    calibrating.value=true;calibrationError.value='';
+    try { await api('/api/mapping/reset',{}); }
+    catch(e) { calibrationError.value=e.message; }
+    finally { calibrating.value=false; }
+  }
   let recoveryPollUntil=null;
   async function poll() {
+    clearTimeout(timer);
+    const cycle=++pollCycle;
     await refresh();
-    if(!alive)return;
+    if(!alive||cycle!==pollCycle)return;
     const current=status.value;
     const waitingForRecovery=online.value && (
       current?.camera_time_sync?.state==='syncing' ||
@@ -282,15 +307,25 @@ export function useCapture() {
     const now=performance.now();
     if(!waitingForRecovery)recoveryPollUntil=null;
     else if(recoveryPollUntil===null)recoveryPollUntil=now+30000;
-    const delay=document.hidden?4000:recoveryPollUntil>now?500:1500;
+    const transitioning=online.value&&['starting','saving'].includes(current?.state)&&!['copying','merging'].includes(current?.distributed?.phase);
+    const delay=document.hidden?4000:transitioning||recoveryPollUntil>now?500:1500;
     timer=setTimeout(poll,delay);
   }
-  async function pollMap() { try { mapping.value=await api('/api/mapping'); } catch { mapping.value=null; }
-    if(alive) mapTimer=setTimeout(pollMap,document.hidden?5000:2000); }
+  let readingMap=false;
+  async function pollMap() {
+    clearTimeout(mapTimer);
+    if(!alive||readingMap||document.hidden||!wantsMap())return;
+    readingMap=true;
+    try { mapping.value=await api('/api/mapping'); } catch { mapping.value=null; }
+    finally {readingMap=false;}
+    if(alive&&!document.hidden&&wantsMap())mapTimer=setTimeout(pollMap,2000);
+  }
+  watch(wantsMap,pollMap);
   watch(online,value=>{if(value)loadTasks().catch(()=>{});});
-  onMounted(()=>{poll();pollMap();});
-  onBeforeUnmount(()=>{alive=false;clearTimeout(timer);clearTimeout(mapTimer);});
-  return {status,mapping,tasks,tasksError,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks};
+  function resume(){if(!document.hidden)poll();pollMap();}
+  onMounted(()=>{poll();pollMap();document.addEventListener?.('visibilitychange',resume);});
+  onBeforeUnmount(()=>{alive=false;clearTimeout(timer);clearTimeout(mapTimer);document.removeEventListener?.('visibilitychange',resume);});
+  return {status,mapping,tasks,tasksError,loadingTasks,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,calibrating,calibrationError,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks};
 }
 export const roleLabel=role=>t({head:'头部相机',left_hand:'左腕相机',right_hand:'右腕相机'}[role]||role);
 export const stateLabel=state=>t({idle:'准备就绪',starting:'正在准备',recording:'正在录制',saving:'正在保存',saved:'保存完成',error:'操作失败',playback:'桌面回放中'}[state]||'连接中');

@@ -44,7 +44,7 @@ PageFrame {
                     objectName: "mask-save"
                     highlighted: true
                     text: "Save"
-                    enabled: mask.acceptableInput && !workspace.busy.action && !dashboard.state.recording
+                    enabled: mask.acceptableInput && !workspace.busy.action && !dashboard.captureLocked && !page.restarting
                     onClicked: shell.mutate("/api/settings/insight3-gripper-mask", {
                             "value": Number(mask.text)
                         })
@@ -57,7 +57,7 @@ PageFrame {
         heading: "Maintenance"
         description: "Preview reconnects after restart."
         Label {
-            text: page.restarting ? "Restarting backend…" : page.restartTicks >= 30 ? "Backend unavailable after 30 s." : ""
+            text: workspace.errors.restart || (page.restarting ? "Restarting backend…" : page.restartTicks >= 30 ? "Backend unavailable after 30 s." : "")
             color: Ui.Theme.red
             visible: text.length > 0
         }
@@ -65,7 +65,7 @@ PageFrame {
             objectName: "settings-restart"
             tone: "danger"
             text: "Restart backend"
-            enabled: !dashboard.state.recording && !page.restarting && !workspace.busy.action
+            enabled: !dashboard.captureLocked && !page.restarting && !workspace.busy.restart && !workspace.busy.action
             onClicked: restartDialog.open()
         }
     }
@@ -82,9 +82,9 @@ PageFrame {
             text: "Preview will disconnect briefly."
         }
         onAccepted: {
-            page.restarting = true;
+            if (dashboard.captureLocked) return;
             page.restartTicks = 0;
-            shell.mutate("/api/settings/restart-backend");
+            workspace.request("restart", "/api/settings/restart-backend", "POST");
         }
     }
     Timer {
@@ -101,9 +101,11 @@ PageFrame {
     Connections {
         target: workspace
         function onCompleted(key, success) {
+            if (key === "restart") page.restarting = success;
             if (key === "health" && success && page.restarting) {
                 page.restarting = false;
-                shell.refresh();
+                page.restartTicks = 0;
+                shell.refresh(false);
             }
         }
     }

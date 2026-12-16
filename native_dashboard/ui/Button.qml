@@ -5,10 +5,11 @@ C.Button {
     id: control
     property string tone: highlighted ? "primary" : "neutral"
     property bool danger: tone === "danger"
+    property bool compact: false
     implicitHeight: 42
-    implicitWidth: Math.max(84, contentItem.implicitWidth + 32)
-    leftPadding: 16
-    rightPadding: 16
+    implicitWidth: Math.max(compact ? 60 : 84, contentItem.implicitWidth + leftPadding + rightPadding)
+    leftPadding: compact ? 10 : 16
+    rightPadding: leftPadding
     hoverEnabled: true
     font.family: Theme.bodyFont
     font.pixelSize: 13

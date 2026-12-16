@@ -135,11 +135,13 @@ cmake --build <scratch>/qt-task-actions -j1
 ctest --test-dir <scratch>/qt-task-actions --output-on-failure
 ```
 
-测试使用虚构任务和回环 HTTP 服务，检查两个结束入口、两个起录入口及两个停止入口的实际 JSON、弹窗打开后另一端切换任务的身份保留，以及两种 Qt 客户端对 HTTP 409 提示的读取。该测试不替代实体桌面、相机和录制验收。
+测试使用虚构任务和回环 HTTP 服务，检查两个结束入口、两个起录入口及停止录制的实际 JSON、弹窗打开后另一端切换任务的身份保留，以及两种 Qt 客户端对 HTTP 409 提示的读取。该测试不替代实体桌面、相机和录制验收。
 
 Qt 两个起录入口向 `/api/recording/start` 发送显示任务的 `task_id`，后端在录制转换锁内、暂停预览和预检之前核对。已变更的任务返回409，不分配Take或打断预览。旧脚本省略该字段时继续使用当前任务；显式提供的字段必须是非空字符串。主题、录制名和 `native_relaxed_preflight` 含义保持。
 
-Qt 停止入口携带各自显示的 `output_path` 和 `recording_mode`，旧HTTP接口将其传给已有本地/分布式管理器的锁内身份检查；过期请求返回409，不停止另一条录制或完成它的Take。采集和校准模式均使用实际返回的模式，不硬编码为capture。省略这两个字段的脚本保持原有停止当前录制语义；显式提供身份时两项均须为非空字符串。
+Spatial、Recorder 和跨页顶栏共用 Dashboard 的录制状态轮询和起停命令。停止请求携带同一份状态里的 `output_path` 和 `recording_mode`，本地或分布式管理器在锁内核对身份。过期请求返回 409，另一条 Take 保持原状态。旧脚本省略两个字段时仍可停止当前录制，显式提供时两项均须为非空字符串。
+
+Spatial 的 **Check** 调用 `GET /api/preflight?require_global_pose=false`，按普通采集要求检查默认输入。未带参数的 `GET /api/preflight` 保持原有全局位姿检查。两种方式均保留时钟、相机输入、话题与存储检查。手动检查的结果不替代实际起录时的预检。
 
 “Reject last take”确认窗口使用本项目原生ActionConfirmation组件，打开时复制任务ID、Take编号及显示名，后续轮询不替换确认目标。实际接受后将身份传入command及后端状态库锁内检查；过期确认返回409。重复相同作废决定保持原决定时间，修改原因可更新；原始数据不删除。重置地图沿用同一原生确认组件的原行为。
 

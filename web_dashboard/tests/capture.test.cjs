@@ -132,6 +132,62 @@ async function harness(initial=snapshot(),keepSession=false) {
   return value;
 }
 
+for(const background of ['calibration','task'])test(`a stalled ${background} cannot block Stop or cause a duplicate stop`,async()=>{
+  const c=await harness(snapshot('recording')),posts=[];
+  let release;
+  const stalled=new Promise(resolve=>{release=resolve;});
+  global.fetch=async(url,options)=>{
+    if(options.method==='POST'){
+      posts.push({url,body:JSON.parse(options.body)});
+      if(url!=='/api/mobile/stop')return stalled;
+      return response({state:'running'},202);
+    }
+    return response(url==='/api/tasks'?{tasks:[]}:snapshot('saved'));
+  };
+  const work=background==='calibration'?c.calibrate():c.action('/api/tasks/qa/activate');
+  try{
+    if(background==='calibration')await c.calibrate();
+    const stop=c.record('stop');
+    await c.record('stop');
+    assert.equal(await stop,true);
+    assert.equal(posts.length,2);
+    assert.equal(posts[1].url,'/api/mobile/stop');
+    assert.equal(posts[1].body.output_path,'/take/1');
+    assert.equal(c.status.value.state,'saved');
+    assert.equal(c.recordPending.value,null);
+  }finally{
+    release(background==='calibration'?response({message:'Mapper offline'},503):response({}));
+    await work;
+  }
+  assert.equal(c.error.value,'');
+  assert.equal(c.calibrationError.value,background==='calibration'?'Mapper offline':'');
+});
+
+test('returning to the foreground polls immediately and ignores an older in-flight status',async()=>{
+  sessionValues.clear();
+  const target=new EventTarget();
+  document.addEventListener=target.addEventListener.bind(target);
+  document.removeEventListener=target.removeEventListener.bind(target);
+  let release,reads=0;
+  global.fetch=async url=>{
+    if(url!=='/api/mobile/status')return response({tasks:[]});
+    if(++reads===1)return new Promise(resolve=>{release=resolve;});
+    return response(snapshot('recording'));
+  };
+  const live=liveCapture();
+  try{
+    target.dispatchEvent(new Event('visibilitychange'));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(live.value.status.value.state,'recording');
+    release(response(snapshot('idle')));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(live.value.status.value.state,'recording');
+  }finally{live.unmount();}
+  target.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(reads,2);
+  delete document.addEventListener;delete document.removeEventListener;
+});
+
 test('a stalled task list cannot lock Stop after a confirmed Start', async()=>{
   const c=await harness(),posts=[];
   let command,release;
@@ -366,21 +422,33 @@ for(const state of ['complete','interrupted','error'])test(`page reload resolves
   }finally{live.unmount();}
 });
 
-test('a slow receipt lookup does not hide an already received device status',async()=>{
+test('slow receipt lookup cannot pause live polling or overwrite a newer Take',async()=>{
   sessionValues.clear();
   sessionValues.set('insight-capture.record-command',JSON.stringify({command_id:'slow-receipt',action:'start',task_id:'qa',output_path:null}));
-  let release;
+  const timeout=global.setTimeout;
+  let release,pollAgain,reads=0,lookups=0;
+  global.setTimeout=(fn,ms,...args)=>{
+    if(ms===1500){pollAgain=fn;return;}
+    return timeout(fn,ms,...args);
+  };
   global.fetch=async(url)=>{
-    if(url.startsWith('/api/mobile/commands/'))return new Promise(resolve=>{release=resolve;});
-    return response(url==='/api/tasks'?{tasks:[]}:snapshot('saved'));
+    if(url.startsWith('/api/mobile/commands/')){lookups++;return new Promise(resolve=>{release=resolve;});}
+    if(url==='/api/mobile/status')return response(++reads===1?snapshot('saved'):snapshot('recording','qa','/take/2'));
+    return response({tasks:[]});
   };
   const live=liveCapture(),c=live.value;
   try{
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(c.online.value,true);assert.equal(c.status.value.state,'saved');
+    assert.equal(typeof pollAgain,'function');
+    await pollAgain();
+    assert.equal(c.status.value.state,'recording');assert.equal(lookups,1);
+    release(response({operation:{command_id:'slow-receipt',action:'start',state:'complete',error:null}}));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(c.status.value.output_path,'/take/2');
+    assert.equal(sessionValues.has('insight-capture.record-command'),false);
   }finally{
-    release?.(response({operation:{command_id:'slow-receipt',action:'start',state:'complete',error:null}}));
-    await new Promise(resolve=>setImmediate(resolve));live.unmount();
+    global.setTimeout=timeout;live.unmount();
   }
 });
 

@@ -1,4 +1,13 @@
 {
+  "正在读取任务": "Loading tasks",
+  "请在桌面端停止标定录制": "Stop calibration on desktop",
+  "正在校准": "Calibrating",
+  "待回传": "Ready to transfer",
+  "正在回传": "Transferring",
+  "正在合包": "Merging",
+  "已合包": "Merged",
+  "合包失败，原始数据已保留": "Merge failed. Originals retained.",
+  "回传状态暂时无法更新，将自动重试。": "Transfer status unavailable. Retrying automatically.",
   "名称由当前主板生成，换卡后自动跟随主板，不能修改。": "The name comes from this board and follows it when cards are swapped. It cannot be changed.",
   "设备名称由当前主板自动生成，不能修改": "The device name is generated from this board and cannot be changed",
   "三路总览": "Overview",

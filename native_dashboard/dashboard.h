@@ -77,6 +77,9 @@ class Dashboard : public QObject {
     Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
     Q_PROPERTY(QVariantList bags READ bags NOTIFY bagsChanged)
     Q_PROPERTY(QVariantMap state READ state NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap recordingStatus READ recordingStatus NOTIFY recordingStatusChanged)
+    Q_PROPERTY(bool captureLocked READ captureLocked NOTIFY stateChanged)
+    Q_PROPERTY(bool canStop READ canStop NOTIFY stateChanged)
     Q_PROPERTY(QString message READ message NOTIFY stateChanged)
     Q_PROPERTY(bool connected READ connected NOTIFY stateChanged)
     Q_PROPERTY(bool keepTrail READ keepTrail WRITE setKeepTrail NOTIFY stateChanged)
@@ -105,6 +108,10 @@ class Dashboard : public QObject {
         return false;
     }
     bool canResetMapping() const;
+    bool captureLocked() const;
+    bool canStop() const;
+    QVariantMap recordingStatus() const { return m_recordingStatus; }
+    Q_INVOKABLE void refreshRecording();
     double duration() const { return m_manifest["duration_s"].toDouble(); }
     int targetFps() const { return m_fps; }
     QVariantMap cameraAvailability() const { return m_cameraAvailability; }
@@ -124,6 +131,7 @@ class Dashboard : public QObject {
     void camerasChanged();
     void posesChanged();
     void stateChanged();
+    void recordingStatusChanged();
     void availabilityChanged();
     void localizationChanged();
 
@@ -153,7 +161,7 @@ class Dashboard : public QObject {
     QList<Pose *> m_poseOrder;
     QVariantList m_cameras, m_liveCameras, m_tasks, m_bags;
     QVariantList m_poseTrace;
-    QVariantMap m_state;
+    QVariantMap m_state, m_recordingStatus;
     QVariantMap m_cameraAvailability;
     QVariantMap m_localization, m_nativeVioFresh;
     QString m_message = "Connecting…", m_transportError, m_requestedPlayback;

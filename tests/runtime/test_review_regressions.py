@@ -364,6 +364,71 @@ def test_chrony_acl_change_failure_is_reported_not_raised(monkeypatch, failure):
     assert discovery._chronyc('allow', '169.254.10.2') is True
 
 
+@pytest.mark.parametrize("query,strict", [({}, True), ({"require_global_pose": "false"}, False)])
+def test_qt_check_matches_ordinary_capture_without_changing_headless_defaults(query, strict):
+    from insight_capture.api.routes.runtime import RuntimeRoutes
+
+    def evaluate(*, require_global_pose):
+        assert require_global_pose is strict
+        return {"ok": not strict, "warnings": [{"message": "fallback"}]}
+
+    service = SimpleNamespace(evaluate=evaluate, message=lambda _: "Need localization")
+    routes = RuntimeRoutes(SimpleNamespace(capture_preflight=service))
+    response = asyncio.run(routes._handle_preflight(SimpleNamespace(query=query)))
+    assert response.status == (422 if strict else 200)
+    report = json.loads(response.body)
+    assert report["warnings"][0]["message"] == "fallback"
+    assert ("公共地图定位未纳入检查" in report["message"]) is not strict
+
+
+def test_scoring_catalog_scan_does_not_block_status_or_replace_another_job(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from insight_capture.services.scoring import ScoringManager
+
+    scanning, release = threading.Event(), threading.Event()
+    def resolve(name):
+        if name == "slow":
+            scanning.set()
+            assert release.wait(5)
+        return tmp_path / name
+
+    manager = ScoringManager(tmp_path, tmp_path, bag_resolver=resolve)
+    monkeypatch.setattr(manager, "_worker", lambda job: None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(manager.run, "slow")
+        try:
+            assert scanning.wait(2)
+            assert pool.submit(lambda: manager.status).result(timeout=1) == {"status": "idle"}
+            assert manager.run("fast")
+        finally:
+            release.set()
+        assert not slow.result(timeout=2)
+    assert manager.status["bag_name"] == "fast"
+
+
+def test_integrity_scan_and_result_io_run_off_the_http_loop(tmp_path, monkeypatch):
+    from insight_capture.api.routes import recording
+
+    loop_thread = threading.get_ident()
+    def resolve(name):
+        assert threading.get_ident() != loop_thread
+        return tmp_path / name
+
+    def analyze(path, deep):
+        assert threading.get_ident() != loop_thread and deep
+        return {"ok": True}
+
+    async def body():
+        return {"bag_name": "saved"}
+
+    routes = RecordingRoutes(SimpleNamespace(bag_library=SimpleNamespace(resolve=resolve), results_root=tmp_path))
+    monkeypatch.setattr(recording, "analyze_bag", analyze)
+    response = asyncio.run(routes._handle_integrity_run(SimpleNamespace(can_read_body=True, json=body)))
+    assert response.status == 200
+    result = tmp_path / "integrity" / f"{BagLibrary._id_for_path(tmp_path / 'saved')}.json"
+    assert json.loads(result.read_text()) == {"ok": True}
+
+
 def test_scoring_run_reports_a_missing_bag_as_404(tmp_path):
     class Scoring:
         def run(self, bag_name, topic):

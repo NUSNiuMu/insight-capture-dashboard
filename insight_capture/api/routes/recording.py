@@ -511,27 +511,27 @@ class RecordingRoutes:
         if not bag_name or bag_name in (".", ".."):
             return web.json_response({"error": "Invalid bag name."}, status=400)
         try:
-            bag_path = self._bag_library().resolve(bag_name)
+            bag_path = await asyncio.to_thread(self._bag_library().resolve, bag_name)
         except FileNotFoundError:
             return web.json_response({"error": "Bag not found."}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        loop = asyncio.get_event_loop()
         try:
             # One MCAP pass checks source headers as well as counts. A recorder
             # clock alone cannot reveal unset or repeated source timestamps.
-            report = await loop.run_in_executor(
-                None, lambda: analyze_bag(bag_path, deep=True)
-            )
+            report = await asyncio.to_thread(analyze_bag, bag_path, deep=True)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=422)
+        await asyncio.to_thread(self._save_integrity_report, bag_path, report)
+        return web.json_response({"type": "integrity_report", **report})
+
+    def _save_integrity_report(self, bag_path, report) -> None:
         # Persisted next to scores/optimized so the bag catalog can surface a
         # per-bag integrity badge without re-scanning gigabytes per listing.
         bag_name = BagLibrary._id_for_path(bag_path)
         integrity_dir = self.context.results_root / "integrity"
         integrity_dir.mkdir(parents=True, exist_ok=True)
         (integrity_dir / f"{bag_name}.json").write_text(json.dumps(report, indent=2))
-        return web.json_response({"type": "integrity_report", **report})
 
     async def _handle_scoring_run(self, request: web.Request) -> web.Response:
         if request.can_read_body:

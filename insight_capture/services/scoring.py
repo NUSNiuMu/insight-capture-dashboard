@@ -67,11 +67,16 @@ class ScoringManager:
         with self._lock:
             if self._current_job and self._current_job.status == "running":
                 return False
-            resolved = (
-                self._bag_resolver(bag_name).resolve()
-                if self._bag_resolver is not None
-                else (self.rosbag_root / bag_name).resolve()
-            )
+        # Catalog discovery can walk slow storage. Status polling must not wait
+        # for that I/O, and another caller may claim the job in the meantime.
+        resolved = (
+            self._bag_resolver(bag_name).resolve()
+            if self._bag_resolver is not None
+            else (self.rosbag_root / bag_name).resolve()
+        )
+        with self._lock:
+            if self._current_job and self._current_job.status == "running":
+                return False
             job = _ScoringJob(
                 bag_name=bag_name,
                 bag_path=str(resolved),

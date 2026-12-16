@@ -90,13 +90,15 @@ PageFrame {
                 }
                 RowLayout {
                     Ui.Button {
+                        objectName: "bag-play"
                         text: "Play"
-                        enabled: !dashboard.state.recording
+                        enabled: !!shell && shell.liveIdle
                         onClicked: shell.openSpatial(String(modelData.id || modelData.name))
                     }
                     Ui.Button {
+                        objectName: "bag-integrity"
                         text: "Check integrity"
-                        enabled: !workspace.busy.integrity && !dashboard.state.recording
+                        enabled: !workspace.busy.integrity
                         onClicked: workspace.request("integrity", "/api/integrity/run", "POST", {
                                 "bag_name": String(modelData.id || modelData.name)
                             })
@@ -105,7 +107,7 @@ PageFrame {
                         objectName: "bag-delete"
                         tone: "danger"
                         text: workspace.busy.action && page.deleting === String(modelData.id || modelData.name) ? "Deleting…" : "Delete"
-                        enabled: !dashboard.state.recording && !workspace.busy.action
+                        enabled: !dashboard.captureLocked && !workspace.busy.action
                         onClicked: {
                             page.deleting = String(modelData.id || modelData.name);
                             removeDialog.title = "Delete “" + modelData.name + "”?";
@@ -135,6 +137,7 @@ PageFrame {
                 spacing: 8
                 Ui.Button {
                     objectName: "delete-confirm"
+                    enabled: !dashboard.captureLocked && !workspace.busy.action
                     tone: "danger"
                     text: "Delete"
                     onClicked: removeDialog.accept()
@@ -148,7 +151,7 @@ PageFrame {
         Label {
             text: "Permanently delete this recording?"
         }
-        onAccepted: shell.mutate("/api/rosbags/" + encodeURIComponent(page.deleting), {}, "DELETE")
+        onAccepted: if (!dashboard.captureLocked && page.deleting) shell.mutate("/api/rosbags/" + encodeURIComponent(page.deleting), {}, "DELETE")
         onRejected: page.deleting = ""
     }
 }

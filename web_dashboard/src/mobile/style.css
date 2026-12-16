@@ -89,6 +89,7 @@ select, input { width: 100%; min-height: 46px; border: 1px solid #7b8494; border
 .dock-recording .dock-status strong { color: #a52118; }
 .dock-status time { font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dock-task, .dock-take { color: #596273; }
+.dock-task { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bottom-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 5px 12px; }
 .bottom-nav .route-link { display: grid; justify-items: center; gap: 4px; padding: 7px; background: transparent; color: #697386; font-size: 0.75rem; border-radius: 12px; }
 .bottom-nav svg { width: 22px; height: 22px; }
@@ -205,9 +206,27 @@ dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .topbar, main { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
 .console-footer { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
 .section-title { gap: .5rem; flex-wrap: wrap; }
-@media (max-height: 480px) {
+@media (max-height: 480px) and (width < 480px) {
   .console-footer { position: static; transform: none; margin-inline: auto; }
   .console-shell main { padding-bottom: 18px; }
+}
+/* Short landscape viewports need the full height for video and a reachable Stop. */
+@media (max-height: 480px) and (min-width: 480px) {
+  .console-shell {
+    --rail: clamp(180px, 29vw, 224px);
+    max-width: 744px; margin-inline: auto; padding-right: var(--rail);
+  }
+  .console-shell main { padding-bottom: 18px; }
+  .console-footer {
+    left: auto; right: max(0px, (100% - 744px) / 2); width: var(--rail); transform: none;
+    max-height: 100%; overflow: auto; padding-top: env(safe-area-inset-top);
+    border-radius: 14px 14px 0 0;
+  }
+  .capture-dock { padding: 8px; }
+  .dock-active .dock-actions { flex: 1 1 100%; min-width: 0; }
+  .dock-active .dock-status { flex-basis: 100%; }
+  .bottom-nav { padding: 4px; }
+  .bottom-nav .route-link { padding: 6px 1px; }
 }
 @media (forced-colors: active) {
   button[aria-pressed="true"], .bottom-nav .route-link[aria-current="page"] { outline: 2px solid ButtonText; outline-offset: -3px; }

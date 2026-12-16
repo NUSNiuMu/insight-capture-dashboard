@@ -4,9 +4,9 @@
 
 Workspace::Workspace(QUrl server, QObject *parent) : QObject(parent), m_server(server) {
     m_clock.start();
-    for (const char *key : {"tasks","sessions","bags","scoring","scoringStart",
-            "optimization","optimizationInputs","runs",
-            "trajectories","recording","topics","directories","settings",
+    for (const char *key : {"tasks","sessions","bags","integrity","scoring","scoringStart","scoringIntegrity",
+            "optimization","optimizationInputs","optimizationAction","runs","restart",
+            "trajectories","topics","directories","settings",
             "health","optLog","action","savedRecordings"})
         m_viewData.insert(QString::fromLatin1(key), QVariant());
 }
@@ -69,7 +69,10 @@ void Workspace::request(const QString &key, const QString &path, const QString &
             return;
         }
         if (ok) {
-            if (method != "GET") invalidate();
+            if (key == "scoringStart") invalidate("scoring");
+            else if (key == "optimizationAction") invalidate("optimization");
+            else if (key == "integrity" || key == "scoringIntegrity") invalidate("bags");
+            else if (method != "GET") invalidate();
             m_fetchedAt[key] = m_clock.elapsed();
             m_paths[key] = path;
             // Notify only the updated namespace; cached hidden pages stay idle.

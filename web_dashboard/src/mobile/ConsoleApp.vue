@@ -6,7 +6,9 @@ import RecordsPage from './RecordsPage.vue';
 import TrajectoryPanel from './TrajectoryPanel.vue';
 import { useCapture, api, roleLabel, stateLabel, size, duration, takeDuration, deviceStage, deviceHint, cameraClocks, deviceClock, needsClockRecovery, savedCapture, calibrationStatus } from './useCapture.js';
 import { t, language, setLanguage } from './i18n.js';
-const {status,mapping,tasks,tasksError,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks}=useCapture();
+const route=ref(location.hash.slice(1)||'capture');
+const page=computed(()=>route.value.split('/')[0]);
+const {status,mapping,tasks,tasksError,loadingTasks,taskDraft,online,connectionFailed,pending,recordPending,error,busy,checkingCameraClock,calibrating,calibrationError,action,record,createAndActivateTask,deleteTask,deleteTake,leaveTaskCreation,synchronizeTime,calibrate,loadTasks}=useCapture(()=>page.value==='capture'||route.value==='settings/diagnostics');
 const endpoint=location.host;
 const selectedTask=ref(''),openedTaskId=ref(''),taskDialogKey=ref(0),fieldErrors=ref({}),fieldAnnouncement=ref('');
 let fieldFrame,announceTimer,taskOpenGeneration=0,releaseModalScroll;
@@ -39,8 +41,7 @@ function syncField(event){
 }
 
 const previewError=ref('');
-const route=ref(location.hash.slice(1)||'capture'),visible=ref(!document.hidden),dialog=ref(null),creating=ref(Boolean(taskDraft.value)),name=ref(taskDraft.value?.name||''),instruction=ref(taskDraft.value?.instruction||''),shell=ref(null),footer=ref(null);
-const page=computed(()=>route.value.split('/')[0]);
+const visible=ref(!document.hidden),dialog=ref(null),creating=ref(Boolean(taskDraft.value)),name=ref(taskDraft.value?.name||''),instruction=ref(taskDraft.value?.instruction||''),shell=ref(null),footer=ref(null);
 const savedTake=computed(()=>savedCapture(status.value));
 const saveLabel=computed(()=>t(savedTake.value?.state==='saved'?'两端已保存，待回传合包':'保存完成'));
 const uiState=computed(()=>recordPending.value==='start'?'starting':recordPending.value==='stop'?'saving':status.value?.state==='saved'&&!savedTake.value?'idle':status.value?.state);
@@ -49,7 +50,11 @@ const liveAlerts=computed(()=>['recording','saving'].includes(uiState.value)?sta
 const criticalAlert=computed(()=>liveAlerts.value.some(item=>item.severity==='critical'));
 const captureTake=computed(()=>active.value && (uiState.value!=='starting'||['reserved','starting','recording'].includes(status.value?.current_take?.state)) ? status.value?.current_take?.take_id : null);
 const captureError=computed(()=>uiState.value==='error'?status.value?.error:'');
-watch(active,value=>{if(value)previewError.value='';});
+watch(active,value=>{
+ if(!value)return;
+ previewError.value='';
+ if(dialog.value?.open)dialog.value.close();
+});
 const showDock=computed(()=>page.value==='capture'||active.value);
 const task=computed(()=>status.value?.task_status?.active?status.value.task_status.task:null);
 const elapsed=computed(()=>takeDuration(status.value?.current_take,status.value));
@@ -174,10 +179,12 @@ function showTaskDialog(){
 }
 async function openTasks(forceCreate=false){
  const generation=++taskOpenGeneration;
- await loadTasks().catch(()=>{});
  if(!canOpenTasks(generation))return;
+ loadTasks().then(()=>{
+  if(canOpenTasks(generation)&&!tasks.value.length&&!task.value)creating.value=true;
+ }).catch(()=>{});
  selectedTask.value=openedTaskId.value=task.value?.task_id||'';
- creating.value=forceCreate===true||Boolean(taskDraft.value)||!tasks.value.length;
+ creating.value=forceCreate===true||Boolean(taskDraft.value);
  taskDialogKey.value++;fieldErrors.value={};fieldAnnouncement.value='';
  cancelAnimationFrame(fieldFrame);clearTimeout(announceTimer);
  await nextTick();
@@ -251,10 +258,11 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <p v-if="page==='capture'&&nvmeStorage?.free_bytes!=null" class="section-description">{{t('Jetson NVMe 可用 {0}',size(nvmeStorage.free_bytes))}}</p>
 </div>
 <div v-show="page==='capture'">
-<section v-if="savedTake" class="card save-result"><strong role="status">Take {{savedTake.take_id}} · {{saveLabel}}</strong><a class="route-link secondary compact" :href="`#history/${savedTake.task_id}/${savedTake.take_id}`" @click="navigate(`history/${savedTake.task_id}/${savedTake.take_id}`,$event)">{{t('查看记录')}}</a></section>
+<section v-if="savedTake&&!active" class="card save-result"><strong role="status">Take {{savedTake.take_id}} · {{saveLabel}}</strong><a class="route-link secondary compact" :href="`#history/${savedTake.task_id}/${savedTake.take_id}`" @click="navigate(`history/${savedTake.task_id}/${savedTake.take_id}`,$event)">{{t('查看记录')}}</a></section>
 <CameraPreview v-show="route!=='capture/trajectory'" :preview="status?.preview||{}" :online="online" :recording="active" :active="page==='capture'&&route!=='capture/trajectory'&&visible&&status?.state!=='playback'" @notify="previewError=$event" @recovered="previewError=''"/>
 <TrajectoryPanel v-if="route==='capture/trajectory'"/>
-<section class="card calibration-card"><div class="section-title"><h2>{{t('校准与定位')}}</h2><button id="calibrate" class="secondary compact" :disabled="!online||!mapping||pending||['starting','saving','playback'].includes(status?.state)||!health[head?.name]?.ready" @click="calibrate">{{t('重新校准')}}</button></div>
+<section class="card calibration-card"><div class="section-title"><h2>{{t('校准与定位')}}</h2><button id="calibrate" class="secondary compact" :disabled="!online||calibrating||pending||!!recordPending||['starting','saving','playback'].includes(status?.state)||(status?.recording&&status.recording_mode!=='capture')||!health[head?.name]?.ready" @click="calibrate">{{t(calibrating?'正在校准':'重新校准')}}</button></div>
+<p v-if="calibrationError" class="issue error" role="alert">{{t(calibrationError)}}</p>
 <div v-for="item in calibration" :key="item.name" class="calibration-row"><span>{{item.label}}</span><strong :class="item.tone">{{item.text}}</strong></div>
 <p class="section-description">{{t('重新校准会重建公共地图。')}}</p><details class="secondary-details"><summary>{{t('校准说明')}}</summary>
 <p v-if="online&&headMap?.online&&headMap.map_update_hz!=null" class="section-description">{{t('建图更新 {0} Hz · 输入重连 {1} 次',headMap.map_update_hz,headMap.transport_renewals)}}</p>
@@ -305,8 +313,14 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <span v-if="captureTake" class="dock-take">Take {{captureTake}}</span>
 <time v-if="uiState!=='starting'">{{online?elapsed:'—'}}</time>
 </div>
-<div class="dock-actions"><button v-if="status?.state==='recording'" id="stop" class="danger" :disabled="pending||!online||status.recording_mode!=='capture'" @click="record('stop')">{{t('结束并保存')}}</button><button v-else id="start" class="primary" :disabled="busy||!online||!status?.preflight?.ok" @click="record('start')">{{t(uiState==='starting'?'正在准备':uiState==='saving'?'正在保存':'开始录制')}}</button></div>
+<div class="dock-actions">
+<button v-if="status?.state==='recording'" id="stop" class="danger" :disabled="!!recordPending||!online||status.recording_mode!=='capture'||!status.output_path" @click="record('stop')">{{t(recordPending==='stop'?'正在保存':status.recording_mode!=='capture'?'请在桌面端停止标定录制':'结束并保存')}}</button>
+<button v-else-if="!task&&!active&&online&&uiState!=='playback'" id="select-task" class="primary" aria-haspopup="dialog" :disabled="busy" @click="openTasks">{{t('选择任务')}}</button>
+<button v-else id="start" class="primary" :disabled="busy||!online||!task||uiState==='playback'||!status?.preflight?.ok" @click="record('start')">{{t(uiState==='starting'?'正在准备':uiState==='saving'?'正在保存':'开始录制')}}</button>
+</div>
 </section>
 <nav id="primary-navigation" tabindex="-1" class="bottom-nav" :aria-label="t('主导航')"><a class="route-link" :href="`#${item.id}`" v-for="item in [{id:'capture',label:'采集'},{id:'history',label:'记录'},{id:'settings',label:'设备'}]" :key="item.id" :aria-current="page===item.id?'page':undefined" @click="navigate(item.id,$event)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><template v-if="item.id==='capture'"><rect x="3" y="5" width="18" height="14" rx="4"/><circle cx="12" cy="12" r="3.5"/></template><template v-else-if="item.id==='history'"><path d="M4 7h6l2-3h8v16H4z"/><path d="M8 11h8M8 15h6"/></template><template v-else><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4M10 6h4"/></template></svg><span>{{t(item.label)}}</span></a></nav></footer>
-<dialog id="task-dialog" ref="dialog" aria-labelledby="task-dialog-title"><div class="section-title"><h2 id="task-dialog-title">{{t(creating?'新建任务':'选择任务')}}</h2><button class="icon-button" :aria-label="t('关闭')" @click="dialog.close()">×</button></div><p v-if="tasksError" class="issue warning">{{tasksError}}</p><p v-if="error" class="issue error" role="alert">{{error}}</p><template v-if="!creating"><form :key="`select-${taskDialogKey}`" @submit.prevent="selectTask(selectedTask)" @input="syncField" @change="syncField" @focusout="syncField" @invalid.capture="syncField"><label for="task-select">{{t('切换当前采集任务')}}</label><select id="task-select" name="task" v-model="selectedTask" :aria-invalid="!!fieldErrors['task-select']" :aria-describedby="fieldErrors['task-select']?'task-select-error':undefined" required :disabled="busy"><option value="" disabled>{{t('请选择任务')}}</option><option v-for="item in tasks" :key="item.task_id" :value="item.task_id">{{item.name}}</option></select><p v-if="fieldErrors['task-select']" id="task-select-error" class="field-error">{{t(fieldErrors['task-select'])}}</p><button id="activate-task" type="submit" class="primary" :disabled="busy||!online">{{t('切换')}}</button></form><button v-if="task" class="secondary" :disabled="busy" @click="endTask">{{t('结束当前任务')}}</button><button id="new-task" class="secondary" :disabled="busy" @click="creating=true">{{t(taskDraft?'继续未完成任务':'新建任务')}}</button></template><form v-else :key="`create-${taskDialogKey}`" @submit.prevent="createTask" @change="syncField" @input="syncField" @focusout="syncField" @invalid.capture="syncField"><button v-if="tasks.length" type="button" class="secondary compact" :disabled="pending" @click="creating=false">{{t('返回任务列表')}}</button><p v-if="taskDraft" class="section-description">{{t('任务操作尚未完成。重试会继续同一任务，不会重复新建。')}}</p><template v-if="taskDraft"><button type="button" class="secondary compact" :disabled="pending" @click="leaveCreation">{{t('结束创建流程')}}</button><p class="section-description">{{t('已创建的任务仍保留在任务列表。')}}</p></template><label for="task-input">{{t('任务名称')}}</label><input id="task-input" name="name" v-model="name" required maxlength="80" :aria-invalid="!!fieldErrors['task-input']" :aria-describedby="fieldErrors['task-input']?'task-input-error':undefined" :disabled="busy||!!taskDraft"><p v-if="fieldErrors['task-input']" id="task-input-error" class="field-error">{{t(fieldErrors['task-input'])}}</p><label for="task-instruction">{{t('任务说明')}}</label><textarea id="task-instruction" name="instruction" v-model="instruction" required maxlength="2000" :aria-invalid="!!fieldErrors['task-instruction']" :aria-describedby="fieldErrors['task-instruction']?'task-instruction-error':undefined" :disabled="busy||!!taskDraft"></textarea><p v-if="fieldErrors['task-instruction']" id="task-instruction-error" class="field-error">{{t(fieldErrors['task-instruction'])}}</p><div class="dialog-actions"><button type="button" class="secondary" @click="dialog.close()">{{t(taskDraft?'稍后继续':'取消')}}</button><button class="primary" :disabled="busy||!online">{{t(taskDraft?.created?'继续启用任务':taskDraft?'重试创建任务':'创建任务')}}</button></div></form><p class="visually-hidden" aria-live="polite">{{t(fieldAnnouncement)}}</p></dialog>
+<dialog id="task-dialog" ref="dialog" aria-labelledby="task-dialog-title"><div class="section-title"><h2 id="task-dialog-title">{{t(creating?'新建任务':'选择任务')}}</h2><button class="icon-button" :aria-label="t('关闭')" @click="dialog.close()">×</button></div><p v-if="tasksError" class="issue warning">{{tasksError}}</p><p v-if="error" class="issue error" role="alert">{{error}}</p><template v-if="!creating">
+<p v-if="loadingTasks&&!tasks.length" role="status">{{t('正在读取任务')}}</p>
+<form v-if="tasks.length" :key="`select-${taskDialogKey}`" @submit.prevent="selectTask(selectedTask)" @input="syncField" @change="syncField" @focusout="syncField" @invalid.capture="syncField"><label for="task-select">{{t('切换当前采集任务')}}</label><select id="task-select" name="task" v-model="selectedTask" :aria-invalid="!!fieldErrors['task-select']" :aria-describedby="fieldErrors['task-select']?'task-select-error':undefined" required :disabled="busy"><option value="" disabled>{{t('请选择任务')}}</option><option v-for="item in tasks" :key="item.task_id" :value="item.task_id">{{item.name}}</option></select><p v-if="fieldErrors['task-select']" id="task-select-error" class="field-error">{{t(fieldErrors['task-select'])}}</p><button id="activate-task" type="submit" class="primary" :disabled="busy||!online">{{t('切换')}}</button></form><button v-if="task" class="secondary" :disabled="busy" @click="endTask">{{t('结束当前任务')}}</button><button id="new-task" class="secondary" :disabled="busy" @click="creating=true">{{t(taskDraft?'继续未完成任务':'新建任务')}}</button></template><form v-else :key="`create-${taskDialogKey}`" @submit.prevent="createTask" @change="syncField" @input="syncField" @focusout="syncField" @invalid.capture="syncField"><button v-if="tasks.length" type="button" class="secondary compact" :disabled="pending" @click="creating=false">{{t('返回任务列表')}}</button><p v-if="taskDraft" class="section-description">{{t('任务操作尚未完成。重试会继续同一任务，不会重复新建。')}}</p><template v-if="taskDraft"><button type="button" class="secondary compact" :disabled="pending" @click="leaveCreation">{{t('结束创建流程')}}</button><p class="section-description">{{t('已创建的任务仍保留在任务列表。')}}</p></template><label for="task-input">{{t('任务名称')}}</label><input id="task-input" name="name" v-model="name" required maxlength="80" :aria-invalid="!!fieldErrors['task-input']" :aria-describedby="fieldErrors['task-input']?'task-input-error':undefined" :disabled="busy||!!taskDraft"><p v-if="fieldErrors['task-input']" id="task-input-error" class="field-error">{{t(fieldErrors['task-input'])}}</p><label for="task-instruction">{{t('任务说明')}}</label><textarea id="task-instruction" name="instruction" v-model="instruction" required maxlength="2000" :aria-invalid="!!fieldErrors['task-instruction']" :aria-describedby="fieldErrors['task-instruction']?'task-instruction-error':undefined" :disabled="busy||!!taskDraft"></textarea><p v-if="fieldErrors['task-instruction']" id="task-instruction-error" class="field-error">{{t(fieldErrors['task-instruction'])}}</p><div class="dialog-actions"><button type="button" class="secondary" @click="dialog.close()">{{t(taskDraft?'稍后继续':'取消')}}</button><button class="primary" :disabled="busy||!online">{{t(taskDraft?.created?'继续启用任务':taskDraft?'重试创建任务':'创建任务')}}</button></div></form><p class="visually-hidden" aria-live="polite">{{t(fieldAnnouncement)}}</p></dialog>
 </div></template>

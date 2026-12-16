@@ -15,6 +15,25 @@ const ready=build({stdin:{contents:`
  plugins:[{name:'actual-records-setup',setup(builder){builder.onLoad({filter:/\.vue$/},args=>{const{descriptor}=parse(fs.readFileSync(args.path,'utf8'),{filename:args.path});return{contents:compileScript(descriptor,{id:path.basename(args.path)}).content,loader:'js',resolveDir:path.dirname(args.path)};});}}]
 }).then(()=>{const{view}=require(outfile);fs.rmSync(dir,{recursive:true});return view;});
 
+test('a slow initial take list does not delay transfers or trigger a second take read',async()=>{
+ let release,details=0;
+ global.fetch=async url=>{
+  if(url==='/api/tasks/qa/recordings'){
+   details++;return new Promise(resolve=>{release=resolve;});
+  }
+  assert.equal(url,'/api/postprocessing/recordings');
+  return {ok:true,json:async()=>({enabled:true,recordings:[{phase:'copying'}]})};
+ };
+ const view=await ready,v=await view({route:'history/qa',tasks:[],status:null,online:true});
+ const timeout=global.setTimeout;global.setTimeout=()=>0;
+ try{
+  const initial=v.refresh(true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(details,1);assert.equal(v.transfers.value.recordings[0].phase,'copying');
+  release({ok:true,json:async()=>({task:{task_id:'qa'},takes:[]})});await initial;
+ }finally{global.setTimeout=timeout;}
+});
+
 test('an acknowledged merge survives a failed follow-up transfer read',async()=>{
  const commands=[];global.fetch=async url=>{assert.equal(url,'/api/postprocessing/recordings');return{ok:false,status:503,json:async()=>({error:'Temporary read failure'})};};
  const view=await ready,v=await view({route:'history',tasks:[],tasksError:'',status:null,busy:false,online:true,action:async(path,body)=>{commands.push({path,body});return true;}});
@@ -22,6 +41,7 @@ test('an acknowledged merge survives a failed follow-up transfer read',async()=>
  await v.merge('saved-session');
  assert.deepEqual(commands,[{path:'/api/postprocessing/merge',body:{session_id:'saved-session'}}]);
  assert.equal(v.transfers.value,cached,'A failed read must retain the previously loaded list for retry');
+ assert.equal(v.transferError.value,true);
 });
 
 test('a slow background list read cannot replace a newer post-merge state',async()=>{

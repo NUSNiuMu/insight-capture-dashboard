@@ -8,6 +8,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
@@ -44,6 +45,8 @@ int main(int argc, char **argv) {
     const QString fixtureOutput = "/bags/recording_a";
     QString fixtureMode = "vio_calibration";
     bool fixtureOperationBusy = false;
+    bool executorFailed = false, scoringDone = false, optimizing = false, checkPass = true;
+    QPointer<QTcpSocket> delayedIntegrity;
     QString stopResult, mergeState = "idle";
     const QString staging = "/bags/_staging/recording_a";
     QString fixtureTaskId = "task_a";
@@ -72,7 +75,18 @@ int main(int argc, char **argv) {
                     requestPaths.append(QString::fromUtf8(path));
                     data = {{"message", path == "/api/takes/current/reject" ? reviewMessage : message}};
                     status = 409;
-                    if (path == "/api/recording/stop" && !stopResult.isEmpty()) {
+                    if (path == "/api/integrity/run") {
+                        delayedIntegrity = socket;
+                        return;
+                    } else if (path == "/api/scoring/run") {
+                        scoringDone = true;
+                        status = 200;
+                        data = {{"status", "started"}};
+                    } else if (path.startsWith("/api/optimization/")) {
+                        optimizing = path.endsWith("/start");
+                        status = 200;
+                        data = {{"status", optimizing ? "running" : "idle"}};
+                    } else if (path == "/api/recording/stop" && !stopResult.isEmpty()) {
                         status = 200;
                         mergeState = stopResult;
                         fixtureRecording = mergeState == "finalizing";
@@ -80,6 +94,22 @@ int main(int argc, char **argv) {
                             {"output_path", fixtureOutput}, {"recording_mode", fixtureMode},
                             {"staging_path", staging}, {"merge_error", mergeState == "error" ? "MCAP incomplete" : ""}};
                     }
+                } else if (path == "/api/preflight?require_global_pose=false") {
+                    status = checkPass ? 200 : 422;
+                    data = {{"ok", checkPass}, {"message", checkPass ? "Ready" : "Clock unavailable"},
+                            {"warnings", QJsonArray{QJsonObject{{"message", "Fallback storage"}}}}};
+                } else if (path == "/api/rosbags?scope=all") {
+                    data = {{"bags", QJsonArray{QJsonObject{{"name", "First"}, {"id", "saved_a"}},
+                                               QJsonObject{{"name", "Second"}, {"id", "saved_b"}}}}};
+                } else if (path == "/api/optimization/inputs?bag_name=saved_a") {
+                    const QJsonObject stream{{"label", "Left"}, {"topic", "/image_left"}};
+                    const QJsonObject camera{{"label", "Head"}, {"name", "head"}, {"streams", QJsonArray{stream}}};
+                    data = {{"bag_name", "saved_a"}, {"cameras", QJsonArray{camera}}};
+                } else if (path == "/api/optimization/status") {
+                    data = {{"state", optimizing ? "running" : "idle"}};
+                } else if (path == "/api/scoring/status" && scoringDone) {
+                    data = {{"status", "done"}, {"bag_name", "saved_a"},
+                            {"result", QJsonObject{{"cameras", QJsonArray{}}}}};
                 } else if (path == "/api/cameras") {
                     data = {{"cameras", QJsonArray{QJsonObject{{"name", "egohalo"}},
                         QJsonObject{{"name", "insight1_b"}}}}};
@@ -99,11 +129,14 @@ int main(int argc, char **argv) {
                         {"staging_path", staging},
                         {"output_path", fixtureOutput}, {"recording_mode", fixtureMode},
                         {"operation_in_progress", fixtureOperationBusy},
+                        {"executor_failed", executorFailed},
                         {"task_status", QJsonObject{{"active", true},
                             {"task", QJsonObject{{"task_id", fixtureTaskId}}}}},
                         {"current_take", QJsonObject{{"task_id", fixtureTaskId}, {"take_id", fixtureTakeId}, {"task_name", fixtureTaskId}}}};
                 } else if (path == "/api/recording/topics") {
                     data = {{"topics", QJsonArray{"/camera"}}, {"default_selected_topics", QJsonArray{"/camera"}}};
+                } else if (path.startsWith("/api/recording/storage/directories")) {
+                    data = {{"parent", "/bags"}, {"selectable", true}, {"path", "/bags/task_a"}};
                 } else if (path == "/api/tasks") {
                     data = {{"active_task_id", fixtureTaskId},
                         {"tasks", QJsonArray{QJsonObject{{"task_id", "task_a"}, {"name", "Task A"}},
@@ -201,12 +234,26 @@ int main(int argc, char **argv) {
         qWarning() << "Recorder page not ready" << workspace.data() << workspace.errors();
         return 14;
     }
+    auto *recorder = named(root.get(), "recorder-page");
+    auto *clearTopics = named(root.get(), "topics-clear");
+    auto *defaults = named(root.get(), "topics-defaults");
+    if (!recorder || !clearTopics || !defaults) return 71;
+    auto catalog = workspace.data().value("topics").toMap();
+    catalog["topics"] = QStringList{"/camera", "/optional"};
+    workspace.viewData()->insert("topics", catalog);
+    QMetaObject::invokeMethod(clearTopics, "clicked");
+    catalog["topics"] = QStringList{"/camera", "/optional", "/debug"};
+    workspace.viewData()->insert("topics", catalog);
+    if (startButton->property("enabled").toBool()) return 72;
+    QMetaObject::invokeMethod(defaults, "clicked");
+    if (!startButton->property("enabled").toBool()) return 73;
+    named(root.get(), "recording-name")->setProperty("text", "my_take");
     if (!QMetaObject::invokeMethod(startButton, "clicked")) return 15;
     if (!waitFor([&] { return requests.size() == 4 && !workspace.busy().value("action").toBool(); })) return 16;
     const auto recorderStart = requests.last();
     const bool recorderStartBound = recorderStart.value("task_id") == "task_a" &&
         recorderStart.value("native_relaxed_preflight").toBool() &&
-        recorderStart.value("topics").toArray() == QJsonArray{"/camera"};
+        recorderStart.value("topics").toArray() == QJsonArray{"/camera"} && recorderStart.value("bag_name") == "my_take";
     fixtureRecording = true;
     if (!waitFor([&] { return dashboard.state().value("recording").toBool(); })) return 17;
     dashboard.command("stop");
@@ -218,6 +265,14 @@ int main(int argc, char **argv) {
         stopButton = named(root.get(), "recording-stop");
         return stopButton && stopButton->property("enabled").toBool();
     })) return 19;
+    if (!named(root.get(), "storage-up")->property("enabled").toBool() ||
+            named(root.get(), "storage-select")->property("enabled").toBool()) return 74;
+    const auto view = recorder->property("contentItem").value<QObject *>();
+    if (!view || !root->property("recorderStopVisible").toBool()) return 75;
+    view->setProperty("contentY", 600);
+    if (!waitFor([&] { return !root->property("recorderStopVisible").toBool(); })) return 76;
+    view->setProperty("contentY", 0);
+    if (!waitFor([&] { return root->property("recorderStopVisible").toBool(); })) return 77;
     if (!QMetaObject::invokeMethod(stopButton, "clicked")) return 20;
     if (!waitFor([&] { return requests.size() == 6 && !workspace.busy().value("action").toBool(); })) return 21;
     const auto recorderStop = requests.last();
@@ -296,7 +351,7 @@ int main(int argc, char **argv) {
     dashboard.command("stop");
     if (!waitFor([&] { return dashboard.state().value("mergeState") == "finalizing"
             && dashboard.state().value("recordingBusy").toBool()
-            && workspace.data().value("recording").toMap().value("merge_state") == "finalizing"
+            && dashboard.recordingStatus().value("merge_state") == "finalizing"
             && !stopButton->property("enabled").toBool(); })) return 46;
     fixtureRecording = false;
     mergeState = "error";
@@ -307,6 +362,62 @@ int main(int argc, char **argv) {
     if (!waitFor([&] { return selectedTask() == "task_b"; })) return 48;
     fixtureTaskId = "task_a";
     if (!waitFor([&] { return selectedTask() == "task_a"; })) return 49;
+    dashboard.command("check");
+    if (!waitFor([&] { return dashboard.state().value("checkOk").toBool()
+        && dashboard.state().value("checkMessage").toString().contains("Fallback storage"); })) return 68;
+    checkPass = false;
+    dashboard.command("check");
+    if (!waitFor([&] { return !dashboard.state().value("checkOk").toBool()
+        && dashboard.state().value("checkMessage").toString().contains("Clock unavailable"); })) return 69;
+    if (dashboard.captureLocked() || dashboard.state().value("checking").toBool()) return 70;
+
+    // A recording owns the capture controls, not the historical data viewers.
+    auto enabled = [&](const char *name, bool expected = true) {
+        const auto control = named(root.get(), name);
+        return control && control->property("enabled").toBool() == expected;
+    };
+    fixtureRecording = executorFailed = true;
+    mergeState = "idle";
+    dashboard.refreshRecording();
+    if (!waitFor([&] { return dashboard.canStop() && dashboard.state().value("executorFailed").toBool()
+            && enabled("session-task") && enabled("session-end", false); })) return 55;
+    root->setProperty("page", "bags");
+    if (!waitFor([&] { return enabled("bag-integrity") && enabled("bag-play", false)
+            && enabled("bag-delete", false); })) return 56;
+    root->setProperty("page", "scoring");
+    if (!waitFor([&] { return enabled("scoring-run"); })) return 57;
+    QMetaObject::invokeMethod(named(root.get(), "scoring-run"), "clicked");
+    if (!waitFor([&] {
+        auto scores = named(root.get(), "scoring-results");
+        return delayedIntegrity && scores && scores->property("result").toMap().contains("cameras");
+    })) return 58;
+    if (!dashboard.canStop() || !workspace.busy().value("scoringIntegrity").toBool()) return 59;
+    delayedIntegrity->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+    delayedIntegrity->disconnectFromHost();
+    if (!waitFor([&] { return workspace.data().value("scoringIntegrity").toMap().value("ok").toBool(); })) return 60;
+    named(root.get(), "scoring-bag")->setProperty("currentIndex", 1);
+    if (!waitFor([&] { return named(root.get(), "scoring-results")->property("result").isNull(); })) return 78;
+    root->setProperty("page", "optimization");
+    if (!waitFor([&] { return enabled("optimization-start"); })) return 61;
+    QMetaObject::invokeMethod(named(root.get(), "optimization-start"), "clicked");
+    if (!waitFor([&] { return enabled("optimization-stop"); }) ||
+            requests.last()["bag_name"] != "saved_a" || requests.last()["image_topic"] != "/image_left") return 62;
+    QMetaObject::invokeMethod(named(root.get(), "optimization-stop"), "clicked");
+    if (!waitFor([&] { return !optimizing && enabled("optimization-start"); })) return 63;
+    fixtureRecording = executorFailed = false;
+    mergeState = "finalizing";
+    dashboard.refreshRecording();
+    root->setProperty("page", "settings");
+    if (!waitFor([&] { return !dashboard.canStop() && dashboard.captureLocked()
+            && enabled("settings-restart", false) && enabled("mask-save", false); })) return 64;
+    mergeState = "saved";
+    dashboard.refreshRecording();
+    if (!waitFor([&] { return enabled("settings-restart") && !dashboard.captureLocked(); })) return 65;
+    QMetaObject::invokeMethod(named(root.get(), "settings-restart"), "clicked");
+    auto restart = named(root.get(), "restart-dialog");
+    if (!restart || !waitFor([&] { return restart->property("visible").toBool(); })) return 66;
+    QMetaObject::invokeMethod(restart, "accept");
+    if (!waitFor([&] { return workspace.errors().contains("restart") && enabled("settings-restart"); })) return 67;
     dashboard.shutdown();
     QJsonObject result{{"direct_body", direct}, {"dialog_body_after_task_change", confirmed},
         {"direct_task_bound", directBody}, {"dialog_task_bound", dialogBody},

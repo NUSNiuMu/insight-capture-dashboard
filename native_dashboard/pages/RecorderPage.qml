@@ -5,38 +5,38 @@ import "../ui" as Ui
 
 PageFrame {
     id: page
+    objectName: "recorder-page"
     property var shell
-    property var selected: []
-    property var known: []
-    property var status: workspace.data.recording || {}
+    // null follows the backend defaults. A manual choice survives temporary
+    // topic loss, but only topics in the current catalog can be submitted.
+    property var chosen: null
+    readonly property var known: catalog.topics || []
+    readonly property var selected: {
+        var wanted = chosen || catalog.default_selected_topics || [];
+        return known.filter(function (name) { return wanted.indexOf(name) >= 0; });
+    }
+    property var status: dashboard.recordingStatus
     property var catalog: workspace.data.topics || {}
     property var directories: workspace.data.directories || {}
     property var distributed: status.distributed || {}
     property bool finalizing: status.merge_state === "merging" || status.merge_state === "finalizing"
-    property bool locked: !!status.recording || finalizing || !!workspace.busy.action || !!dashboard.state.captureAction
-    property bool taskActive: !!(status.task_status || {}).active
-    property bool starting: false
+    property bool locked: dashboard.captureLocked || !!workspace.busy.action
+    readonly property var activeTask: (dashboard.state.task || {}).task || {}
+    property bool taskActive: !!(dashboard.state.task || {}).active && !!activeTask.task_id
+    property bool starting: dashboard.state.captureAction === "starting"
     heading: "Recorder"
     description: distributed.enabled ? "Ego records to SD; Jetson records the wrists. Merge later in Recordings." : "Choose topics and storage, then record."
     function browse(path) {
         workspace.request("directories", "/api/recording/storage/directories" + (path ? "?path=" + encodeURIComponent(path) : ""));
     }
-    function toggle(name, checked) {
-        var a = selected.slice(), i = a.indexOf(name);
-        if (checked && i < 0)
-            a.push(name);
-        if (!checked && i >= 0)
-            a.splice(i, 1);
-        selected = a;
-    }
-    function syncTopics() {
-        var topics = catalog.topics || [], previous = selected.slice(), old = known.slice();
-        selected = old.length ? topics.filter(function (t) {
-                return previous.indexOf(t) >= 0 || old.indexOf(t) < 0;
-            }) : (catalog.default_selected_topics || []).filter(function (t) {
-                return topics.indexOf(t) >= 0;
-            });
-        known = topics.slice();
+    function toggle(topics, checked) {
+        var wanted = (chosen || selected).slice();
+        topics.forEach(function (topic) {
+            var i = wanted.indexOf(topic.name);
+            if (checked && i < 0) wanted.push(topic.name);
+            if (!checked && i >= 0) wanted.splice(i, 1);
+        });
+        chosen = wanted;
     }
     Ui.Section {
         eyebrow: "01  CAPTURE"
@@ -48,19 +48,19 @@ PageFrame {
                 objectName: "recording-task"
                 Layout.fillWidth: true
                 model: dashboard.tasks
-                activeTaskId: ((page.status.task_status || {}).task || {}).task_id || ""
+                activeTaskId: page.activeTask.task_id || ""
                 enabled: !page.locked
             }
             Ui.Button {
                 objectName: "recording-enter-task"
                 text: "Use task"
                 highlighted: !page.taskActive
-                enabled: !page.locked && captureTask.count > 0 && !dashboard.playback
-                onClicked: shell.mutate("/api/tasks/" + encodeURIComponent(captureTask.currentValue) + "/activate")
+                enabled: !page.locked && !!captureTask.currentValue && !dashboard.playback && !dashboard.playbackBusy
+                onClicked: dashboard.command("task", captureTask.currentValue)
             }
         }
         Label {
-            text: page.taskActive ? "Task: " + (((page.status.task_status || {}).task || {}).name || "") : "Select a task first."
+            text: page.taskActive ? "Task: " + (page.activeTask.name || page.activeTask.task_id) : "Select a task first."
             color: page.taskActive ? Ui.Theme.secondary : Ui.Theme.red
             Layout.fillWidth: true
             wrapMode: Text.Wrap
@@ -78,28 +78,19 @@ PageFrame {
                 objectName: "recording-start"
                 text: page.starting ? "Starting…" : !page.taskActive ? "Select a task" : "Record"
                 highlighted: true
-                enabled: !page.locked && page.taskActive && page.selected.length > 0 && !dashboard.playback
+                enabled: !page.locked && (!page.taskActive || page.selected.length > 0) && !dashboard.playback && !dashboard.playbackBusy
                 onClicked: {
-                    var body = {
-                        "topics": page.selected,
-                        "task_id": ((page.status.task_status || {}).task || {}).task_id || "",
-                        "native_relaxed_preflight": true
-                    };
-                    if (name.text.trim())
-                        body.bag_name = name.text.trim();
-                    page.starting = true;
-                    shell.mutate("/api/recording/start", body);
+                    if (page.taskActive) dashboard.command("record", name.text, {"topics": page.selected});
+                    else shell.openTasks();
                 }
             }
             Ui.Button {
+                id: stopButton
                 objectName: "recording-stop"
                 tone: "danger"
-                text: "Stop"
-                enabled: !!page.status.recording && !page.finalizing && !page.status.operation_in_progress && !workspace.busy.action && !dashboard.state.captureAction
-                onClicked: shell.mutate("/api/recording/stop", {
-                        "output_path": page.status.output_path || "",
-                        "recording_mode": page.status.recording_mode || ""
-                    })
+                text: dashboard.state.captureAction === "stopping" ? "Stopping…" : "Stop"
+                enabled: dashboard.canStop
+                onClicked: dashboard.command("stop")
             }
             Ui.Button {
                 text: "Refresh"
@@ -237,14 +228,15 @@ PageFrame {
             }
             RowLayout {
                 Ui.Button {
+                    objectName: "storage-up"
                     text: "Up"
-                    enabled: !!page.directories.parent && !page.locked
+                    enabled: !!page.directories.parent
                     onClicked: page.browse(page.directories.parent)
                 }
                 Ui.Button {
                     objectName: "storage-select"
                     text: "Use folder"
-                    enabled: !!page.directories.selectable && !page.locked
+                    enabled: !!page.directories.selectable && !page.locked && !workspace.busy.directories
                     onClicked: shell.mutate("/api/recording/storage/select", {
                             "path": page.directories.path
                         })
@@ -258,7 +250,7 @@ PageFrame {
                     delegate: Ui.Button {
                         required property var modelData
                         text: modelData.name
-                        enabled: !!modelData.available && !page.locked
+                        enabled: !!modelData.available
                         onClicked: page.browse(modelData.path)
                     }
                 }
@@ -268,7 +260,7 @@ PageFrame {
                 delegate: Ui.Button {
                     required property var modelData
                     text: "▸ " + modelData.name
-                    enabled: !!modelData.writable && !page.locked
+                    enabled: !!modelData.writable
                     onClicked: page.browse(modelData.path)
                 }
             }
@@ -282,17 +274,19 @@ PageFrame {
         Ui.Button {
             text: "Select all"
             enabled: !page.locked
-            onClicked: page.selected = page.known.slice()
+            onClicked: page.chosen = page.known.slice()
         }
         Ui.Button {
+            objectName: "topics-clear"
             text: "Clear"
             enabled: !page.locked
-            onClicked: page.selected = []
+            onClicked: page.chosen = []
         }
         Ui.Button {
+            objectName: "topics-defaults"
             text: "Defaults"
             enabled: !page.locked
-            onClicked: page.selected = (page.catalog.default_selected_topics || []).slice()
+            onClicked: page.chosen = null
         }
     }
     Repeater {
@@ -313,17 +307,7 @@ PageFrame {
                     checked: (group.modelData.topics || []).length > 0 && (group.modelData.topics || []).every(function (t) {
                             return page.selected.indexOf(t.name) >= 0;
                         })
-                    onToggled: {
-                        var a = page.selected.slice();
-                        (group.modelData.topics || []).forEach(function (t) {
-                                var i = a.indexOf(t.name);
-                                if (checked && i < 0)
-                                    a.push(t.name);
-                                if (!checked && i >= 0)
-                                    a.splice(i, 1);
-                            });
-                        page.selected = a;
-                    }
+                    onToggled: page.toggle(group.modelData.topics || [], checked)
                 }
                 Repeater {
                     model: group.modelData.topics || []
@@ -333,19 +317,22 @@ PageFrame {
                         text: modelData.name + " · " + (modelData.type || "")
                         enabled: !page.locked && !(page.distributed.enabled && modelData.name.indexOf("/egohalo/") === 0)
                         checked: page.selected.indexOf(modelData.name) >= 0
-                        onToggled: page.toggle(modelData.name, checked)
+                        onToggled: page.toggle([modelData], checked)
                     }
                 }
             }
         }
     }
-    Connections {
-        target: workspace
-        function onCompleted(key, success) {
-            if (key === "action")
-                page.starting = false;
-            if (key === "topics" && success)
-                page.syncTopics();
+    // Keep a single accessible Stop as the recorder's long topic list scrolls.
+    Binding {
+        target: page.shell || null
+        property: "recorderStopVisible"
+        when: !!page.shell && page.visible
+        value: {
+            var view = page.contentItem;
+            if (!view || !view.contentItem) return false;
+            var y = stopButton.mapToItem(view.contentItem, 0, 0).y - view.contentY;
+            return y >= 0 && y + stopButton.height <= view.height;
         }
     }
 }
