@@ -399,8 +399,12 @@ class RecordingManager:
             try:
                 if self.topic_provider is None:
                     raise RuntimeError("Live ROS topic provider is unavailable")
-                topics = filter_recordable_live_topics(self.raw_config, self.topic_provider())
+                published = self.topic_provider()
+                topics = filter_recordable_live_topics(self.raw_config, published)
                 catalog = build_recording_topic_catalog(self.raw_config, topics, self.default_topics)
+                if "/camera/camera/infra1/image_raw/compressed" in published:
+                    # Expose the setup hint without adding an unassigned stream to recordings.
+                    catalog["default_infra_namespace"] = True
             except Exception as exc:
                 with self._lock:
                     self.topic_catalog = {

@@ -826,6 +826,8 @@
   "左手相机缺少图像和VIO数据": "Left wrist video and VIO are unavailable.",
   "头部相机缺少图像和VIO数据": "Head video and VIO are unavailable.",
   "{0}个必要录制话题无发布者": "{0} required recording streams are unavailable.",
+  "USB 相机地址冲突，请逐台连接并设置不同网段": "USB camera address conflict. Connect each camera separately and assign different subnets.",
+  "检测到出厂话题 /camera/camera，请核对双腕采集程序的命名空间": "Default /camera/camera stream detected. Check the namespaces used by the wrist capture processes.",
   "正在恢复采集": "Restoring capture",
   "下一条 Take {0}": "Next Take {0}",
   "快速检查通过": "Quick check passed",

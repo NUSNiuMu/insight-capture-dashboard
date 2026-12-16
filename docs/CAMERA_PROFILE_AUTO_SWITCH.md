@@ -21,6 +21,13 @@ Qt 和手机均可在 EgoHalo 四路总览与单只腕的画面之间切换。�
 
 旧域 20 配置沿用图像话题发现。两腕命名空间重复或报告的 ROS 域不一致时，系统等待。
 
+### 换入出厂配置的双腕
+
+1. 确认录制、保存、合包和回放空闲。若相机地址相同，逐台接入或将维护请求绑定到已核实的 USB 接口。先核对固件型号和两腕实际佩戴位置，再分配互不冲突的地址。两台设备的 USB 描述符、MAC 和出厂命名空间可能完全相同。
+2. 分别回读设备的 `/api/ip-config`、`/api/camera-config`、`/api/ros-domain-id` 和 `/api/dds-type`。接着检查 `/api/recording/status?camera_topics=1` 里的实际发布话题。若两腕仍共用 `/camera/camera/`，重启前先核对采集程序读取的文件。
+3. 部分 Insight1 的管理页保存到 `/app/insight_full_params.yaml`，但 `rv1126b_node` 使用产品配置和 `/userdata/rv1126b/config/user_params.json`。仅对已核实采用该配置的版本，在备份后合并用户字段 `camera_namespace`，右腕为 `insight1_a`，左腕为 `insight1_b`。保留其他字段、出厂配置和标定，在持有采集配置锁并复核空闲后重载对应腕的采集服务。回退时恢复原用户文件，原先无此文件则撤销新增字段。
+4. 验收两腕各自的 `infra1`、`infra2`、`imu`、`vio_image` 和 `vio_status`。检查六路预览、实际图像时间戳和时钟预检。更换实体后要重新确认公共地图与两腕的直接匹配，旧会话的静止保持不能代替新观测。
+
 ## 手动指定 UVC 左右
 
 普通 UVC 或需要固定左右时，在 Jetson 安装目录运行以下命令。先只插左腕，用第一条命令记下其 `port`，然后插上右腕。按实际输出替换示例端口。

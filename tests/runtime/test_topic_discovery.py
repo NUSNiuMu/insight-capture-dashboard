@@ -31,6 +31,15 @@ def test_published_snapshot_keeps_profile_filter_and_default_selection(tmp_path)
     provider.assert_called_once_with()
 
 
+def test_unassigned_infra_is_a_hint_and_never_selected(tmp_path):
+    provider = Mock(side_effect=[[TOPIC, '/camera/camera/infra1/image_raw/compressed'], [TOPIC]])
+    subject = manager(tmp_path, provider)
+    first = subject.current_topic_catalog()
+    assert first['default_infra_namespace'] and first['topics'] == [TOPIC]
+    assert 'default_infra_namespace' not in subject.refresh_topic_catalog(force=True)
+    assert provider.call_count == 2
+
+
 def test_graph_failure_invalidates_cached_admission_until_recovery(tmp_path):
     provider = Mock(side_effect=[[TOPIC], RuntimeError('input node unavailable'), []])
     subject = manager(tmp_path, provider)

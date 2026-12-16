@@ -120,6 +120,31 @@ def test_preflight_fault_matrix(tmp_path, monkeypatch, fault, code):
     if fault == 'distributed_ntp':
         assert r['distributed'] == {'ok': False, 'clocks': measured}
 
+def test_new_wrist_reports_setup_cause_without_new_admission_checks(tmp_path):
+    from insight_capture.runtime.discovery import CameraLink
+    now = time.monotonic()
+    names = ['insight1_a', 'insight1_b', 'egohalo']
+    topics = [f'/{name}/camera/infra1/image_raw/compressed' for name in names]
+    links = {CameraLink('usbA', 2, '10.2.1.2'), CameraLink('usbB', 3, '10.2.1.2')}
+    node = SimpleNamespace(
+        cameras=[SimpleNamespace(name=n, device_name=n, topic=t) for n, t in zip(names, topics)],
+        poses=[SimpleNamespace(name=n) for n in names], camera_inputs=SimpleNamespace(links=links),
+        camera_input_lock=threading.Lock(), camera_input_times={n: deque([now]) for n in names},
+        camera_liveness_times={n: now for n in names})
+    catalog = {'topics': topics[1:], 'default_infra_namespace': True}
+    manager = SimpleNamespace(rosbag_root=tmp_path, default_topics=topics, storage_status={},
+                              current_topic_catalog=lambda **kw: catalog)
+    check = CapturePreflight(node, manager)
+    issue, = check.evaluate(require_global_pose=False)['failures']
+    assert '地址冲突' in issue['message']
+    links.clear()
+    issue, = check.evaluate(require_global_pose=False)['failures']
+    assert '/camera/camera' in issue['message']
+    assert issue['code'] == 'recorder_topics_missing' and issue['details']['topics'] == topics[:1]
+    catalog['topics'] = topics
+    assert check.evaluate(require_global_pose=False)['ok']
+
+
 @pytest.mark.parametrize('difference,age,good', [(0, 0, True), (-2, 0, True), (1, 0, True), (-2.001, 0, False), (1.001, 0, False), (0, 2.1, False)])
 def test_image_epoch_boundaries(difference, age, good):
     n = SimpleNamespace(camera_input_lock=threading.Lock(), cameras=[SimpleNamespace(name='cam')])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import fcntl
 import ipaddress
@@ -56,6 +57,11 @@ def camera_links() -> set[CameraLink]:
                 # udev may rename/remove a link or assign its address mid-scan.
                 continue
     return links
+
+
+def duplicate_usb_addresses(links):
+    counts = Counter(link.address for link in links)
+    return {address for address, count in counts.items() if count > 1}
 
 
 def camera_link_generations(links):
@@ -118,9 +124,15 @@ def discover_camera(link, *, host=None):
 
 def discover_cameras(fallbacks=None):
     fallbacks = fallbacks or {}
+    links = camera_links()
+    duplicates = duplicate_usb_addresses(links)
 
     def probe(link):
         try:
+            # The HTTP client routes by IP. Duplicate leases can otherwise
+            # report the same physical camera on several USB ports.
+            if link.address in duplicates:
+                raise ValueError(f'Duplicate USB address {link.address}, configure distinct camera subnets')
             fallback = fallbacks.get(link)
             if fallback is None:
                 return discover_camera(link), None
@@ -130,7 +142,6 @@ def discover_cameras(fallbacks=None):
             return {**camera, 'usb_fallback': True}, None
         except Exception as exc:
             return None, {'interface': link.name, 'error': str(exc)}
-    links = camera_links()
     with ThreadPoolExecutor(max_workers=max(1, len(links))) as pool:
         results = list(pool.map(probe, links))
     return [camera for camera, _ in results if camera], [error for _, error in results if error]
@@ -160,8 +171,10 @@ def resolved_cameras(path=SNAPSHOT):
     if not 0 <= age <= 15:
         raise ValueError('USB camera discovery is stale')
     links = camera_links()
+    duplicates = duplicate_usb_addresses(links)
     return [camera for camera in payload['cameras']
-            if CameraLink(camera['name'], camera['index'], camera['address']) in links]
+            if camera['address'] not in duplicates
+            and CameraLink(camera['name'], camera['index'], camera['address']) in links]
 
 
 def resolved_camera_peers(previous):
@@ -170,7 +183,9 @@ def resolved_camera_peers(previous):
         peers = resolved_cameras()
     except (OSError, ValueError, KeyError):
         peers = []
-    generations = dict(camera_link_generations(camera_links()))
+    links = camera_links()
+    conflicts = duplicate_usb_addresses(links)
+    generations = dict(camera_link_generations(link for link in links if link.address not in conflicts))
     current, duplicates = {}, set()
     for peer in peers:
         name = peer['namespace']
@@ -198,7 +213,7 @@ def resolved_camera_peers(previous):
 
 def retain_verified_links(discovered, live, previous, namespaces):
     """Keep verified USB leases while their link identity is still present."""
-    claimed_addresses = {link.address for link in discovered.values()}
+    claimed_addresses = {link.address for link in discovered.values()} | duplicate_usb_addresses(live)
     retained = {
         name: link for name, link in previous.items()
         if name not in discovered and link in live and link.address not in claimed_addresses

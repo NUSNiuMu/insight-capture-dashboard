@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, Optional, Sequence
 
 from insight_capture.quality.topic_rates import OPTIONAL_RECORDING_TOPICS
+from insight_capture.runtime.discovery import duplicate_usb_addresses
 from insight_capture.runtime.recording.distributed import CameraClockNotReady
 from insight_capture.runtime.recording.storage import probe_recording_root
 from insight_capture.runtime.recording.recorder import VIO_CALIBRATION_CAMERA_NAMES
@@ -206,9 +207,19 @@ class CapturePreflight:
             if topic != "/tf_static" and topic not in available and topic not in required_topics
         )
         if missing:
-            failures.append(self._failure(
-                "recorder_topics_missing", f"{len(missing)}个必要录制话题无发布者", topics=missing
-            ))
+            issue = self._failure("recorder_topics_missing", f"{len(missing)}个必要录制话题无发布者", topics=missing)
+            links = getattr(getattr(self.node, "camera_inputs", None), "links", ())
+            if duplicate_usb_addresses(links):
+                issue["message"] = "USB 相机地址冲突，请逐台连接并设置不同网段"
+                failures.insert(0, issue)
+            elif catalog.get("default_infra_namespace") and any(
+                topic.startswith("/insight1_") and topic.endswith("/camera/infra1/image_raw/compressed")
+                for topic in missing
+            ):
+                issue["message"] = "检测到出厂话题 /camera/camera，请核对双腕采集程序的命名空间"
+                failures.insert(0, issue)
+            else:
+                failures.append(issue)
 
         distributed = None
         if not calibration_mode:

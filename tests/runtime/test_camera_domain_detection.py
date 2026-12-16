@@ -26,6 +26,38 @@ def test_camera_discovery_reads_valid_domain(monkeypatch, reported, expected):
     assert camera.get('ros_domain_id') == expected
 
 
+def test_repeated_usb_address_cannot_claim_a_role_on_another_port(monkeypatch, tmp_path):
+    head = discovery.CameraLink('head', 7, '10.3.1.2')
+    wrist = discovery.CameraLink('other', 8, head.address)
+    left = discovery.CameraLink('left', 9, '10.3.2.2')
+    links = {head, wrist, left}
+    probes = []
+
+    def probe(link):
+        probes.append(link)
+        return vars(link)
+
+    monkeypatch.setattr(discovery, 'camera_links', lambda: links)
+    monkeypatch.setattr(discovery, 'discover_camera', probe)
+    cameras, errors = discovery.discover_cameras()
+    assert probes == [left] and cameras == [vars(left)]
+    assert {item['interface'] for item in errors} == {'head', 'other'}
+    snapshot = tmp_path / 'before-reconnect.json'
+    snapshot.write_text(json.dumps({'monotonic_s': discovery.time.monotonic(),
+                                    'cameras': [vars(head), vars(left)]}))
+    assert discovery.resolved_cameras(snapshot) == [vars(left)]
+    read_snapshot = discovery.resolved_cameras
+    monkeypatch.setattr(discovery, 'resolved_cameras', lambda: [
+        dict(row, namespace=row['name'], host='10.3.2.1') for row in read_snapshot(snapshot)])
+    monkeypatch.setattr(discovery, 'camera_link_generations', lambda live: {(item, 1) for item in live})
+    previous = {'head': ((head, 1, '10.3.1.1'), dict(vars(head), namespace='head', host='10.3.1.1'))}
+    assert set(discovery.resolved_camera_peers(previous)) == {'left'}
+    assert discovery.retain_verified_links({}, links, {'head': head}, {'head'}) == {}
+    links.remove(wrist)
+    assert read_snapshot(snapshot) == [vars(head), vars(left)]
+    assert not discovery.discover_cameras()[1]
+
+
 def test_retains_detected_domain_only_on_the_same_usb_generation(monkeypatch):
     link = discovery.CameraLink('usb-wrist', 7, '169.254.20.2')
     peer = dict(vars(link), host='169.254.20.1', namespace='insight3_a', ros_domain_id=0)
