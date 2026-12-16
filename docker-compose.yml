@@ -64,9 +64,12 @@ services:
       - ${HOME}/.ssh:/root/.ssh:ro
 
     restart: unless-stopped
-    depends_on:
-      insight3-global-localizer:
-        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:$${DASHBOARD_PORT}/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
 
     # ── Resource limits ──────────────────────────────────────────────────────
     # This host has exactly 6 cores. Leave a thin 0.2-core reservation for the
@@ -122,7 +125,8 @@ services:
       - superglue-ipc:/run/superglue
     command: ["/usr/local/bin/insight_mapping", "/run/looper/mapping.sock"]
     healthcheck:
-      test: ["CMD", "test", "-S", "/run/looper/mapping.sock"]
+      # Single-client server. Verify a listener without taking the localizer's connection.
+      test: ["CMD", "grep", "-Eq", " 00010000 0001 01 [0-9]+ /run/looper/mapping[.]sock$$", "/proc/net/unix"]
       interval: 1s
       timeout: 1s
       retries: 10
@@ -143,8 +147,9 @@ services:
       - looper-ipc:/run/looper
     command: ["python3", "-u", "-m", "insight_capture.runtime.mapping.looper_node"]
     depends_on:
+      # Online inference retries per frame while TensorRT warms up.
       superglue-inference:
-        condition: service_healthy
+        condition: service_started
       insight9-sparse-mapper:
         condition: service_healthy
     stop_signal: SIGINT

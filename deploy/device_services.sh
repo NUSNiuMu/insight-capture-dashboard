@@ -27,8 +27,9 @@ PY
     export ROS_DOMAIN_ID="${values[0]}"
     optional_device_services=(device-domain-relay egohalo-stereo-rectifier recording-h264-encoder uvc-wrist-inputs)
     selected_device_services=("${values[@]:1}")
-    device_services=(superglue-inference insight9-sparse-mapper
-        "${selected_device_services[@]}" insight3-global-localizer insight-dashboard)
+    capture_services=(insight-dashboard "${selected_device_services[@]}")
+    localization_services=(superglue-inference insight9-sparse-mapper insight3-global-localizer)
+    device_services=("${capture_services[@]}" "${localization_services[@]}")
 }
 
 # Hold the same inode as the recorder across the idle check and every service change.
@@ -67,7 +68,7 @@ read_capture_state() {
     active_port="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' insight-dashboard 2>/dev/null \
         | sed -n 's/^DASHBOARD_PORT=//p' || true)"
     [[ "$active_port" =~ ^[0-9]{1,5}$ ]] || active_port="$PORT"
-    response="$(curl -fsS --max-time 15 "http://localhost:${active_port}/api/mobile/status")" || return
+    response="$(curl --noproxy '*' -fsS --max-time 15 "http://localhost:${active_port}/api/mobile/status")" || return
     capture_busy="$(python3 -c '
 import json, sys
 s = json.load(sys.stdin)
@@ -139,7 +140,11 @@ start_device_services() {
         docker compose stop "${inactive[@]}" || return
     fi
     # Explicit service names activate optional Compose services without a second profile switch.
-    docker compose up -d "${device_services[@]}"
+    docker compose up -d --no-deps "${capture_services[@]}" || return
+    if ! docker compose up -d "${localization_services[@]}"; then
+        [[ ${1:-} != release ]] || return 1
+        echo "WARNING: localization unavailable. Check docker compose logs and retry start. Raw capture still requires preflight." >&2
+    fi
 }
 
 stop_device_services() {
@@ -151,7 +156,7 @@ stop_device_services() {
 
 wait_for_backend_health() {
     local deadline=$(( $(date +%s) + 60 ))
-    until curl -sf --max-time 3 "http://localhost:${PORT}/healthz" >/dev/null 2>&1; do
+    until curl --noproxy '*' -sf --max-time 3 "http://localhost:${PORT}/healthz" >/dev/null 2>&1; do
         if (( $(date +%s) > deadline )); then
             echo "ERROR: backend did not come up within 60s. Check: docker compose logs -f" >&2
             return 1

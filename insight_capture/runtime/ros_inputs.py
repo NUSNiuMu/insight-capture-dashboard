@@ -4,7 +4,6 @@ import os
 import threading
 import traceback
 
-import rclpy
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
@@ -14,8 +13,9 @@ from insight_capture.runtime.ros.network import camera_transport_links, refresh_
 
 
 class CameraInputs:
-    def __init__(self, owner, *, before_reconnect=None):
+    def __init__(self, owner, *, before_reconnect=None, on_failure=None):
         self.owner = owner
+        self.on_failure = on_failure
         self.before_reconnect = before_reconnect
         self.domain = owner.context.get_domain_id()
         self.specs = []
@@ -74,13 +74,21 @@ class CameraInputs:
                       if self.node.count_publishers(name) > 0}
             return topics if with_types else list(topics)
 
+    def _fail(self, message):
+        if self.closed.is_set():
+            return
+        self.owner.get_logger().fatal(message + ":\n" + traceback.format_exc())
+        if self.on_failure is None:
+            # Standalone workers have no recorder to drain.
+            os._exit(1)
+        else:
+            self.on_failure()
+
     def _spin(self, executor):
         try:
             executor.spin()
         except Exception:
-            if not self.closed.is_set():
-                self.owner.get_logger().fatal("Camera input executor failed:\n" + traceback.format_exc())
-                os._exit(1)
+            self._fail("Camera input executor failed")
 
     def _start_executor(self):
         for node, executor in self._endpoints():
@@ -138,8 +146,8 @@ class CameraInputs:
                 try:
                     self.refresh(links)
                 except Exception:
-                    self.owner.get_logger().fatal("Camera input reconnection failed:\n" + traceback.format_exc())
-                    os._exit(1)
+                    self._fail("Camera input reconnection failed")
+                    return
 
     def close(self):
         if self.closed.is_set():

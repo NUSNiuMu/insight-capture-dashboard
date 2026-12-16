@@ -44,6 +44,8 @@ class CapturePreflight:
         global_capture = not (calibration_mode or raw_capture)
         failures = []
         warnings = []
+        if getattr(self.node, "executor_failed", False):
+            failures.append(self._failure("ros_executor_failed", "ROS 接入异常，保存完成后服务将自动恢复"))
         monitor = getattr(self.recording_manager, "clock_monitor", None)
         clocks = monitor.status() if monitor else None
         if clocks is not None and not clocks["ok"]:
@@ -115,6 +117,10 @@ class CapturePreflight:
         statuses = mapping.get("statuses") if isinstance(mapping, dict) else {}
         statuses = statuses if isinstance(statuses, dict) else {}
         insight9 = statuses.get("insight9") if isinstance(statuses.get("insight9"), dict) else {}
+        waiting = [name for name, status in statuses.items()
+                   if isinstance(status, dict) and status.get("state") == "waiting_for_inference"]
+        if waiting:
+            warnings.append(self._failure("inference_pending", "推理暂不可用，请复核定位质量", cameras=waiting))
         if (
             global_capture
             and self.require_mapping

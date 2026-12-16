@@ -43,8 +43,14 @@ class RecordingRoutes:
     async def _finalize_failed_recorder(self) -> None:
         if self.busy:
             return
+        failed = self._executor_failed
         status = await asyncio.to_thread(self.context.recording_manager.status)
+        # Read the failure flag before the snapshot. New starts are refused once
+        # it is set. An already admitted start, stop or save must finish first.
         if not status.get("recorder_failure") or status.get("merge_state") != "idle":
+            if (failed and not self.busy and not status["recording"]
+                    and status["merge_state"] not in {"finalizing", "merging"}):
+                self.context.restart_requested.set()
             return
         # The identity is checked under the manager lock, so a late observer
         # cannot stop a newer Take after another caller finishes this one.
@@ -82,6 +88,7 @@ class RecordingRoutes:
     def _recording_status_snapshot(self, *, camera_topics=False) -> dict[str, object]:
         payload = self.context.recording_manager.status()
         payload["operation_in_progress"] = self.busy
+        payload["executor_failed"] = self._executor_failed
         payload["upgrade_lock_supported"] = True
         monitor = getattr(self.context.recording_manager, "clock_monitor", None)
         payload["managed_camera_startup"] = bool(getattr(monitor, "config", {}).get("continuous_camera_clock"))
@@ -224,6 +231,7 @@ class RecordingRoutes:
 
         async def start_merge():
             async with self._transition:
+                self._require_executor()
                 return await asyncio.to_thread(admit)
 
         admission = asyncio.create_task(start_merge())
@@ -236,7 +244,16 @@ class RecordingRoutes:
             raise
         return web.json_response(result, status=202)
 
+    @property
+    def _executor_failed(self) -> bool:
+        return getattr(getattr(self.context, "node", None), "executor_failed", False)
+
+    def _require_executor(self):
+        if self._executor_failed:
+            raise RuntimeError("ROS 接入异常，请先保存当前录制，等待服务自动恢复。")
+
     async def _start_with_preflight(self, *, expected_task_id: str | None = None, **kwargs):
+        self._require_executor()
         if self.busy:
             raise RuntimeError("A recording operation is still running.")
         async with self._transition:

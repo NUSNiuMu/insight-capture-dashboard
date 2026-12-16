@@ -115,7 +115,11 @@ class ActiveQcMonitor:
             )
         calibration_mode = status.get("recording_mode") == "vio_calibration"
         now = time.monotonic()
-        if calibration_mode:
+        if getattr(self.node, "executor_failed", False):
+            # This reader can no longer provide evidence about the native writer.
+            self._observe("ros_executor_failed", True,
+                          "实时监测中断，请结束并保存本条后复检。服务将在保存后自动恢复。")
+        elif calibration_mode:
             # Dashboard rectified streams are intentionally absent. The
             # calibration start route already proves all four raw image
             # payloads, so stale rectified callbacks are not a camera fault.
@@ -155,7 +159,7 @@ class ActiveQcMonitor:
                     )
                     broken = (
                         not mapping_status.get("online")
-                        or mapping_status.get("state") == "error"
+                        or mapping_status.get("state") in {"error", "waiting_for_inference"}
                     )
                     if name != "insight9":
                         broken = broken or not mapping_status.get("localized")

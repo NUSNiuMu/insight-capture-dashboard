@@ -107,6 +107,7 @@ class ScoringManager:
                 output_json = scores_dir / f"{job.result_id}__{safe_name}.json"
 
                 cmd = [
+                    "nice", "-n", "5",
                     "/usr/bin/python3",
                     "-m", self._TRAJ_SCORE_MODULE,
                     job.bag_path,

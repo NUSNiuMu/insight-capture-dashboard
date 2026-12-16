@@ -8,7 +8,6 @@ import contextlib
 import os
 from pathlib import Path
 import threading
-import time
 import traceback
 
 try:
@@ -79,18 +78,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def _run_executor(executor: "MultiThreadedExecutor", node: PoseBridgeNode) -> None:
-    """Exit on executor failure so Docker can recover the ROS process."""
+    """Let the recorder watchdog drain the current Take before Docker recovery."""
 
     try:
         executor.spin()
     except (ExternalShutdownException, ShutdownException):
         return
     except Exception:
+        node.executor_failed = True
         node.get_logger().fatal(
-            "ROS executor thread crashed; exiting so the container restarts.\n"
+            "ROS executor failed. Restart deferred until capture and saving finish.\n"
             + traceback.format_exc()
         )
-        os._exit(1)
 
 
 def _warn_for_storage_fallback(
@@ -174,8 +173,8 @@ def main() -> None:
     try:
         # Inside the try so a failed bind still shuts the node down cleanly.
         server.start()
-        while rclpy.ok():
-            time.sleep(0.5)
+        while rclpy.ok() and not context.restart_requested.wait(0.5):
+            pass
     except KeyboardInterrupt:
         pass
     finally:

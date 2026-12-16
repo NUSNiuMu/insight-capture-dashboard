@@ -141,7 +141,12 @@ class LooperNode(Node):
         self.frames = {name: name + "_global_camera_center" for name in self.names}
         self.frames[self.head] = self.inputs[self.head]["mapping_camera_frame"]
         self.backend = LooperBackend(args.socket)
-        self.features = IpcSuperGlueBackend(Path(os.getenv("INSIGHT_SUPERGLUE_SOCKET") or "/run/superglue/matcher.sock"))
+        # Verify the request loop on the sole client connection before publishing status.
+        self.backend.request("stats")
+        self.features = IpcSuperGlueBackend(
+            Path(os.getenv("INSIGHT_SUPERGLUE_SOCKET") or "/run/superglue/matcher.sock"),
+            check_on_start=False,
+        )
         self.lock = threading.RLock()
         self.processing = threading.Lock()
         self.work = LatestViewQueue(self.names, primary=self.head)

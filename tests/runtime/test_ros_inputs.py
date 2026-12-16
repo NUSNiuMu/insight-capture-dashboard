@@ -72,3 +72,29 @@ def test_raw_input_has_its_own_executor_across_participant_refresh(monkeypatch):
     assert nodes[3][0].create_subscription.call_args == call(*raw_args, raw=True, callback_group=group)
     inputs.close()
     assert all(value.destroy_node.call_count == 1 for value, _ in nodes)
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_dashboard_input_failure_defers_exit_but_standalone_workers_restart(monkeypatch, reconnect):
+    pytest.importorskip("rclpy")
+    from insight_capture.runtime import ros_inputs
+    from insight_capture.runtime.ros.node import PoseBridgeNode
+
+    exit_process = Mock()
+    monkeypatch.setattr(ros_inputs.os, "_exit", exit_process)
+    monkeypatch.setattr(ros_inputs, "camera_transport_links", frozenset)
+    monkeypatch.setattr(ros_inputs.CameraInputs, "_create_node", Mock())
+    owner = SimpleNamespace(context=Mock(), get_logger=Mock(), executor_failed=False)
+    inputs = ros_inputs.CameraInputs(owner, on_failure=lambda: PoseBridgeNode._input_failed(owner))
+    if reconnect:
+        inputs._link_generations = None
+        inputs.closed.wait = Mock(side_effect=[False, True])
+        inputs.refresh = Mock(side_effect=RuntimeError("reconnect failed"))
+        inputs._monitor()
+    else:
+        inputs._spin(SimpleNamespace(spin=Mock(side_effect=RuntimeError("executor failed"))))
+    assert owner.executor_failed
+    exit_process.assert_not_called()
+    worker = ros_inputs.CameraInputs(owner)
+    worker._spin(SimpleNamespace(spin=Mock(side_effect=RuntimeError("executor failed"))))
+    exit_process.assert_called_once_with(1)

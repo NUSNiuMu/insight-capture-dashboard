@@ -54,6 +54,8 @@ def create_app(context: DashboardContext) -> web.Application:
     static = StaticRoutes(context)
 
     async def handle_health(_request: web.Request) -> web.Response:
+        if getattr(context.node, "executor_failed", False):
+            return web.json_response({"ok": False, "error": "ros_executor_failed"}, status=503)
         return web.json_response({"ok": True})
 
     app.router.add_get("/api/preview/webrtc", preview.websocket)

@@ -90,7 +90,11 @@ def test_switch_restores_config_and_services_on_failed_start(site):
     result = run("scripts/select_device.sh", "jetson-nx-egohalo")
     assert result.returncode and (site / "failed").exists()
     assert all(path.read_bytes() == data for path, data in old.items())
-    assert (site / "docker.log").read_text().count("compose up ") == 2
+    failed, restored, algorithms = [line for line in (site / "docker.log").read_text().splitlines()
+                                    if line.startswith("compose up ")]
+    assert "egohalo-stereo-rectifier" in failed
+    assert restored == "compose up -d --no-deps insight-dashboard device-domain-relay"
+    assert "insight3-global-localizer" in algorithms
     assert not (site / "unsafe").exists()
 
 
@@ -203,3 +207,43 @@ def test_desktop_launcher_uses_site_port_and_preserves_explicit_server(site, mon
     result = run(str(ROOT / "native_dashboard/run.sh"), *server)
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == (server or ["--fps", "30", "--fullscreen", "--server", "http://127.0.0.1:8899"])
+
+
+@pytest.mark.parametrize("entry", [
+    ("deploy/device_services.sh", "start"),
+    ("deploy/run_dashboard.sh",),
+    ("scripts/select_device.sh", "jetson-nx-egohalo-insight1"),
+])
+def test_localization_failure_does_not_rollback_working_capture(site, entry):
+    docker = site / "bin/docker"
+    docker.write_text(docker.read_text().replace('case "$*" in', '''
+if [[ "$*" == "compose up "* && "$*" == *superglue-inference* ]]; then exit 47; fi
+case "$*" in'''))
+    result = run(*entry)
+    assert result.returncode == 0, result.stderr
+    assert "localization unavailable" in result.stderr
+    capture, algorithms = [line for line in (site / "docker.log").read_text().splitlines()
+                           if line.startswith("compose up ")]
+    assert capture.startswith("compose up -d --no-deps insight-dashboard device-domain-relay")
+    assert "superglue" not in capture and "insight-dashboard" not in algorithms
+    assert "/healthz" in (site / "curl.log").read_text()
+    if entry[0] == "scripts/select_device.sh":
+        assert (site / "config/.device").read_text().strip() == entry[1]
+    with (site / "config/.capture-upgrade.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("compose", ["docker-compose.yml", "deploy/docker-compose.yml"])
+def test_capture_has_no_algorithm_startup_dependency(compose):
+    import yaml
+    services = yaml.safe_load((ROOT / compose).read_text())["services"]
+    assert not services["insight-dashboard"].get("depends_on")
+    assert "/healthz" in services["insight-dashboard"]["healthcheck"]["test"][-1]
+    deps = services["insight3-global-localizer"]["depends_on"]
+    assert deps["superglue-inference"]["condition"] == "service_started"
+    assert deps["insight9-sparse-mapper"]["condition"] == "service_healthy"
+    probe = services["insight9-sparse-mapper"]["healthcheck"]["test"]
+    assert probe[-1] == "/proc/net/unix"
+    for flags, code in [("00010000 0001 01", 0), ("00000000 0001 03", 1)]:
+        line = f"0000: 00000002 00000000 {flags} 42 /run/looper/mapping.sock\n"
+        assert subprocess.run([*probe[1:3], probe[3].replace("$$", "$")], input=line, text=True).returncode == code

@@ -97,6 +97,7 @@ class PoseBridgeNode(Node):
         if rclpy is None:
             raise RuntimeError("rclpy is required to run the web dashboard backend")
         super().__init__("insight_multi_camera_dashboard_web")
+        self.executor_failed = False
         self.events = DiagnosticEvents(self.get_logger())
         self._participant_watchdog = ParticipantWatchdog(self)
         self._recording_bridge = RecordingBridge(self)
@@ -266,7 +267,7 @@ class PoseBridgeNode(Node):
         self.create_timer(10.0, self._log_perf_summary, callback_group=self.ros_callback_group)
         self._mapping_stream.start()
         from insight_capture.runtime.ros_inputs import CameraInputs
-        self.camera_inputs = CameraInputs(self)
+        self.camera_inputs = CameraInputs(self, on_failure=self._input_failed)
         self._create_tf_static_relay()
         self._create_pose_subscriptions()
         self._create_camera_status_subscriptions()
@@ -594,6 +595,10 @@ class PoseBridgeNode(Node):
 
     def preview_requested(self) -> bool:
         return self._preview_manager.requested()
+
+    def _input_failed(self) -> None:
+        # The native rosbag2 process has its own DDS reader.
+        self.executor_failed = True
 
     def preview_status(self) -> Dict[str, object]:
         return {"configured_mode": self.runtime_mode, **self._preview_manager.status()}

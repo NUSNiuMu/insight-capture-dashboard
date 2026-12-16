@@ -41,9 +41,11 @@ class ImageFeatures:
 class IpcSuperGlueBackend:
     """通过本地 Unix socket 使用隔离的 TensorRT 推理 worker。"""
 
-    def __init__(self, socket_path: Path, *, timeout_sec: float = 30.0) -> None:
+    def __init__(self, socket_path: Path, *, timeout_sec: float = 30.0, check_on_start: bool = True) -> None:
         self._socket_path = Path(socket_path)
         self._timeout_sec = float(timeout_sec)
+        if not check_on_start:
+            return
         health = self.health()
         if not health.get("ok"):
             raise RuntimeError(f"SuperGlue inference worker is unhealthy: {health}")

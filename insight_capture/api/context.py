@@ -1,6 +1,7 @@
 """Explicit dependencies shared by dashboard HTTP adapters."""
 
 import asyncio
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -32,6 +33,7 @@ class DashboardContext:
     playback_configuration: Callable[
         [], tuple[list[dict[str, object]], list[dict[str, object]]]
     ]
+    restart_requested: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _image_capabilities_cache: Optional[Dict[str, object]] = field(default=None, init=False)
     _capture_transition_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 

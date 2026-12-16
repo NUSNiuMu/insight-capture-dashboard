@@ -233,7 +233,8 @@ def test_same_basename_scores_keep_separate_results(tmp_path, monkeypatch):
     manager = scoring.ScoringManager(tmp_path, tmp_path / 'results', bag_resolver=bags.__getitem__)
     monkeypatch.setattr(scoring.threading, 'Thread', lambda **kwargs: SimpleNamespace(start=lambda: None))
     def score(command, **kwargs):
-        Path(command[-1]).write_text(json.dumps({'source': command[3]}))
+        assert command[:3] == ['nice', '-n', '5']
+        Path(command[-1]).write_text(json.dumps({'source': command[command.index('-m') + 2]}))
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(scoring.subprocess, 'run', score)
     for key in bags:

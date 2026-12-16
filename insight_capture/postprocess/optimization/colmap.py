@@ -95,6 +95,7 @@ class OptimizationManager:
                 "colmap_log": f"/optimization-runs/{run_name}/colmap/images_{hz_label}hz/colmap.log",
             }
             cmd = [
+                "nice", "-n", "5",
                 sys.executable, "-u",  # force unbuffered stdout so step markers arrive immediately
                 "-m", "insight_capture.postprocess.optimization.pipeline",
                 "--bag", str(bag_path),

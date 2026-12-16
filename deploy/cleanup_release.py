@@ -31,11 +31,17 @@ def cleanup(root, release, services, installer=None, previous_inference=""):
     images = json.loads(docker("image", "inspect", f"insight-dashboard:{release}",
                                f"insight-loopervio:{release}", "insight-superglue-validation:25.04"))
     expected = {"insight9-sparse-mapper": images[1]["Id"], "superglue-inference": images[2]["Id"]}
-    running = {c["Config"]["Labels"]["com.docker.compose.service"] for c in containers
-               if c["State"]["Status"] == "running"
-               and c["State"].get("Health", {}).get("Status", "healthy") == "healthy"
-               and c["Image"] == expected.get(c["Config"]["Labels"]["com.docker.compose.service"], images[0]["Id"])}
-    if not set(services) <= running:
+    health = {}
+    for container in containers:
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        if container["Image"] != expected.get(service, images[0]["Id"]):
+            continue
+        state = container["State"]
+        if state["Status"] == "running":
+            health[service] = state.get("Health", {}).get("Status", "healthy")
+    pending = {name: health.get(name, "missing") for name in services if health.get(name) != "healthy"}
+    if pending:
+        report["not_ready"] = pending
         report["skipped"].append("New services are not all ready; old artifacts retained")
         return report
     ids = docker("ps", "--all", "--quiet").split()
@@ -90,3 +96,6 @@ if __name__ == "__main__":
                      args.installer.resolve() if args.installer else None, args.previous_inference)
     (args.root / ".upgrade-cleanup.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report.get("not_ready"):
+        # The installer can leave a cold engine warming up without holding the capture lock.
+        raise SystemExit(75 if set(report["not_ready"].values()) == {"starting"} else 69)

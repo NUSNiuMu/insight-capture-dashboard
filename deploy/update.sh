@@ -412,14 +412,10 @@ else
     sudo DASHBOARD_PORT="$PORT" bash "${SCRIPT_DIR}/deploy/install_camera_discovery.sh"
 fi
 source "${SCRIPT_DIR}/deploy/device_services.sh"
-# Keep the phone/API reachable while inference engines initialize.
-load_device_services
-prepare_recording_bind_source
-docker compose up -d --no-deps insight-dashboard
 services_started=true
-if ! start_device_services; then
+if ! start_device_services release; then
     services_started=false
-    log "WARNING: one or more localization services are still unavailable; check docker compose logs. The recording API remains available."
+    log "WARNING: service startup incomplete. Check docker compose ps and logs."
 fi
 
 log "Waiting for the backend to become healthy on :${PORT} ..."
@@ -461,13 +457,18 @@ if "$full_release"; then
     done
 fi
 
-log "Removing superseded Release images and installation packages ..."
-python3 "$SCRIPT_DIR/deploy/cleanup_release.py" "${SCRIPT_DIR}" "${version}" \
+log "Checking replacement services before removing previous Release files ..."
+if python3 "$SCRIPT_DIR/deploy/cleanup_release.py" "${SCRIPT_DIR}" "${version}" \
     --installer "${INSIGHT_RELEASE_INSTALLER:-${tarball}}" \
-    --previous-inference "${previous_inference}" --services "${device_services[@]}" \
-    || log "WARNING: cleanup was incomplete; the new services remain installed."
-
-delete_superseded_runtime
+    --previous-inference "${previous_inference}" --services "${device_services[@]}"; then
+    delete_superseded_runtime
+else
+    case $? in
+        75) log "WARNING: services are warming up. Previous Release files are retained. Check docker compose ps." ;;
+        69) die "Supporting services are not healthy. Previous Release files are retained." ;;
+        *) log "WARNING: cleanup was incomplete. Previous runtime files are retained." ;;
+    esac
+fi
 
 log "Done. Dashboard is running ${IMAGE_NAME}:${version} on port ${PORT}."
 log "On the Jetson desktop, launch ./native_dashboard/run.sh."

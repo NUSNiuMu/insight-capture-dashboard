@@ -56,6 +56,19 @@ if a and a[0]=='load':
             try: fcntl.flock(f,fcntl.LOCK_SH|fcntl.LOCK_NB)
             except BlockingIOError: (p/'locked-during-load').touch()
     (p/'loaded').touch(); print('Loaded image: insight-dashboard:v2.1.1'); sys.exit(0)
+if os.environ.get('QA_FULL_RELEASE')=='1':
+    services = ['insight-dashboard','insight9-sparse-mapper','superglue-inference','insight3-global-localizer']
+    if a == ['compose','ps','--all','--quiet']: print(*services); sys.exit(0)
+    if a == ['inspect', *services]:
+        health=(p/'inference-state').read_text() if (p/'inference-state').exists() else 'healthy'
+        print(json.dumps([{'Config':{'Labels':{'com.docker.compose.service':name}},
+                           'Image':str(index % 3), 'State':{'Status':'running','Health':{
+                            'Status':health if name=='superglue-inference' else 'healthy'}}}
+                          for index,name in enumerate(services)])); sys.exit(0)
+    if a[:2]==['image','inspect'] and len(a)==5 and '--format' not in a:
+        print(json.dumps([{'Id':str(i)} for i in range(3)])); sys.exit(0)
+    if a == ['ps','--all','--quiet']: sys.exit(0)
+    if a[:2]==['image','ls']: (p/'release-verified').touch(); sys.exit(0)
 if a[:2]==['image','inspect']:
     print('test-revision' if any('org.opencontainers.image.revision' in value for value in a) else 'sha256:test')
     sys.exit(0)
@@ -91,14 +104,16 @@ if a[:1]==['cp'] and a[1].startswith('qa-runtime:'):
     sys.exit(0)
 if os.environ.get('QA_FULL_RELEASE')=='1':
     if a and a[0]=='run' and any(value.endswith('/migrate_release.py') for value in a):
+        if '--check' not in a: (p/'config/cameras.json').write_text(json.dumps({'ros_domain_id':0,'cameras':[]}))
         if '--check' in a:
             assert any(value.endswith(':/installation:ro') for value in a)
             assert not (p/'service-stopped').exists()
             if (p/'invalid-config').exists(): sys.exit(1)
             (p/'migration-checked').touch()
         sys.exit(0)
+    if a[:2]==['compose','stop']: sys.exit(0)
     if a[:2]==['compose','up']: sys.exit(0)
-    if a[:2]==['compose','ps'] and '--services' in a: print('insight-dashboard')
+    if a[:2]==['compose','ps'] and '--services' in a: print(*services, sep=chr(10))
     if a[:2]==['compose','ps']: sys.exit(0)
 # Stop the older internal path at host migration.
 sys.exit(73)
@@ -201,12 +216,8 @@ def full_release(installation):
     deploy = installation / "fixture-image/deploy"
     for script in ("install_camera_discovery", "host_setup", "install_camera_profiles"):
         (deploy / f"{script}.sh").write_text(f'test "$DASHBOARD_PORT" = 8875 || exit 1\ntouch {script}\n')
-    (deploy / "device_services.sh").write_text(
-        "load_device_services() { device_services=(insight-dashboard); }\n"
-        "prepare_recording_bind_source() { :; }\n"
-        "start_device_services() { :; }\n"
-    )
-    (deploy / "cleanup_release.py").write_text('from pathlib import Path\nPath("release-verified").touch()\n')
+    for helper in ("device_services.sh", "cleanup_release.py"):
+        shutil.copy(ROOT / "deploy" / helper, deploy / helper)
     for name, body in (
         ("sudo", 'exec env "$@"'),
         ("systemctl", '[[ "$1" != --user ]]'),
@@ -234,6 +245,19 @@ def test_one_release_path_installs_host_and_application(full_release, first_inst
         assert (full_release / "config/seeded.json").exists()
     else:
         assert (full_release / "config/calibration.json").read_text() == '{"site": "unchanged"}\n'
+
+
+@pytest.mark.parametrize("state,success", [("starting", True), ("unhealthy", False)])
+def test_release_retains_previous_runtime_until_inference_ready(full_release, state, success):
+    (full_release / "inference-state").write_text(state)
+    result = run_installer(full_release, full_release=True)
+    assert (result.returncode == 0) == success, result.stdout + result.stderr
+    assert "Previous Release files are retained" in result.stdout + result.stderr
+    assert not (full_release / "release-verified").exists()
+    assert list(full_release.glob(".update.*/previous/docker-compose.yml"))
+    report = json.loads((full_release / ".upgrade-cleanup.json").read_text())
+    assert report["not_ready"] == {"superglue-inference": state}
+    assert (full_release / "install_camera_profiles").exists()
 
 
 def test_invalid_release_config_aborts_before_service_stop(full_release):
