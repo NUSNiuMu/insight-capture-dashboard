@@ -7,6 +7,11 @@ import numpy as np
 from .geometry import PoseSample
 
 
+GRAVITY_M_S2 = 9.81
+MOTION_ACCELERATION_M_S2 = 1.5
+ACCELERATION_CHANGE_M_S2 = 2.5
+
+
 class FrameOdometry:
     def __init__(self):
         self.imu = deque(maxlen=1000)
@@ -19,12 +24,14 @@ class FrameOdometry:
     def add_imu(self, stamp, acceleration):
         magnitude = float(np.linalg.norm(acceleration))
         if np.isfinite(magnitude):
-            self.imu.append((stamp, magnitude))
+            self.imu.append((stamp, magnitude, tuple(acceleration)))
 
     def reset_motion(self):
         """Discard velocity across a transport gap, retaining the coordinate offset."""
         self.last = self.velocity = None
         self.drift = self.last_revision_ns = None
+        self.last_acceleration_ns = None
+        self.previous_force = None
         self.interval = self.acceleration = 0.
         self.revision_streak = 0
         self.diagnostics = {"revision_count": self.revisions, "translation_revision": False,
@@ -41,7 +48,8 @@ class FrameOdometry:
         revision = self.last_revision_ns
         if revision is not None and drift.start_ns < revision <= drift.end_ns:
             return False
-        if age <= 200_000_000 and (revision is None or drift.start_ns >= revision):
+        if (age <= 200_000_000 and (revision is None or drift.start_ns >= revision)
+                and (self.last_acceleration_ns is None or drift.end_ns > self.last_acceleration_ns)):
             self.drift = drift
         return True
 
@@ -75,8 +83,23 @@ class FrameOdometry:
             dt = (sample.stamp_ns - self.last.stamp_ns) / 1e9
             while self.imu and self.imu[0][0] < self.last.stamp_ns:
                 self.imu.popleft()
-            acceleration = max((a for t, a in self.imu if self.last.stamp_ns <= t <= sample.stamp_ns),
-                               default=0.) + 9.81
+            readings = [(m, v) for t, m, v in self.imu if self.last.stamp_ns <= t <= sample.stamp_ns]
+            acceleration = max((m for m, _ in readings), default=0.) + GRAVITY_M_S2
+            # Even with unchanged SDK velocity, the hand can start moving
+            # along the drift axis. Use the frame mean to avoid reacting to
+            # one noisy IMU sample. Remember it across late stereo callbacks.
+            previous_force = self.previous_force
+            self.previous_force = None
+            if len(readings) >= 3 and dt <= .06:
+                force = np.mean([v for _, v in readings], axis=0)
+                # A lateral start barely changes |a|. A rapid rotation also
+                # changes this vector and prudently releases the velocity limit.
+                if (abs(np.linalg.norm(force) - GRAVITY_M_S2) > MOTION_ACCELERATION_M_S2 or
+                        (previous_force is not None and
+                         np.linalg.norm(force - previous_force) > ACCELERATION_CHANGE_M_S2)):
+                    self.last_acceleration_ns = sample.stamp_ns
+                    self.drift = None
+                self.previous_force = force
             # Offset cancels here. Take the SDK displacement before adjusting it.
             measured = position - self.last.translation
             if self.velocity is not None:

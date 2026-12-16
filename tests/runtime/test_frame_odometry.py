@@ -72,6 +72,42 @@ def test_new_gesture_cancels_stereo_limit_immediately(change):
     assert stream.drift is None
 
 
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("acceleration", [3., 6.])
+def test_acceleration_after_stereo_exposure_preserves_a_same_direction_reach(late, acceleration):
+    _, stream = trace(np.arange(8) * .05)
+    for i in range(1, 14):
+        stream.add_imu(pose(7, 0.).stamp_ns + i * 2_500_000, [0., 0., 9.81])
+    stream.update(pose(8, .40))
+    end = stream.last.stamp_ns
+    check = Drift(0, end, np.array([1.5, 0., 0.]), 0., 80)
+    if not late:
+        assert stream.check_drift(check)
+    # Motion starts in the same direction. The reported SDK speed alone
+    # cannot distinguish it from the preceding drift.
+    for i in range(1, 14):
+        stream.add_imu(end + i * 2_500_000, [acceleration, 0., 9.81])
+    assert stream.update(pose(9, .45)).translation[0] == pytest.approx(.45)
+    if late:
+        assert stream.check_drift(check)  # Still valid evidence about the past.
+    assert stream.drift is None
+    assert stream.update(pose(10, .50)).translation[0] == pytest.approx(.50)
+    assert stream.stereo_adjustments == 0
+
+
+def test_future_imu_and_an_isolated_peak_do_not_cancel_stereo():
+    _, stream = trace(np.arange(9) * .05)
+    end = stream.last.stamp_ns
+    assert stream.check_drift(Drift(0, end, np.array([1.5, 0., 0.]), 0., 80))
+    for i in range(1, 27):
+        stream.add_imu(end + i * 2_500_000, [0., 0., 15. if i == 1 or i > 13 else 9.81])
+    assert stream.update(pose(9, .45)).translation[0] == pytest.approx(.40)
+    assert stream.update(pose(10, .50)).translation[0] == pytest.approx(.45)
+    assert stream.stereo_adjustments == 1
+    stream.reset_motion()
+    assert stream.last_acceleration_ns is None
+
+
 def test_stereo_check_cannot_cross_a_revision_or_input_reset():
     _, stream = trace(np.arange(9) / 30.)
     check = Drift(0, stream.last.stamp_ns, np.array([1., 0., 0.]), .01, 33)
