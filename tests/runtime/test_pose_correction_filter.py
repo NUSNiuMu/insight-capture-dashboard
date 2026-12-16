@@ -144,4 +144,28 @@ def test_jump_requires_a_consistent_fresh_exposure(change):
     assert not f.observe(target, origin, stamp, stamp, wrist=True, verified=True)
     np.testing.assert_allclose(f.posterior, origin)
     assert f.observe(target, origin, stamp + 1, stamp + 1, wrist=True, verified=True)
-    np.testing.assert_allclose(f.posterior, target)
+    assert f.pending is None and f.source_ns == stamp + 1
+    assert 0. < f.posterior[0, 3] < .0001
+
+
+def test_repeated_biased_views_do_not_reset_a_continuous_wrist():
+    f = PoseCorrectionFilter()
+    origin, biased = np.eye(4), np.eye(4)
+    biased[0, 3] = .065
+    assert f.observe(origin, origin, 0, 0, wrist=True)
+    for i in range(1, 101):
+        stamp = i * 100_000_000
+        if i % 10 == 0:
+            accepted = f.observe(biased, origin, stamp, stamp, wrist=True, verified=True)
+            assert accepted == (i % 20 == 0)
+        assert abs(f.output(origin, stamp)[0, 3]) < .0002
+    assert 0. < f.posterior[0, 3] < .0002
+    saved = f.posterior.copy()
+    for source in (stamp, stamp - 1):
+        assert not f.observe(biased, origin, stamp, source, wrist=True, verified=True)
+        assert f.diagnostics["reason"] == "stale_observation"
+        np.testing.assert_allclose(f.posterior, saved)
+    # A real discontinuity must still allow an independent alignment.
+    f.break_continuity()
+    assert f.observe(biased, origin, stamp + 1, stamp + 1, wrist=True, verified=True)
+    np.testing.assert_allclose(f.posterior, biased)

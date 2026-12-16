@@ -119,6 +119,10 @@ class PoseCorrectionFilter:
 
     def observe(self, correction, native, stamp, source_ns, *, verified=False, holding=False, wrist=False,
                 translation_sigma_m=0., rotation_sigma_rad=0.):
+        if wrist and self.valid and source_ns <= self.source_ns:
+            # Reprocessing an old exposure must use revise(), never a new anchor.
+            self.reject("stale_observation")
+            return False
         # Retain the existing noise floor for older backends and close,
         # well-conditioned observations. Weak depth geometry gets less weight.
         noise = np.maximum(self.measurement_noise,
@@ -143,7 +147,8 @@ class PoseCorrectionFilter:
                 self._decision = {"mode": "stationary_confirmed" if accepted else "stationary_disagreement",
                                   "accepted": accepted, "innovation_mm": distance * 1000}
                 return accepted
-            if wrist and self.valid and self.view_weight < 1. and source_ns > self.source_ns:
+            repeated_view = wrist and self.valid and self.view_weight < 1.
+            if repeated_view:
                 # Two reference frames can share the same biased landmarks.
                 # A jump inconsistent with continuous VIO needs a distinct
                 # exposure, not another refit of either image.
@@ -157,11 +162,14 @@ class PoseCorrectionFilter:
                         self._decision = {"mode": "awaiting_confirmation", "accepted": False,
                                           "innovation_mm": distance * 1000, "innovation_chi2": nis}
                         return False
-                elif nis > 9.:
+                if nis > 9.:
                     noise *= nis / 9.
             # A large correction still needs independent reference agreement.
-            # If its size is within measurement noise, fuse it progressively.
-            if distance <= RELOCALIZATION_DISTANCE_M or (verified and distance <= 3 * translation_sigma_m):
+            # Two fresh exposures can repeat the same systematic error. With
+            # little change of viewpoint, even a confirmed jump updates the
+            # filter gradually instead of replacing its entire posterior.
+            if distance <= RELOCALIZATION_DISTANCE_M or (verified and (
+                    repeated_view or distance <= 3 * translation_sigma_m)):
                 # The stereo mapper constrains its own head pose. Correlated
                 # cross-camera observations only enter the wrist filters.
                 if wrist:

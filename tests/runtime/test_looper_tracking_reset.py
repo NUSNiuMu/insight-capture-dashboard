@@ -363,7 +363,8 @@ def mapper():
         correction, native = np.eye(4), np.eye(4)
         correction[0, 3] = 10. if name == "wrist" else 0.
         native[0, 3] = value.pose.position.x
-        state.fusion.observe(correction, native, node.now, node.now, verified=True)
+        # The initialized alignment predates the first image used by each test.
+        state.fusion.observe(correction, native, node.now, node.now - 100_000_000, verified=True)
         state.correction = state.fusion.emitted.copy()
     node.publish_poses()
     assert [p.pose.position.x for p in node.pose_publishers["wrist"].values] == [12.]
@@ -435,8 +436,11 @@ def test_tracking_without_static_flag_rejects_an_isolated_dual_reference_jump(ma
     publish_frame(mapper)
     assert wrist_match(mapper, 10.062, verified=True)
     assert wrist.reference_count == 2
-    assert wrist.fusion.diagnostics["mode"] == "relocalizing"
-    assert wrist.fusion.posterior[0, 3] == pytest.approx(10.062)
+    assert wrist.fusion.diagnostics["mode"] == "ekf"
+    assert 10. < wrist.fusion.posterior[0, 3] < 10.0001
+    for _ in range(6):
+        publish_frame(mapper)
+    assert max(abs(p.pose.position.x - 12.) for p in mapper.pose_publishers["wrist"].values) < .0001
 
 
 def test_quiet_tracking_still_passes_through_native_motion_and_updates_alignment(mapper):
@@ -460,6 +464,7 @@ def test_quiet_tracking_still_passes_through_native_motion_and_updates_alignment
 @pytest.mark.parametrize("window,lag,cut,recovery", [(7, 5, .28, .28), (6, 7, 0., .48)])
 def test_only_the_remaining_stereo_supported_rollback_is_applied(mapper, tmp_path, held, window, lag, cut, recovery):
     wrist = mapper.cameras["wrist"]
+    initial_source = wrist.fusion.source_ns
     wrist.motion = WristMotion()
     mapper.runtime_config = tmp_path / "runtime.json"
     mapper.runtime_config.write_text('{"localization": {}}')
@@ -498,7 +503,7 @@ def test_only_the_remaining_stereo_supported_rollback_is_applied(mapper, tmp_pat
     assert wrist.resume_after_ns == mapper.now and wrist.stationary_correction is None
     assert wrist.fusion.diagnostics["recovery_mm"] == pytest.approx(1000 * recovery)
     assert not wrist.diagnostics["confirmed"] and wrist.reference_count == 0
-    assert wrist.fusion.source_ns == 10_000_000_000
+    assert wrist.fusion.source_ns == initial_source
     for i in range(22, 165):
         step(i, 2.20)
     poses = [m.pose.position.x for m in mapper.pose_publishers["wrist"].values]
@@ -1055,6 +1060,7 @@ def test_stale_wrist_can_verify_another_reference_after_large_correction(mapper,
     monkeypatch.setattr("insight_capture.runtime.mapping.looper_node.time.monotonic", lambda: now)
     item = S(view="wrist", stamp_ns=mapper.now, generation=mapper.generation, input_generation=0, tracking_epoch=0)
     assert wrist_match(mapper, 10.)
+    publish_frame(mapper)
     assert not wrist_match(mapper, 10.2)
     mapper.request(item, "localize")
     assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
@@ -1071,6 +1077,7 @@ def test_stale_wrist_can_verify_another_reference_after_large_correction(mapper,
     mapper.request(item, "localize")
     assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
     state.tracking, state.stationary_correction = "TRACKING", None
+    publish_frame(mapper, wrist_x=2.03)
     assert wrist_match(mapper, 10.2, verified=True)
     mapper.request(item, "localize")
     assert "verification_budget_ms" not in mapper.backend_calls[-1][1]
