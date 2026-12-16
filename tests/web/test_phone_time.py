@@ -409,8 +409,11 @@ def test_usb_ntp_waits_for_trusted_clock_and_revokes_access_on_invalid_time(tmp_
     monkeypatch.setattr(discovery, 'SNAPSHOT', snapshot)
     monkeypatch.setattr(discovery, 'BOOT_CLOCK', boot_clock)
     monkeypatch.setattr(discovery, 'PHONE_CLOCK', phone_clock)
-    monkeypatch.setattr(discovery.threading, 'Thread', lambda **_: SimpleNamespace(start=lambda: None))
-    monkeypatch.setattr(discovery.subprocess, 'run', lambda *a, **k: None)
+    # Other recording monitors may still be running. Their sleeps must
+    # not advance this test's discovery scans or the synthetic clock.
+    monkeypatch.setattr(discovery, 'threading', SimpleNamespace(Thread=mock.Mock()))
+    monkeypatch.setattr(discovery, 'subprocess', SimpleNamespace(
+        run=mock.Mock(), SubprocessError=discovery.subprocess.SubprocessError))
     monkeypatch.setattr(discovery, '_chronyc', lambda action, peer: actions.append((action, peer)) or True)
     monkeypatch.setattr(discovery, 'camera_links', lambda: {discovery.CameraLink('usb0', 1, '169.254.10.2')})
     monkeypatch.setattr(discovery, 'camera_interfaces', lambda: ())
@@ -418,8 +421,8 @@ def test_usb_ntp_waits_for_trusted_clock_and_revokes_access_on_invalid_time(tmp_
     monkeypatch.setattr(UsbFallback, 'refresh', lambda *a: [])
     monkeypatch.setattr(discovery, 'discover_cameras', lambda _: ([{'host': host}], {}))
     monkeypatch.setattr(discovery, 'restrict_egohalo_arp', lambda _: None)
-    monkeypatch.setattr(discovery.time, 'time', lambda: now)
-    monkeypatch.setattr(discovery.time, 'sleep', next_scan)
+    monkeypatch.setattr(discovery, 'time', SimpleNamespace(time=lambda: now,
+                                                        monotonic=time.monotonic, sleep=next_scan))
 
     try:
         discovery.serve_discovery()
