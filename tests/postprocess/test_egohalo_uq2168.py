@@ -64,7 +64,7 @@ def test_native_packet_stream_reassembles_wire_bytes():
             os.close(write_fd)
 
 
-def test_same_take_egohalo_uq2168(tmp_path, monkeypatch):
+def test_same_take_egohalo_uq2168(tmp_path, monkeypatch, request):
     if shutil.which("ffmpeg") is None:
         pytest.skip("requires ffmpeg and libx264")
     import gi
@@ -146,6 +146,9 @@ def test_same_take_egohalo_uq2168(tmp_path, monkeypatch):
         active = False
         _lock = threading.RLock()
 
+        def close(self):
+            pass
+
         def is_recording(self):
             return self.active
 
@@ -220,6 +223,7 @@ def test_same_take_egohalo_uq2168(tmp_path, monkeypatch):
     monkeypatch.setattr(distributed, "EgoParticipant", Ego)
     monkeypatch.setattr(distributed, "measure_clocks", lambda *_args, **_kwargs: {"ok": True})
     coordinator = distributed.DistributedRecordingManager(Local(), video, tmp_path / "state.json")
+    request.addfinalizer(coordinator.close)
     started = coordinator.start(bag_name="take", require_global_pose=False)
     sid = started["distributed"]["session_id"]
     assert coordinator.ego.sid == sid

@@ -51,8 +51,18 @@ class DistributedRecordingManager:
                 self._session.update(stop_requested=True, phase="stop_pending", interrupted=True)
                 self._save()
         self.local.add_recording_completed_callback(self._local_completed)
-        threading.Thread(target=self._monitor, daemon=True, name="distributed-recording").start()
-        threading.Thread(target=self._monitor_idle_clocks, daemon=True, name="distributed-clock-display").start()
+        self._closing = threading.Event()
+        self._monitors = (
+            threading.Thread(target=self._monitor, daemon=True, name="distributed-recording"),
+            threading.Thread(target=self._monitor_idle_clocks, daemon=True, name="distributed-clock-display"),
+        )
+        for thread in self._monitors:
+            thread.start()
+
+    def close(self):
+        # Don't block shutdown on a network probe or cancel a pending save.
+        self._closing.set()
+        self.local.close()
 
     def __getattr__(self, name):
         return getattr(self.local, name)
@@ -365,7 +375,7 @@ class DistributedRecordingManager:
 
     def _monitor_idle_clocks(self):
         interval = float(self.config.get("clock_sample_interval_sec", 5))
-        while True:
+        while not self._closing.is_set():
             if not self._session or self._session.get("phase") in TERMINAL:
                 try:
                     self.measure_camera_clocks(for_display=True)
@@ -373,11 +383,16 @@ class DistributedRecordingManager:
                     with self._lock:
                         if self._session.get("phase") in TERMINAL | {None}:
                             self._clock = {"ok": False, "devices": {}, "error": str(exc)}
-            time.sleep(interval)
+            self._closing.wait(interval)
 
     def _monitor(self):
         while True:
-            time.sleep(1)
+            if self._closing.wait(1):
+                if self._session.get("phase") in TERMINAL | {None}:
+                    return
+                # The event remains set. Keep the normal polling interval
+                # while a recording or its recovery still needs attention.
+                time.sleep(1)
             if not self._session or self._session.get("phase") in TERMINAL or not self._lifecycle.acquire(blocking=False):
                 continue
             try:

@@ -123,6 +123,11 @@ class RecordingManager:
         self._last_topic_refresh_monotonic: float = 0.0
         self._recovery_service = RecordingRecovery(self)
 
+    def close(self) -> None:
+        """Stop background sampling without interrupting the writer or finalization."""
+        if self.clock_monitor is not None:
+            self.clock_monitor.close()
+
     def add_recording_completed_callback(self, callback: Callable[[Path], None]) -> None:
         """Register lightweight work to enqueue after a merged bag is durable."""
         with self._lock:

@@ -1,6 +1,7 @@
 """Camera-free fault injection with an optional native localhost ROS recording."""
 
 import asyncio
+import json
 import os
 import multiprocessing
 import socket
@@ -17,6 +18,38 @@ from insight_capture.runtime import app, preflight
 from insight_capture.runtime.anomaly import ActiveQcMonitor
 from insight_capture.runtime.mapping.superglue_backend import IpcSuperGlueBackend, InferenceUnavailable
 from insight_capture.runtime.mapping.superglue_ipc import receive_message, send_message
+from insight_capture.runtime.recording import distributed
+from insight_capture.runtime.recording.manager import RecordingManager
+
+
+@pytest.mark.parametrize("pending_save", [False, True])
+def test_shutdown_releases_monitors_without_abandoning_a_save(tmp_path, monkeypatch, pending_save):
+    state = tmp_path / "state.json"
+    ego = Mock(base="fixture")
+    ego.cancel.return_value = {"status": "complete", "id": "fixture", "path": "fixture"}
+    monkeypatch.setattr(distributed, "EgoParticipant", lambda _: ego)
+    monkeypatch.setattr(distributed, "measure_clocks", lambda *a, **kw: {"ok": True})
+    local = RecordingManager({}, 104, tmp_path, 1024 * 1024, [])
+    local.clock_monitor = Mock()
+    local.stop = Mock()
+    local.status = Mock(return_value={"merge_state": "done"})
+    if pending_save:
+        (tmp_path / "metadata.yaml").touch()
+        state.write_text(json.dumps({"phase": "stop_pending", "ego_url": ego.base, "jetson_path": str(tmp_path)}))
+    manager = distributed.DistributedRecordingManager(local, {"clock_sample_interval_sec": 300}, state)
+    manager.close()
+    for thread in manager._monitors:
+        thread.join(timeout=4)
+        assert not thread.is_alive()
+    local.clock_monitor.close.assert_called_once_with()
+    local.stop.assert_not_called()
+    if pending_save:
+        saved = json.loads(state.read_text())
+        assert saved["phase"] == "saved" and saved["local_saved"] and saved["remote_saved"]
+        ego.cancel.assert_called_once()
+    else:
+        assert not state.exists()
+        ego.cancel.assert_not_called()
 
 
 def test_online_inference_recovers_without_recreating_client(tmp_path):
@@ -131,7 +164,6 @@ def _record_fixture(tmp_path):
     from rosbags.rosbag2 import Reader
     from std_msgs.msg import String
 
-    from insight_capture.runtime.recording.manager import RecordingManager
 
     domain = int(os.environ["ROS_DOMAIN_ID"])
     topic = "/lifecycle_" + uuid4().hex

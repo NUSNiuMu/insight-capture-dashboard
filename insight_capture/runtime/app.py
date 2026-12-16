@@ -180,6 +180,7 @@ def main() -> None:
     finally:
         server.stop()
         services.active_qc.stop()
+        recording_manager.close()
         executor.shutdown()
         node.close()
         node.destroy_node()
