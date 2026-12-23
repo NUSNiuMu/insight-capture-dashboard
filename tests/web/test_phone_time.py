@@ -431,3 +431,12 @@ def test_usb_ntp_waits_for_trusted_clock_and_revokes_access_on_invalid_time(tmp_
 
     assert observed == [[], [], [('allow', host)], [('deny', host)], [('allow', host)]]
     assert json.loads(snapshot.read_text())['cameras'] == [{'host': host}]
+
+
+def test_phone_clock_defers_until_discovery_socket_exists():
+    for failure in (ConnectionRefusedError(), FileNotFoundError()):
+        with mock.patch.object(module.socket, "socket") as new_socket:
+            connection = new_socket.return_value.__enter__.return_value
+            connection.connect.side_effect = failure
+            assert module.TimeSyncRoutes._host_sync({"epoch_s": 1794900000}) == {"state": "deferred"}
+            connection.sendall.assert_not_called()

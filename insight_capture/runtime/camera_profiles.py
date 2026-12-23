@@ -14,7 +14,9 @@ import subprocess
 import tempfile
 import time
 
-from insight_capture.runtime.discovery import CameraLink, camera_links, dhcp_peer, discover_camera, json_request, resolved_cameras
+from insight_capture.runtime.discovery import (
+    INSIGHT1_WRISTS, CameraLink, camera_links, dhcp_peer, discover_camera, json_request, resolved_cameras,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +29,6 @@ UQ2168_LABELS = {"left": "腕部 1", "right": "腕部 2"}
 HEAD = "egohalo"
 BASE_EGO = "jetson-nx-egohalo"
 DUAL_INSIGHT1 = BASE_EGO + "-insight1"
-INSIGHT1_WRISTS = ("insight1_a", "insight1_b")
 PROFILES = {
     "jetson-nx": {"insight9_a", "insight3_a", "insight3_b"},
     BASE_EGO: {HEAD, "insight3_a", "insight3_b"},

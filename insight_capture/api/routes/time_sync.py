@@ -207,7 +207,11 @@ class TimeSyncRoutes:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             # Legacy cameras have two sequential 165-second control calls.
             connection.settimeout(350 if body.get("resync_cameras") else 180)
-            connection.connect("/run/insight-capture-network/phone-clock.sock")
+            try:
+                connection.connect("/run/insight-capture-network/phone-clock.sock")
+            except (FileNotFoundError, ConnectionRefusedError):
+                # The discovery daemon may still be starting. No sample was sent.
+                return {"state": "deferred"}
             connection.sendall(json.dumps(body).encode() + b"\n")
             with connection.makefile("rb") as stream:
                 result = json.loads(stream.readline(8192))

@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+from statistics import median
 import socket
 import struct
 import subprocess
@@ -22,6 +23,7 @@ import threading
 
 SNAPSHOT = Path('/run/insight-capture-network/cameras.json')
 _acquisition_locks = {}
+INSIGHT1_WRISTS = ("insight1_a", "insight1_b")
 
 @dataclass(frozen=True)
 class CameraLink:
@@ -273,6 +275,19 @@ def restore_boot_clock(path=BOOT_CLOCK):
         print(f'Restored the last trusted UTC epoch: {epoch}', flush=True)
 
 
+def checkpoint_on_stop():
+    """Keep a newer UTC floor on orderly shutdown, even on boards without RTC backup."""
+    sample = phone_clock_status()
+    confirmed = sample.get("synced_at_epoch_s")
+    mono = sample.get("synced_at_monotonic_s")
+    if type(confirmed) not in (int, float) or type(mono) not in (int, float):
+        return
+    elapsed = time.monotonic() - mono
+    if (MIN_CLOCK_EPOCH <= confirmed < MAX_CLOCK_EPOCH and elapsed >= 0
+            and abs(time.time() - confirmed - elapsed) <= 1):
+        persist_boot_clock()
+
+
 def phone_clock_status():
     try:
         result = json.loads(PHONE_CLOCK.read_text())
@@ -317,7 +332,7 @@ def capture_busy(status):
     return (status["recording"] or status.get("state") in busy_states
             or status.get("merge_state") in busy_states
             or (status.get("current_take") or {}).get("state") in busy_states
-            or status.get("playback_state") in {"playing", "playback"})
+            or status.get("playback_state") in {"starting", "playing", "playback"})
 
 
 def dashboard_status(path):
@@ -343,6 +358,7 @@ def recover_camera_startup():
     """
     completed = startup_ready()
     wrist_startup_finished = False
+    wrist_attempts = {}
     while True:
         try:
             recording = recording_status()
@@ -360,9 +376,19 @@ def recover_camera_startup():
                 time.sleep(2)
                 continue
             if (status.get('distributed') or {}).get('enabled'):
-                wrist_startup_finished = status['system']['uptime_s'] > 180
-                if not wrist_startup_finished:
-                    recover_distributed_wrists(status, completed)
+                if any(d['name'] in INSIGHT1_WRISTS for d in status.get('devices', [])):
+                    # The phone thread takes over on confirmation, even if the
+                    # host clock did not step. Before that, a valid RTC and
+                    # saved UTC floor can serve a phone-free startup.
+                    if phone_clock_status()['state'] == 'synced':
+                        wrist_startup_finished = True
+                    elif ntp_clock_ready():
+                        wrist_startup_finished = recheck_stepped_camera_clocks(
+                            read_boot_clock(BOOT_CLOCK) or 0, wrist_attempts, status=status)
+                else:
+                    wrist_startup_finished = status['system']['uptime_s'] > 180
+                    if not wrist_startup_finished:
+                        recover_distributed_wrists(status, completed)
                 time.sleep(3)
                 continue
             if (recording.get('managed_camera_startup') is False
@@ -427,7 +453,8 @@ def recover_distributed_wrists(status, completed):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        if capture_busy(recording_status()):
+        current = recording_status()
+        if capture_busy(current) or current.get("operation_in_progress"):
             return
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             jobs = [(camera, pool.submit(restart_acquisition, camera)) for camera in targets]
@@ -479,7 +506,121 @@ def restart_acquisition(camera, *, lock_timeout=-1):
     return timings
 
 
+def camera_clock_sample(base):
+    """Measure the running kernel clock, even when chrony already claims sync."""
+    samples = []
+    for sequence in range(3):
+        sent = time.time()
+        start = time.monotonic()
+        request = {"clientTime": int(sent * 1000), "measurementId": sequence}
+        reply = json_request(base + "time-sync/ping", request, timeout=1)
+        received = time.time()
+        elapsed = time.monotonic() - start
+        stamp = reply.get("serverTimeNanos")
+        if (reply.get("measurementId") != sequence or reply.get("timestamp") != request["clientTime"]
+                or type(stamp) is not int or not 0 < stamp < 2**63
+                or abs(received - sent - elapsed) > 0.005):
+            raise ValueError("Invalid camera clock measurement")
+        samples.append((elapsed * 1000, stamp / 1e6 - (sent + received) * 500))
+    rtt, offset = min(samples)
+    if rtt > 10:
+        raise RuntimeError("Camera clock measurement was delayed")
+    return offset, [sample[0] for sample in samples]
+
+
+def align_wrist_clock(base, timings):
+    # The RV1126B startup script does not step an already running chronyd.
+    # An old slew can outlast the first write, so measure again before start.
+    for attempt in range(3):
+        offset, delays = camera_clock_sample(base)
+        timings["offset_ms"] = round(offset, 3)
+        if abs(offset) <= 5:
+            return
+        if attempt == 2:
+            raise RuntimeError(f"Wrist clock still off by {offset:.1f} ms")
+        if not ntp_clock_ready():
+            raise RuntimeError("Jetson clock is not trusted")
+        now = time.time_ns() // 1_000_000
+        result = timed_camera_request(timings, f"clock_step_{attempt}", base + "set-time-v2", {
+            "frontendCurrentTimeMs": now, "targetTimeMs": now + round(min(delays) / 2),
+            "minRTT": min(delays), "medianRTT": median(delays),
+            "avgRTT": sum(delays) / len(delays),
+            "totalMeasurements": len(delays), "qualityMeasurements": len(delays),
+        })
+        if result.get("success") is not True:
+            raise RuntimeError(f"Wrist clock step rejected: {result}")
+        time.sleep(1)
+
+
+def recover_insight1_clock(camera):
+    base = f"http://{camera['host']}/api/"
+    timings = {}
+    with acquisition_lock(camera, 5):
+        if not ntp_clock_ready():
+            raise RuntimeError("Waiting for a trusted Jetson clock")
+        # Revalidate the physical peer after waiting for the capture lock.
+        link = CameraLink(camera["name"], camera["index"], camera["address"])
+        links = camera_links()
+        if (link not in links or link.address in duplicate_usb_addresses(links)
+                or dhcp_peer(link) != camera["host"]):
+            raise RuntimeError("Insight1 USB lease changed")
+        model = json_request(base + "ota/product-names")
+        config = json_request(base + "camera-config")
+        if (not model.get("success") or not config.get("success")
+                or "insight1" not in [str(name).lower() for name in model["data"]]
+                or config["data"]["cameraNamespace"].strip("/") != camera["namespace"]):
+            raise RuntimeError("Insight1 USB identity changed")
+        setting = json_request(base + "time-sync-setting")["data"]
+        if not setting.get("enabled"):
+            raise RuntimeError("Insight1 automatic time sync is disabled")
+        stopped = timed_camera_request(timings, "insight-stop", base + "insight-stop", {}, timeout=165)
+        if not stopped.get("success"):
+            raise RuntimeError(f"insight-stop: {stopped}")
+        try:
+            align_wrist_clock(base, timings)
+        finally:
+            # A failed time request must never strand a stopped wrist.
+            started = timed_camera_request(timings, "insight-start", base + "insight-start", {}, timeout=165)
+            if not started.get("success"):
+                raise RuntimeError(f"insight-start: {started}")
+    return timings
+
+
+def correct_ego_epoch(host, timings):
+    """Handle firmware that acknowledges /time but keeps the old USB NTP epoch."""
+    if not ntp_clock_ready():
+        raise RuntimeError("Waiting for a trusted Jetson clock")
+    delta, _ = camera_clock_sample(f"http://{host}/api/")
+    if abs(delta) < 1000:
+        return  # Leave small corrections to continuous USB NTP.
+    base = f"http://{host}:8765/api/"
+    status = json_request(base + "status")
+    if status["recorder"]["state"] != "idle" or status["network"].get("ntp_mode") != "usb":
+        raise RuntimeError("EgoHalo is busy or not using USB NTP")
+    # The native API checks its own recorder lease for each operation.
+    try:
+        timed_camera_request(timings, "ntp_pause", base + "time/ntp", {"mode": "off"}, timeout=8)
+        result = timed_camera_request(timings, "manual_step", base + "time",
+                                      {"manual": True, "unix_ms": time.time_ns() // 1_000_000}, timeout=8)
+        if result.get("applied") is False or not result.get("time", {}).get("valid"):
+            raise RuntimeError("EgoHalo did not accept the new epoch")
+    finally:
+        for attempt in range(3):
+            try:
+                restored = timed_camera_request(timings, "ntp_resume", base + "time/ntp",
+                                                {"mode": "usb"}, timeout=8)
+                if restored.get("network", {}).get("ntp_mode", "usb") != "usb":
+                    raise RuntimeError("EgoHalo USB NTP was not restored")
+                break
+            except RuntimeError:
+                if attempt == 2:
+                    raise
+                time.sleep(1)
+
+
 def recover_camera_clock(camera):
+    if camera["namespace"] in INSIGHT1_WRISTS:
+        return recover_insight1_clock(camera)
     if camera["namespace"] != "egohalo":
         return restart_acquisition(camera, lock_timeout=5)
 
@@ -496,17 +637,26 @@ def recover_camera_clock(camera):
                                      {"unix_ms": time.time_ns() // 1_000_000}, timeout=8)
         if not result.get("time", {}).get("valid"):
             raise RuntimeError("EgoHalo 图像时钟校时失败")
+        if result.get("applied") is False:
+            correct_ego_epoch(host, timings)
         if not timed_camera_request(timings, "ntp_request", setting_url, {"enabled": True}).get("success"):
             raise RuntimeError("EgoHalo USB NTP 校时请求失败")
     return timings
 
 
-def recheck_stepped_camera_clocks(epoch, attempts):
+def recheck_stepped_camera_clocks(epoch, attempts, *, status=None):
     """Recover peers that used the old clock or were absent during the step."""
-    status = dashboard_status('mobile')
+    if status is None:
+        status = dashboard_status('mobile')
     preflight = status['preflight']
-    clocks = preflight.get('clocks') or (preflight.get('distributed') or {}).get('clocks') or {}
-    if (clocks.get('checked_at_epoch_s') or 0) < epoch:
+    clocks = (preflight.get('clocks') or (preflight.get('distributed') or {}).get('clocks')
+              or (status.get('distributed') or {}).get('clock') or {})
+    if (('recording' in status and capture_busy(status))
+            or (status.get('camera_time_sync') or {}).get('state') == 'syncing'):
+        return False
+    checked = clocks.get('checked_at_epoch_s') or 0
+    now_epoch = status.get('server_time', checked)
+    if checked < epoch or not -1 <= now_epoch - checked <= 15:
         return False
     images = preflight.get('image_clocks') or {}
     if clocks.get('ok') and images.get('ok'):
@@ -519,8 +669,19 @@ def recheck_stepped_camera_clocks(epoch, attempts):
     for source in (status.get('preview') or {}).get('sources', []):
         if source['id'] in invalid_images and source['role'] in roles:
             invalid_images.add(roles[source['role']])
-    failed = {name.lower().replace(' ', '_') for name, clock in clocks.get('devices', {}).items()
-              if not clock.get('ok')}
+    devices = clocks.get('devices', {})
+    # A failed start can leave no frames at all. Retry only the affected
+    # discovered wrist, with the same cooldown as invalid timestamps.
+    for name, image in images.get('devices', {}).items():
+        if name in INSIGHT1_WRISTS and image.get('state') in {'stale', 'missing'}:
+            invalid_images.add(name)
+    failed = {name.lower().replace(' ', '_') for name, clock in devices.items()
+              if not clock.get('ok') and (clock.get('round_trip_ms') or 0) <= clocks.get('max_ntp_rtt_ms', 10)}
+    # Two individually valid clocks can exceed the combined recording bound.
+    if (not clocks.get('ok') and devices and all(d.get('ok') for d in devices.values())
+            and (clocks.get('pairwise_clock_bound_ms') or 0) > clocks.get('max_pairwise_clock_bound_ms', 20)):
+        failed.update(name for name, clock in devices.items()
+                      if name in INSIGHT1_WRISTS and abs(clock.get('offset_ms', 0)) > 5)
     now = time.monotonic()
     peers = resolved_cameras()
     targets = [peer for peer in peers if peer['namespace'] in failed | invalid_images
@@ -531,7 +692,8 @@ def recheck_stepped_camera_clocks(epoch, attempts):
 
     with capture_upgrade_lock_path().open('rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if capture_busy(recording_status()):
+        current = recording_status()
+        if capture_busy(current) or current.get('operation_in_progress'):
             return False
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             jobs = [(peer['namespace'], pool.submit(recover_camera_clock, peer)) for peer in targets]
@@ -545,19 +707,23 @@ def recheck_stepped_camera_clocks(epoch, attempts):
 
 
 def recover_after_phone_clock_step():
+    # A phone can also confirm a good RTC without stepping it. The wrists may
+    # still have booted on their factory epoch, or appeared after USB renewal.
     attempts = {}
+    consecutive = 0
     while True:
         phone = phone_clock_status()
         if phone['state'] == 'synced':
-            if not phone.get('adjusted'):
-                return
+            ready = False
             try:
-                if recheck_stepped_camera_clocks(phone['synced_at_epoch_s'], attempts):
-                    return
+                ready = recheck_stepped_camera_clocks(phone['synced_at_epoch_s'], attempts)
             except BlockingIOError:
                 pass  # The initial phone recovery or a recorder holds the lock.
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
                 print(f'Waiting for camera clocks after host step: {exc}', flush=True)
+            consecutive = consecutive + 1 if ready else 0
+            if consecutive >= 3:
+                return
         time.sleep(2)
 
 
@@ -617,7 +783,7 @@ def synchronize_phone_clock(body):
             time.clock_settime(time.CLOCK_REALTIME, time.time() + offset)
         result = {'state': 'synced', 'synced_at_epoch_s': time.time(), 'correction_s': offset}
         if not resync:
-            result.update(source='phone', adjusted=adjusted)
+            result.update(source='phone', adjusted=adjusted, synced_at_monotonic_s=time.monotonic())
             # Start serving NTP before acquisition restarts that may wait for it.
             publish_phone_clock(result)
             try:
@@ -636,13 +802,18 @@ def synchronize_phone_clock(body):
                 cameras = [camera for camera in cameras if camera["host"] in targets]
                 if {camera["host"] for camera in cameras} != set(targets) or len(cameras) != len(set(targets)):
                     raise RuntimeError("待校时相机已离线或 USB 连接已变化")
+            counts = Counter(c["namespace"] for c in cameras)
+            for name, count in counts.items():
+                if count > 1:
+                    recovery_errors[name] = "Duplicate USB camera namespace"
+            cameras = [c for c in cameras if counts[c["namespace"]] == 1]
             camera_timings = {}
             if resync:
                 result["camera_timings_ms"] = camera_timings
-            operation = recover_camera_clock if resync else restart_acquisition
+            # The host epoch is already published, including for late USB peers.
             workers = max(1, len(cameras)) if resync else 3
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = [(camera["namespace"], pool.submit(operation, camera)) for camera in cameras]
+                futures = [(camera["namespace"], pool.submit(recover_camera_clock, camera)) for camera in cameras]
                 # Finish all camera work before releasing capture admission.
                 for name, future in futures:
                     try:
@@ -686,6 +857,9 @@ def serve_phone_clock():
                     if not isinstance(body, dict):
                         raise ValueError('Expected a clock sample')
                     result = synchronize_phone_clock(body)
+                except BlockingIOError:
+                    # Lock contention before a step is retryable by the phone.
+                    result = {'state': 'deferred'}
                 except Exception as exc:
                     result = {'state': 'error', 'error': str(exc)}
                 try:
@@ -761,11 +935,14 @@ if __name__ == '__main__':
     parser.add_argument('--urls', action='store_true')
     parser.add_argument('--restore-boot-clock', action='store_true')
     parser.add_argument('--persist-boot-clock', action='store_true')
+    parser.add_argument('--checkpoint-on-stop', action='store_true')
     args = parser.parse_args()
     if args.restore_boot_clock:
         restore_boot_clock()
     elif args.persist_boot_clock:
         persist_boot_clock()
+    elif args.checkpoint_on_stop:
+        checkpoint_on_stop()
     elif args.serve:
         serve_discovery()
     else:

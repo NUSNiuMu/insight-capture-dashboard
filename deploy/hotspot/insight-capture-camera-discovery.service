@@ -6,6 +6,7 @@ Requires=chrony.service
 [Service]
 EnvironmentFile=-/etc/default/insight-capture-network
 ExecStart=/usr/bin/python3 /usr/local/libexec/insight-capture-camera-discovery --serve
+ExecStop=-/usr/bin/python3 /usr/local/libexec/insight-capture-camera-discovery --checkpoint-on-stop
 Restart=always
 RestartSec=2
 RuntimeDirectory=insight-capture-network
