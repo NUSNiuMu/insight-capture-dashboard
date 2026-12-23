@@ -139,7 +139,8 @@ def _matches_storage_device(primary: Path, required: str, mounted: str) -> bool:
         return True
     device_id = os.environ.get("INSIGHT_ROSBAG_DEVICE_ID", "").strip()
     try:
-        if device_id:
+        # Older host stat implementations emitted "?" for the unsupported %r.
+        if device_id and device_id != "?":
             # The host passes the block device's st_rdev. The bind mount exposes
             # the same number as st_dev even without the host's /dev symlinks.
             return str(primary.stat().st_dev) == device_id

@@ -210,14 +210,6 @@ class ActiveQcMonitor:
                 code for code in self._active if not code.startswith("frame_loss:")
             }
 
-        storage = status.get("storage") or {}
-        self._observe(
-            "storage_fallback", bool(storage.get("using_fallback")),
-            "当前正在使用备用存储。",
-            severity="warning",
-            affects_quality=False,
-            reason=storage.get("fallback_reason"),
-        )
         try:
             free = shutil.disk_usage(self.recording_manager.rosbag_root).free
         except OSError:

@@ -164,16 +164,12 @@ class CapturePreflight:
         }
         if storage_error:
             failures.append(self._failure("storage_unwritable", f"录制存储不可写：{storage_error}"))
-        if storage.get("using_fallback"):
-            fallback_issue = self._failure(
+        if self.require_primary_storage and storage.get("using_fallback"):
+            failures.append(self._failure(
                 "storage_fallback",
                 "录制盘未正确挂载，当前正在使用备用存储",
                 reason=storage.get("fallback_reason"),
-            )
-            if self.require_primary_storage:
-                failures.append(fallback_issue)
-            else:
-                warnings.append(fallback_issue)
+            ))
         if free_bytes < self.minimum_free_gb * 1024**3:
             failures.append(self._failure(
                 "storage_low", f"录制存储剩余空间不足{self.minimum_free_gb:g}GB", free_bytes=free_bytes
@@ -268,8 +264,6 @@ class CapturePreflight:
             free_gb = float(storage.get("free_bytes", 0)) / 1024**3
             if report.get("mode") == "vio_calibration":
                 return f"两台Insight3未校正图像和录制数据流正常，剩余空间{free_gb:.0f}GB，可以开始校准录制。"
-            if storage.get("using_fallback"):
-                return f"当前使用备用存储，剩余空间{free_gb:.0f}GB，可以开始采集。"
             return f"三台相机、定位和录制数据流正常，剩余空间{free_gb:.0f}GB，可以开始采集。"
         stale_cameras = [
             str(item.get("details", {}).get("camera"))

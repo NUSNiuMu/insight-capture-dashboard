@@ -42,7 +42,7 @@ EgoHalo 可以先开始录制，再开始校准，保存完整过程。停止只
 
 ## 存储与数据
 
-`rosbags/` 保存录制，`outputs/` 和 `runs/` 保存处理产物。正式部署通过 `INSIGHT_ROSBAG_HOST_DIR` 绑定采集盘，`INSIGHT_ROSBAG_REQUIRED_SOURCE` 核对实际挂载；采集盘不可用时仍明确显示备用存储状态。不要清空这个设置来隐藏存储异常。
+`rosbags/` 保存录制，`outputs/` 和 `runs/` 保存处理产物。正式部署通过 `INSIGHT_ROSBAG_HOST_DIR` 绑定采集盘，`INSIGHT_ROSBAG_REQUIRED_SOURCE` 核对实际挂载；允许回退时，备用盘可写且空间充足即可正常采集。实际路径与回退原因可在状态接口的 `storage` 字段查看。
 
 回放缓存仅在手动点击“准备并回放”后生成，录制或合包完成不会自动转码。
 

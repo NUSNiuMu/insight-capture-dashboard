@@ -98,7 +98,7 @@ compose_environment_value() {
 
 prepare_recording_bind_source() {
     local configured_source required_source mounted_source mounted_device fallback_source reason compose_environment
-    # Preserve the existing visible USB/NVMe storage policy at every entry point.
+    # Apply the same USB/NVMe storage policy at every entry point.
     compose_environment="$(docker compose config --environment)" || return
     unset INSIGHT_ROSBAG_DEVICE_ID
     configured_source="$(compose_environment_value INSIGHT_ROSBAG_HOST_DIR)"
@@ -116,7 +116,7 @@ prepare_recording_bind_source() {
             reason="required source ${required_source} does not match ${mounted_source:-an unmounted path}"
         elif [[ -b "$required_source" ]]; then
             # The container sees the bind mount, but not the host's /dev/disk/by-uuid links.
-            INSIGHT_ROSBAG_DEVICE_ID="$(stat -Lc %r -- "$required_source")" || return
+            INSIGHT_ROSBAG_DEVICE_ID="$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_rdev)' "$required_source")" || return
             export INSIGHT_ROSBAG_DEVICE_ID
         fi
     fi
@@ -124,7 +124,7 @@ prepare_recording_bind_source() {
     fallback_source="${ROOT_DIR}/rosbags"
     mkdir -p "${fallback_source}"
     export INSIGHT_ROSBAG_HOST_DIR="${fallback_source}"
-    log "WARNING: recording USB unavailable (${reason}); starting with NVMe fallback ${fallback_source}."
+    log "Recording directory: ${fallback_source} (${reason})."
 }
 
 start_device_services() {

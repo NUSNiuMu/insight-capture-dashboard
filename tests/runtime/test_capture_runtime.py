@@ -232,8 +232,9 @@ class CaptureRuntimeTest(unittest.TestCase):
                 node, manager, {"minimum_free_gb": 0}
             ).evaluate()
             self.assertTrue(report["ok"], report)
-            self.assertIn("storage_fallback", {item["code"] for item in report["warnings"]})
-            self.assertIn("备用存储", CapturePreflight.message(report))
+            self.assertEqual(report["warnings"], [])
+            self.assertTrue(report["storage"]["using_fallback"])
+            self.assertNotIn("备用存储", CapturePreflight.message(report))
             strict_report = CapturePreflight(
                 node,
                 manager,
@@ -480,7 +481,7 @@ class CaptureRuntimeTest(unittest.TestCase):
             self.assertNotIn("camera_stale:insight3_a", monitor._pending_since)
             self.assertNotIn("localization:insight3_b", monitor._active)
 
-    def test_fallback_storage_warning_does_not_make_take_suspect(self):
+    def test_fallback_storage_does_not_raise_live_alerts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             store = _take_store(root)
@@ -513,13 +514,8 @@ class CaptureRuntimeTest(unittest.TestCase):
                 {"sustain_sec": 0.5, "minimum_free_gb": 0},
             )
             monitor.poll()
-            monitor._pending_since["storage_fallback"] = now - 1.0
-            monitor.poll()
-
-            warning = store.current()["anomaly_timeline"][0]
-            self.assertEqual(warning["code"], "storage_fallback")
-            self.assertEqual(warning["severity"], "warning")
-            self.assertFalse(warning["affects_quality"])
+            self.assertNotIn("storage_fallback", monitor._pending_since)
+            self.assertEqual(store.current()["anomaly_timeline"], [])
             completed = store.complete_current(manager.status())
             self.assertEqual(completed["quick_qc"]["state"], "pass")
 

@@ -77,7 +77,7 @@ INSIGHT_ROSBAG_HOST_DIR=/media/nvidia/INSIGHT_USB/rosbags
 INSIGHT_ROSBAG_REQUIRED_SOURCE=/dev/disk/by-uuid/<采集盘UUID>
 ```
 
-核对实际挂载和稳定设备标识后启动。宿主机核对 UUID 链接和挂载设备后，将设备号传给容器复核。采集盘不可用时共用入口仍保留可见备用存储提示，不以隐藏设置使状态变绿。`config/`、`rosbags/`、`outputs/`、`runs/` 均为现场数据，不随源码清理删除。
+核对实际挂载和稳定设备标识后启动。宿主机核对 UUID 链接和挂载设备后，将设备号传给容器复核。默认允许使用备用盘，回退原因保留在状态接口的 `storage.fallback_reason`，不产生采集告警。开启 `require_primary_storage` 后主盘不可用仍会阻止录制。`config/`、`rosbags/`、`outputs/`、`runs/` 均为现场数据，不随源码清理删除。
 
 保存位置可以选择采集根目录或普通子目录。任务、录制包和内部暂存目录不可用作下次录制的保存位置。已保存待合包的数据会保留目标名称，重复使用时需更换名称。历史同名数据保留原样。若旧目录内嵌套其他录制，请先备份并核对归属。
 

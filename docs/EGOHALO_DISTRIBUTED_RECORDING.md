@@ -24,7 +24,7 @@ _distributed/<session_id>_ego/           # 校验后的 Ego 原始副本
     *.mcap
 ```
 
-Ego 原件位于 `/userdata/sdcard/capture/`。实际 Jetson 存储根目录仍由原有外盘优先/备用存储逻辑决定；使用 NVMe 回退时仍显示告警。
+Ego 原件位于 `/userdata/sdcard/capture/`。实际 Jetson 存储根目录仍由原有外盘优先/备用存储逻辑决定；正常回退到 NVMe 时不提示。不可写、空间不足或要求主盘时仍执行录制检查。
 
 Qt 录制页显示共同编号、两端保存状态、每台设备时钟偏差与异常。Ego 录制内容固定为头环本地配置的完整数据，Jetson 话题选择不会关闭头环某一路。Jetson 原始包不再录 `/egohalo/` 的转发数据，避免把跨域接收缺口写成头部原件；实时预览和建图仍使用原有转发。
 

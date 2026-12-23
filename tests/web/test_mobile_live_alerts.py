@@ -119,12 +119,12 @@ def test_ntp_failure_during_capture_is_visible_and_retained_after_recovery(captu
 def test_next_take_keeps_persistent_warning_when_qc_misses_the_idle_interval(capture, monkeypatch):
     now = 100.0
     monkeypatch.setattr("insight_capture.runtime.anomaly.time.monotonic", lambda: now)
-    capture.state["storage"] = {"using_fallback": True}
+    capture.manager.clock_monitor = SimpleNamespace(config={}, status=lambda: {"ok": False})
     capture.monitor.poll()
     now += 4
     capture.monitor.poll()
     first = capture.store.complete_current({"output_path": capture.state["output_path"], "merge_state": "done"})
-    assert [e["code"] for e in first["anomaly_timeline"]] == ["storage_fallback"]
+    assert [e["code"] for e in first["anomaly_timeline"]] == ["clock_sync"]
     capture.store.reserve_take()
     capture.state["output_path"] += "-next"
     capture.store.mark_recording(capture.state["output_path"])
@@ -134,7 +134,7 @@ def test_next_take_keeps_persistent_warning_when_qc_misses_the_idle_interval(cap
     now += 4
     capture.monitor.poll()
     events = capture.store.current()["anomaly_timeline"]
-    assert len(events) == 1 and events[0]["code"] == "storage_fallback"
+    assert len(events) == 1 and events[0]["code"] == "clock_sync"
     assert events[0]["event"] == "started"
 
 
@@ -142,8 +142,8 @@ def test_next_take_keeps_persistent_warning_when_qc_misses_the_idle_interval(cap
     ("starting", False), ("idle", False), ("saved", False), ("playback", False),
     ("different_bag", False), ("missing_bag", False), ("different_take", False)])
 def test_live_alerts_belong_only_to_active_recording_or_its_save(capture, phase, expected):
-    capture.store.add_anomaly({"event": "started", "code": "storage_fallback",
-        "severity": "warning", "message": "当前正在使用备用存储。"})
+    capture.store.add_anomaly({"event": "started", "code": "clock_sync",
+        "severity": "warning", "message": "时钟异常"})
     if phase in {"starting", "saving"}:
         capture.route._last_status = dict(capture.state)
         capture.route._task = SimpleNamespace(done=lambda: False)
@@ -161,6 +161,14 @@ def test_live_alerts_belong_only_to_active_recording_or_its_save(capture, phase,
     result = capture.route._snapshot()
     assert bool(result["live_alerts"]) is expected
     assert "anomaly_timeline" not in result["current_take"]
+
+
+def test_existing_fallback_events_are_silent_but_not_removed(capture):
+    for code in ("storage_fallback", "storage_low"):
+        capture.store.add_anomaly({"event": "started", "code": code,
+            "severity": "warning" if code == "storage_fallback" else "critical", "message": code})
+    assert [e["code"] for e in capture.route._snapshot()["live_alerts"]] == ["storage_low"]
+    assert len(capture.store.current()["anomaly_timeline"]) == 2
 
 
 def test_alert_recurrence_and_independent_resolution(capture):

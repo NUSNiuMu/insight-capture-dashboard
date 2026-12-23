@@ -33,6 +33,9 @@ def _live_alerts(take, output_path, state):
         code = event.get("code")
         if not isinstance(code, str) or not code:
             continue
+        # Older releases persisted optional storage fallback as a live warning.
+        if code == "storage_fallback" and event.get("event") == "started" and event.get("severity") != "critical":
+            continue
         if event.get("event") == "resolved":
             active.pop(code, None)
         elif event.get("event") == "started" and isinstance(event.get("message"), str):

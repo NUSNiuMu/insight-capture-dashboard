@@ -154,6 +154,12 @@ def test_usb_alias_and_device_number_work_across_the_container_boundary(site, mo
     with patch("insight_capture.runtime.recording.storage.subprocess.run") as findmnt:
         findmnt.return_value.stdout = f"{device}[/rosbags]\n"
         assert resolve_recording_root(primary, site)[0] == primary
+        monkeypatch.setenv("INSIGHT_ROSBAG_DEVICE_ID", "?")
+        monkeypatch.setenv("INSIGHT_ROSBAG_REQUIRED_SOURCE", str(device))
+        assert not resolve_recording_root(primary, site)[1]["using_fallback"]
+        findmnt.return_value.stdout = f"{site}/other[/rosbags]\n"
+        assert resolve_recording_root(primary, site)[1]["using_fallback"]
+        monkeypatch.setenv("INSIGHT_ROSBAG_REQUIRED_SOURCE", str(alias))
         alias.unlink()
         monkeypatch.setenv("INSIGHT_ROSBAG_DEVICE_ID", str(primary.stat().st_dev))
         assert resolve_recording_root(primary, site)[0] == primary

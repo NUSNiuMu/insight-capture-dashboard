@@ -92,7 +92,7 @@ def _run_executor(executor: "MultiThreadedExecutor", node: PoseBridgeNode) -> No
         )
 
 
-def _warn_for_storage_fallback(
+def _log_storage_fallback(
     node: PoseBridgeNode,
     settings: RuntimeSettings,
 ) -> None:
@@ -103,7 +103,7 @@ def _warn_for_storage_fallback(
         or settings.storage_status["mounted_source"]
         or "not mounted"
     )
-    node.get_logger().warning(
+    node.get_logger().info(
         "Configured recording drive is unavailable "
         f"({storage_failure}); "
         f"falling back to NVMe at {settings.rosbag_root}"
@@ -135,7 +135,7 @@ def main() -> None:
         webrtc_port=args.webrtc_port,
     )
     node.get_logger().info(f"View mode={args.view_mode}")
-    _warn_for_storage_fallback(node, settings)
+    _log_storage_fallback(node, settings)
 
     recording_manager = build_recording_manager(settings, node)
     recording_manager.start_orphan_recovery()

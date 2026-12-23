@@ -150,7 +150,7 @@ Qt 需要匹配的 Jetson/NVIDIA 媒体栈和运行库，普通 PC 不能默认�
 | 录制中 QC | 持续窗口 3 s，图像陈旧阈值 2 s，低空间告警 2 GiB |
 | 原始数据和结果 | 默认逻辑目录 `rosbags`、`outputs/results` |
 | 录制缓存 | 1 GiB，不能当作可用盘容量 |
-| 主存储要求 | `require_primary_storage=false`，备用存储告警不一定阻止起录 |
+| 主存储要求 | `require_primary_storage=false`，正常回退到备用存储时不告警 |
 | 地图与定位 | 模板严格预检要求二者；手机和 Qt 常用录制入口允许尚未全局定位的原始采集 |
 | 腕部定位遮罩 | `localization.gripper_mask_height_ratio=0` |
 
@@ -200,7 +200,7 @@ NTP 通过不能证明硬件曝光同步；绝对日期、UTC/RTC 和相机相�
 
 清单包含任务、Take、路径或稳定 ID、时间范围、话题、完整性、评分、人工判断、哈希和异常。评分、缓存和发布包均不能替代原始 MCAP。
 
-部署挂载使用 `.env` 的 `INSIGHT_ROSBAG_HOST_DIR`，通过 `INSIGHT_ROSBAG_REQUIRED_SOURCE` 核验实际采集盘。备用存储告警出现时核对真实路径，按现场 SOP 决定是否继续，不通过清空核验项隐藏告警。
+部署挂载使用 `.env` 的 `INSIGHT_ROSBAG_HOST_DIR`，通过 `INSIGHT_ROSBAG_REQUIRED_SOURCE` 核验实际采集盘。可通过 `/api/recording/status` 的 `storage.active_path` 与 `storage.fallback_reason` 核对实际录制位置和回退原因。
 
 ### 保存失败时
 
