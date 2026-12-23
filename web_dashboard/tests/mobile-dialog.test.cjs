@@ -210,3 +210,27 @@ test('return from a different section preserves a visible record anchor without 
   assert.equal(nav.focused(),'heading','A section return should still focus its heading');
  }finally{document.elementFromPoint=previous;clock.restore();}
 });
+
+test('optional recording storage fallback is silent without hiding blocking or live faults',async()=>{
+ const {v}=await scenario();
+ const fallback={code:'storage_fallback',message:'fallback'};
+ const warning={code:'inference_pending',message:'pending'};
+ const low={code:'storage_low',severity:'critical',message:'low'};
+ v.status.value.preflight={ok:true,warnings:[fallback]};
+ assert.equal(v.captureNeedsAttention.value,false);
+ assert.deepEqual(v.readinessIssues.value,[]);
+ v.status.value.preflight.warnings.push(warning);
+ assert.deepEqual(v.readinessWarnings.value,[warning]);
+ assert.equal(v.readinessSummary.value,warning.message);
+ v.status.value.preflight={ok:false,failures:[fallback],warnings:[]};
+ assert.deepEqual(v.readinessIssues.value,[fallback]);
+ assert.equal(v.readinessSummary.value,fallback.message);
+ for(const state of ['recording','saving']){
+  v.status.value.state=state;
+  v.status.value.live_alerts=[{...fallback,severity:'warning'}];
+  assert.deepEqual(v.liveAlerts.value,[]);
+  v.status.value.live_alerts.push(low,warning);
+  assert.deepEqual(v.liveAlerts.value,[low,warning]);
+  assert.equal(v.criticalAlert.value,true);
+ }
+});

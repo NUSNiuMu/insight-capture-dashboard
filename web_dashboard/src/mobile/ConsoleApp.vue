@@ -46,7 +46,10 @@ const savedTake=computed(()=>savedCapture(status.value));
 const saveLabel=computed(()=>t(savedTake.value?.state==='saved'?'两端已保存，待回传合包':'保存完成'));
 const uiState=computed(()=>recordPending.value==='start'?'starting':recordPending.value==='stop'?'saving':status.value?.state==='saved'&&!savedTake.value?'idle':status.value?.state);
 const active=computed(()=>['starting','recording','saving'].includes(uiState.value));
-const liveAlerts=computed(()=>['recording','saving'].includes(uiState.value)?status.value?.live_alerts||[]:[]);
+function visibleWarnings(items){
+ return (items||[]).filter(item=>item.code!=='storage_fallback'||item.severity==='critical');
+}
+const liveAlerts=computed(()=>['recording','saving'].includes(uiState.value)?visibleWarnings(status.value?.live_alerts):[]);
 const criticalAlert=computed(()=>liveAlerts.value.some(item=>item.severity==='critical'));
 const captureTake=computed(()=>active.value && (uiState.value!=='starting'||['reserved','starting','recording'].includes(status.value?.current_take?.state)) ? status.value?.current_take?.take_id : null);
 const captureError=computed(()=>uiState.value==='error'?status.value?.error:'');
@@ -88,7 +91,8 @@ const nvmeStorage=computed(()=>online.value?status.value?.nvme_storage:null);
 const recordingStorage=computed(()=>status.value?.preflight?.storage);
 const devices=computed(()=>[...(status.value?.devices||[])].sort((a,b)=>({head:0,left_hand:1,right_hand:2}[a.role]-{head:0,left_hand:1,right_hand:2}[b.role])));
 const attentionDevice=computed(()=>online.value&&!active.value&&task.value?devices.value.find(d=>stage(d)!==t('已就绪')):null);
-const readinessIssues=computed(()=>[...(status.value?.preflight?.failures||[]),...(status.value?.preflight?.warnings||[])]);
+const readinessWarnings=computed(()=>visibleWarnings(status.value?.preflight?.warnings));
+const readinessIssues=computed(()=>[...(status.value?.preflight?.failures||[]),...readinessWarnings.value]);
 const readinessSummary=computed(()=>t(readinessIssues.value.find(issue=>issue.code!=='task_inactive')?.message||''));
 const offline=computed(()=>!online.value&&connectionFailed.value);
 const captureNeedsAttention=computed(()=>online.value&&!active.value&&(attentionDevice.value||readinessSummary.value||(task.value&&!status.value?.preflight?.ok)||uiState.value==='playback'));
@@ -297,7 +301,7 @@ watch(creating,async value=>{if(!value)selectedTask.value=openedTaskId.value=tas
 <div><dt>{{t('运行时间')}}</dt><dd>{{status?.system?.uptime_s==null?'—':duration(status.system.uptime_s)}}</dd></div>
 <div v-for="d in devices" :key="d.name"><dt>{{roleLabel(d.role)}}</dt><dd>{{status?.system?.camera_links?.find(p=>p.namespace===d.name)?.host||'—'}}</dd></div>
 </dl></details></section>
-<section v-if="!active&&readinessIssues.length" id="readiness-details" class="card"><h2>{{t('采集前检查')}}</h2><p v-if="!online" class="section-description">{{t('连接已断开，以下提醒来自最后一次设备状态。')}}</p><p v-for="(issue,index) in status?.preflight?.failures" :key="`failure-${index}`" class="issue error">{{t(issue.message)}}</p><p v-for="(issue,index) in status?.preflight?.warnings" :key="`warning-${index}`" class="issue warning">{{t(issue.message)}}</p></section>
+<section v-if="!active&&readinessIssues.length" id="readiness-details" class="card"><h2>{{t('采集前检查')}}</h2><p v-if="!online" class="section-description">{{t('连接已断开，以下提醒来自最后一次设备状态。')}}</p><p v-for="(issue,index) in status?.preflight?.failures" :key="`failure-${index}`" class="issue error">{{t(issue.message)}}</p><p v-for="(issue,index) in readinessWarnings" :key="`warning-${index}`" class="issue warning">{{t(issue.message)}}</p></section>
 <section class="card"><h2>Jetson NVMe</h2>
 <dl class="device-facts">
 <div><dt>{{t('可用空间')}}</dt><dd>{{size(nvmeStorage?.free_bytes)}}</dd></div>
