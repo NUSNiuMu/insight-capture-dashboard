@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 
-@pytest.mark.parametrize("broken", ["chronyd", "chronyc", "ldd", ""])
+@pytest.mark.parametrize("broken", ["chronyd", "ldd", ""])
 def test_camera_clock_libraries_checked_before_network_and_services(tmp_path, broken):
     bundle = Path(__file__).resolve().parents[2] / "deploy/camera-clock"
     script = (bundle / "install.sh").read_text()
@@ -30,7 +30,6 @@ ldd() {
     result = subprocess.run(["bash", str(driver)], capture_output=True, text=True,
                             env={**os.environ, "TMPDIR": str(tmp_path), "BROKEN": broken, "BUNDLE": str(bundle)})
     assert result.returncode == int(bool(broken)), result.stderr
-    assert (tmp_path / "checked").read_text().splitlines() == (
-        ["chronyd"] if broken in ("ldd", "chronyd") else ["chronyd", "chronyc"])
-    if broken in ("chronyd", "chronyc"):
+    assert (tmp_path / "checked").read_text().splitlines() == ["chronyd"]
+    if broken == "chronyd":
         assert broken in result.stderr and "libexample.so" in result.stderr

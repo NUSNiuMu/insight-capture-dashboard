@@ -1,10 +1,6 @@
 #!/bin/bash
-# Acquisition gate; no clock-setting command, even when called by the API.
+# S99all_run starts after the one-shot service. Do not set the clock again.
 set -eu
-for attempt in $(seq 1 120); do
-    if /opt/insight-capture-clock/usr/bin/chronyc -h /run/insight-capture-clock/chronyd.sock waitsync 1 0.005 0 0.1; then
-        exit 0
-    fi
-    sleep 1
-done
-exit 1
+test -s /run/insight-capture-clock/calibrated-peer &&
+    grep -qx 1 /etc/init.d/looper/setting/is_time_sync ||
+    { echo 'USB clock calibration failed. Check insight-capture-clock.service.' >&2; exit 1; }

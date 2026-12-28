@@ -39,16 +39,9 @@ EgoHalo 只接入了一台且地址无冲突，再只给该接口临时添加主
 理解为无需配置任意出厂相机。
 
 - 安装时同步修正 USB 启动命令和改 IP 生成器的掩码，分别沿用当前网络配置及生成器声明的前缀，避免改 IP 后与 DHCP 子网不一致。地址仍由设备配置决定。
-- 每台相机只有一个 `insight-capture-clock.service`，替代原生一次性 ntpdate 和旧测试 chrony。
-- NTP 源读取当前 `/etc/dnsmasq.conf` 的实际 Jetson 对端，地址变化只在同一 chronyd 内
-  删除旧源、添加新源及更新访问控制，不重启 daemon、不触发新一轮 step。
-- 采集进程未运行时，串行的 `sync-idle.sh` 丢弃旧 NTP 回归样本、重新测量，校正系统时间并连续 5 次确认 correction 达标；所有
-  `S99all_run` 启动都经过这一门控。原生开机/API 的校时脚本也使用同一入口。
-- 已存在 `insight_full` 时，该脚本只能等待测量，不能 step。常驻 daemon 从不执行
-  makestep，运行期间持续校正，并将最大 slew 限为 100 ppm，避免大幅改变硬件时间基准。
-- `wait-sync.sh` 以实际 system correction 小于 5 ms 放行，超时不启动采集；不会
-  仅凭 NTP 服务的估计时间认定相机系统时间已收敛。
-- 采集服务以 Wants 关联时钟，避免运行中维护时钟服务导致输入被 systemd 连带停止。
+- Ubuntu X5 使用一次性 `insight-capture-clock.service`。启动时从 `/etc/dnsmasq.conf` 取当前 USB 对端，用离线包内的 `chronyd -Q` 只读查询。空闲时执行一次 `CLOCK_REALTIME` 设时，写入成功标志并退出。没有常驻校时进程，也不加载历史频率文件。
+- `S99all_run` 在校时服务结束后检查成功标志。重启采集会发起新的一次校准，运行中调用原生校时入口只测偏差，不改钟。Jetson 仍通过 HTTP 实测系统钟，成功标志仅表示上次校准成功。旧版只支持 UDP 探针的相机需保留原适配或使用已有的 SSH 测量配置。
+- 从持续校时版本切换后，停止守护进程无法消除已有 RAW 与 MONOTONIC 积差。冷启动后分别检查图像与 IMU 对齐、跨设备漂移及预检结果。Jetson 供时服务和原有录制阈值不变。
 - Jetson 已有可信时钟且获得物理 CDC-NCM 接口的有效 DHCP 租约后允许该对端 NTP，不等待相机
   HTTP API，避免启动互相等待。HTTP 核验仍用于角色确认与应用使用，Wi-Fi/AP 无此授权。
 
