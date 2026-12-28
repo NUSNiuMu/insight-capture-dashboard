@@ -1,12 +1,11 @@
 [Unit]
-Description=InsightCapture offline USB camera clock
+Description=InsightCapture one-shot USB clock calibration
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/insight-capture-clock/clock.py
-ExecStopPost=/usr/bin/python3 /opt/insight-capture-clock/clock.py --clear-sync-state
-Restart=always
-RestartSec=2
+Type=oneshot
+ExecStart=/opt/insight-capture-clock/sync-idle.sh
+TimeoutStartSec=150
 RuntimeDirectory=insight-capture-clock
 RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700

@@ -58,13 +58,12 @@ def test_invalid_existing_flag_is_replaced(clock):
     assert clock.SYNC_FLAG.read_bytes() == b'0\n'
 
 
-def test_new_daemon_failure_cannot_leave_previous_ready_flag(clock, tmp_path, monkeypatch):
+def test_failed_boot_does_not_reuse_previous_ready_flag(clock, tmp_path, monkeypatch):
     clock.publish_sync_state(True)
     monkeypatch.setattr(clock, 'RUN', tmp_path / 'run')
-    def fail(*args, **kwargs):
-        raise OSError('simulated daemon launch failure')
-    monkeypatch.setattr(clock.subprocess, 'Popen', fail)
-    with pytest.raises(OSError, match='daemon launch failure'):
+    monkeypatch.setattr(clock, 'acquiring', lambda: False)
+    monkeypatch.setattr(clock.time, 'monotonic', iter([0, 121]).__next__)
+    with pytest.raises(SystemExit, match='USB clock unavailable'):
         clock.main()
     assert clock.SYNC_FLAG.read_bytes() == b'0\n'
 
@@ -77,3 +76,69 @@ def test_service_cleanup_clears_flag_without_starting_clock(clock, monkeypatch):
     previous = clock.SYNC_FLAG.stat()
     clock.cli(['--clear-sync-state'])
     assert clock.SYNC_FLAG.stat().st_mtime_ns == previous.st_mtime_ns
+
+
+@pytest.fixture
+def camera(clock, tmp_path, monkeypatch):
+    monkeypatch.setattr(clock, 'RUN', tmp_path / 'run')
+    monkeypatch.setattr(clock, 'DNSMASQ', tmp_path / 'dnsmasq.conf')
+    clock.DNSMASQ.write_text('dhcp-range=usb0,192.0.2.3,192.0.2.3,1h\n')
+    monkeypatch.setattr(clock, 'acquiring', lambda: False)
+    monkeypatch.setattr(clock.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(clock.time, 'time', lambda: 1800000000.0)
+    steps = []
+    monkeypatch.setattr(clock.time, 'clock_settime', lambda *args: steps.append(args))
+    return steps
+
+
+def test_transient_failure_then_single_step_and_exit(clock, camera, monkeypatch):
+    import subprocess
+    calls = []
+
+    def measure(args, **kw):
+        calls.append(args)
+        assert args[1] == '-Q'
+        assert args[-1] == 'server 192.0.2.3 iburst'
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 0, '', 'System clock wrong by -0.125000 seconds (ignored)')
+
+    monkeypatch.setattr(clock.subprocess, 'run', measure)
+    clock.main()
+    assert len(calls) == 2
+    assert camera == [(clock.time.CLOCK_REALTIME, 1799999999.875)]
+    assert clock.SYNC_FLAG.read_bytes() == b'1\n'
+    assert (clock.RUN / 'calibrated-peer').read_text().strip() == '192.0.2.3'
+
+
+def test_acquisition_only_measures_and_never_changes_the_clock(clock, camera, monkeypatch):
+    clock.publish_sync_state(True)
+    monkeypatch.setattr(clock, 'acquiring', lambda: True)
+    monkeypatch.setattr(clock, 'query_offset', lambda _: .003)
+    clock.main()
+    monkeypatch.setattr(clock, 'query_offset', lambda _: -.030)
+    with pytest.raises(SystemExit, match='Stop acquisition'):
+        clock.main()
+    assert camera == []
+    assert clock.SYNC_FLAG.read_bytes() == b'1\n'
+
+
+def test_changed_peer_discards_old_sample(clock, camera, monkeypatch):
+    def query(target):
+        if target == '192.0.2.3':
+            clock.DNSMASQ.write_text('dhcp-range=192.0.2.4,192.0.2.4,1h\n')
+            return 100
+        return .125
+
+    monkeypatch.setattr(clock, 'query_offset', query)
+    clock.main()
+    assert camera == [(clock.time.CLOCK_REALTIME, 1800000000.125)]
+
+
+def test_service_exits_without_restarting_or_clearing_readiness(clock):
+    import configparser
+    service = configparser.ConfigParser()
+    service.read(Path(clock.__file__).with_name('insight-capture-clock.service'))
+    assert service['Service']['Type'] == 'oneshot'
+    assert 'Restart' not in service['Service']
+    assert 'ExecStopPost' not in service['Service']

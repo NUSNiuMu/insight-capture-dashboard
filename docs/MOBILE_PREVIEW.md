@@ -31,7 +31,7 @@ WebRTC 媒体与页面使用同一条直连链路。服务端从 HTTP socket 取
 
 单无线电的 STA/AP 必须同信道：STA 已连接时 AP 跟随其信道；STA 未连接时 AP 自行启动，默认 5 GHz 信道 36。最终信道须在部署地区和手机上实际验证。运行脚本持续检查接口及信道，开机不依赖外网连接。
 
-Jetson chrony 仅向当前发现的相机 USB 对端提供 NTP，使用本机时钟作为参考，启动时使用 RTC 和上次可信时间下限。配置完全由本项目提供，不加载公网 NTP、DHCP 时间源或系统额外 sources；重新连上调试 Wi-Fi 也不会跳变采集时间。手机确认绝对 UTC 后，后台在采集空闲时恢复相机时钟并复查图像时间戳。RTC 是否能跨实际断电保持正确时间须单独验收。相机时钟相对偏差、图像时间戳配对、绝对 UTC 正确性是三个不同指标。NTP 检查只读；相机 chrony 持续平滑调整时钟速率，录制期间不跳变系统时钟。详见 [启动与相机校时](CAMERA_STARTUP.md)。
+Jetson chrony 仅向当前发现的相机 USB 对端提供 NTP，使用本机时钟作为参考，启动时使用 RTC 和上次可信时间下限。配置完全由本项目提供，不加载公网 NTP、DHCP 时间源或系统额外 sources；重新连上调试 Wi-Fi 也不会跳变采集时间。手机确认绝对 UTC 后，后台在采集空闲时恢复相机时钟并复查图像时间戳。RTC 是否能跨实际断电保持正确时间须单独验收。相机时钟相对偏差、图像时间戳配对、绝对 UTC 正确性是三个不同指标。NTP 检查只读；X5 相机在采集前一次校时，录制期间不持续调频。详见 [启动与相机校时](CAMERA_STARTUP.md)。
 
 `jetson-nx` 配置启用录制前的时钟检查，单设备偏差界限 20 ms、两设备合计界限 20 ms，包含网络往返带来的不确定度。未通过时保留预览并阻止开始录制。录制清单保存开始和结束的测量报告。同步标志本身不作为精度证明。
 
@@ -43,7 +43,7 @@ Jetson chrony 仅向当前发现的相机 USB 对端提供 NTP，使用本机时
 
 另有独立的图像时间基准检查，检测相机虽然已 NTP 同步、但采集进程仍使用旧启动偏移的情况。此检查比较图像 header 与 Jetson 收到图像的时间，只用于发现错误日期/时间基准，不能用于声称毫秒级同步精度。
 
-当前 Jetson 配置统一使用三台相机的持续校时适配。新适配通过自己的采集前串行门控完成首次校时，不再使用一次性 ntpdate。
+Ubuntu X5 适配器在采集前串行执行一次校时，设备运行期间的偏差仍由 Jetson 实测。
 
 DDS 数据面动态发现当前相机 USB 链路，仅发布这些链路和 loopback 的地址，不向相机公布办公室 Wi-Fi、手机热点、电脑 USB 调试或 Docker 网桥地址。这样 Wi-Fi/AP 切换不会改变采集数据面的可达地址。
 
@@ -56,11 +56,7 @@ DDS 数据面动态发现当前相机 USB 链路，仅发布这些链路和 loop
 
 `insight-capture-camera-discovery.service` 维护自己的 `/run/insight-capture-network/cameras.json`，并动态授权/撤销 chrony 对端。服务开机启动；没有相机时 chrony 默认拒绝客户端。应用与在线校准的相机输入 participant 在 USB 网卡或地址变化后重建，运行中的任务和 Web 服务保留。Fast DDS 的进程内传输默认值与后续录制子进程配置同步更新；录制话题查询不再复用可能持有旧地址的 ROS CLI daemon。
 
-首次接入一台相机，除配置正确的角色 namespace、ROS domain 和校时适配外，还需在相机空闲时运行本项目 `deploy/guard_camera_dds.sh`，随后重启其 `S99all_run`。它只启用 CycloneDDS 的 `DontRoute=true`，让相机从 Jetson 公布的地址中选择直连链路，避免改 IP 后丢失默认路由时错误地向另一条 USB 网段回传。该设置没有具体 IP，原生改 IP 接口会保留；三台现场相机均已配置。Ubuntu 相机使用 `deploy/camera-clock/install.sh` 安装独立持续校时组件，替代原有一次性 ntpdate；不再并行运行两套校时器。
-
-三台 Ubuntu 相机统一使用自身持续校时适配的 UDP NTP 服务和系统收敛状态，无需为
-预检保存相机 SSH 密码。相机端 NTP 访问仅允许当前 Jetson USB 对端；改 IP 后自动替换。
-旧 client-only 配置的只读 SSH 查询仍作为独立适配保留，不参与此配置的常规链路。
+首次接入一台相机，除配置正确的角色 namespace、ROS domain 和校时适配外，还需在相机空闲时运行本项目 `deploy/guard_camera_dds.sh`，随后重启其 `S99all_run`。它只启用 CycloneDDS 的 `DontRoute=true`，让相机从 Jetson 公布的地址中选择直连链路，避免改 IP 后丢失默认路由时错误地向另一条 USB 网段回传。该设置没有具体 IP，原生改 IP 接口会保留；三台现场相机均已配置。Ubuntu X5 使用 `deploy/camera-clock/install.sh` 安装一次性校时组件。校准完成后相机不再通过 chronyd 提供 UDP 探针，预检使用 HTTP 测量。旧设备的独立只读 SSH 适配仍保留。
 
 新设备接入后的在线校准仍由本项目自己的 LooperVIO 建图/重定位完成。IP 不是校准身份；仅改地址不会改变逻辑角色，但相机采集进程重启、VIO 重置和实际更换/移动相机后，需要重新确认校准结果。当前实现并未增加基于实体序列号的完整自动换机校准流程。
 

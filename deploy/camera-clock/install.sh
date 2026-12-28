@@ -10,18 +10,20 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 dpkg-deb -x "$here/vendor/chrony_4.2-2ubuntu2_arm64.deb" "$stage"
-for binary in "$stage/usr/sbin/chronyd" "$stage/usr/bin/chronyc"; do
-    [[ -x "$binary" ]] || { echo "Missing executable: ${binary##*/}" >&2; exit 1; }
-    if ! libraries=$(LC_ALL=C ldd "$binary" 2>&1) || [[ "$libraries" == *"not found"* ]]; then
-        printf 'Cannot run %s. Check the camera system libraries.\n%s\n' "${binary##*/}" "$libraries" >&2
-        exit 1
-    fi
-done
+binary="$stage/usr/sbin/chronyd"
+[[ -x "$binary" ]] || { echo "Missing executable: chronyd" >&2; exit 1; }
+if ! libraries=$(LC_ALL=C ldd "$binary" 2>&1) || [[ "$libraries" == *"not found"* ]]; then
+    printf 'Cannot run chronyd. Check the camera system libraries.\n%s\n' "$libraries" >&2
+    exit 1
+fi
 python3 "$here/usb_network.py" --apply
 python3 "$here/usb_network.py" --dhcp-only --apply
 root=/opt/insight-capture-clock
 mkdir -p "$root" /run/insight-capture-clock
-# An earlier adapter may still be running its own chronyd during a reinstall.
+# Stop the previous continuous service before replacing its files and unit.
+if systemctl cat insight-capture-clock.service >/dev/null 2>&1; then
+    systemctl stop insight-capture-clock.service
+fi
 cp -a --remove-destination "$stage"/* "$root/"
 # One clock owner; retire the old field verification daemon and OS clock clients.
 for unit in insight-clock-verify chrony ntp systemd-timesyncd; do
@@ -44,9 +46,9 @@ cat > /etc/systemd/system/S99all_run.service.d/insight-clock.conf <<'EOF'
 Wants=insight-capture-clock.service
 After=insight-capture-clock.service
 [Service]
-ExecStartPre=/opt/insight-capture-clock/sync-idle.sh
+ExecStartPre=/opt/insight-capture-clock/wait-sync.sh
 TimeoutStartSec=150
 EOF
 systemctl daemon-reload
 systemctl enable insight-capture-clock.service
-systemctl restart insight-capture-clock.service
+# S99all_run requests the calibration on its next start. Do not step twice.
